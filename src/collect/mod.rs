@@ -99,6 +99,8 @@ pub enum CollectorCmd {
 #[derive(Default)]
 struct SlowData {
     nvidia: Vec<NvidiaRow>,
+    /// Per-process GPU % from `nvidia-smi pmon` (proprietary NVIDIA driver has no DRM fdinfo).
+    nv_pmon: Option<HashMap<i32, f32>>,
     ssid: Option<String>,
 }
 
@@ -160,6 +162,7 @@ impl Collector {
                     } else {
                         vec![]
                     };
+                    let pmon = if want_nv { crate::util::run_capture("nvidia-smi", &["pmon", "-c", "1", "-s", "u"]).and_then(|s| gpu::parse_nvidia_pmon(&s)) } else { None };
                     let ssid = if want_ssid {
                         crate::util::run_capture("nmcli", &["-t", "-f", "active,ssid", "dev", "wifi"]).and_then(|s| {
                             s.lines().find_map(|l| l.strip_prefix("yes:").or_else(|| l.strip_prefix("ja:")).map(str::to_string))
@@ -169,6 +172,7 @@ impl Collector {
                     };
                     if let Ok(mut g) = slow.lock() {
                         g.nvidia = nv;
+                        g.nv_pmon = pmon;
                         g.ssid = ssid;
                     }
                     std::thread::sleep(Duration::from_secs(2));
@@ -230,7 +234,7 @@ impl Collector {
                 }
             }
         }
-        let processes = self.procs.update(samples, now, ncpu);
+        let mut processes = self.procs.update(samples, now, ncpu);
         self.cpu.processes = processes.iter().filter(|p| !p.sample.info.kernel_thread).count() as u32;
         self.cpu.threads = processes.iter().map(|p| p.sample.threads).sum();
         self.cpu.handles = pp::parse_file_nr(&read("/proc/sys/fs/file-nr")).unwrap_or(0);
@@ -239,7 +243,13 @@ impl Collector {
         // Memory, disks, network
         self.mem.update(pp::parse_meminfo(&read("/proc/meminfo")));
         self.disks.update(&read("/proc/diskstats"), dt);
-        let (nv, ssid) = self.slow.lock().map(|g| (g.nvidia.clone(), g.ssid.clone())).unwrap_or_default();
+        let (nv, pmon, ssid) = self.slow.lock().map(|g| (g.nvidia.clone(), g.nv_pmon.clone(), g.ssid.clone())).unwrap_or_default();
+        if let Some(pm) = &pmon {
+            for p in processes.iter_mut().filter(|p| !p.sample.info.kernel_thread) {
+                let v = pm.get(&p.pid()).copied().unwrap_or(0.0);
+                p.gpu_pct = Some(p.gpu_pct.map_or(v, |g| g.max(v)));
+            }
+        }
         self.nets.update(&read("/proc/net/dev"), dt, ssid.as_deref());
 
         // GPU: fdinfo sum as fallback utilisation when the driver exposes nothing else

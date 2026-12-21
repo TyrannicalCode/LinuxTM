@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use super::history::Ring;
 use std::path::{Path, PathBuf};
 
@@ -64,6 +65,30 @@ pub fn parse_nvidia_smi(s: &str) -> Vec<NvidiaRow> {
             })
         })
         .collect()
+}
+
+/// `nvidia-smi pmon -c 1 -s u`: per-process SM (shader) utilisation in percent, summed over GPUs
+/// and over a process's graphics and compute contexts. Returns None when the output has no
+/// pmon header (driver or GPU without process monitoring).
+pub fn parse_nvidia_pmon(s: &str) -> Option<HashMap<i32, f32>> {
+    let mut header = None;
+    let mut out = HashMap::new();
+    for l in s.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.first() == Some(&"#") {
+            if header.is_none() && f.contains(&"pid") {
+                // columns after '#': gpu pid type sm ...
+                header = f.iter().skip(1).position(|c| *c == "sm").zip(f.iter().skip(1).position(|c| *c == "pid"));
+            }
+            continue;
+        }
+        let Some((sm_i, pid_i)) = header else { continue };
+        let (Some(pid), Some(sm)) = (f.get(pid_i).and_then(|v| v.parse::<i32>().ok()), f.get(sm_i)) else { continue };
+        let v: f32 = sm.parse().unwrap_or(0.0);
+        let e = out.entry(pid).or_insert(0.0);
+        *e = (*e + v).min(100.0);
+    }
+    header.map(|_| out)
 }
 
 fn rd(p: impl AsRef<Path>) -> String {
@@ -177,6 +202,20 @@ impl GpuState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_pmon() {
+        let out = "# gpu         pid   type     sm    mem    enc    dec    jpg    ofa    command \n# Idx           #    C/G      %      %      %      %      %      %    name \n    0       1834     G     21      7      -      -      -      -    Xorg           \n    0       2950     G      -      -      -      -      -      -    cinnamon       \n    0       1834     C      5      1      -      -      -      -    Xorg           \n";
+        let m = parse_nvidia_pmon(out).unwrap();
+        assert_eq!(m[&1834], 26.0);
+        assert_eq!(m[&2950], 0.0);
+        // older driver: fewer columns, same order
+        let old = "# gpu        pid  type    sm   mem   enc   dec   command\n# Idx          #   C/G     %     %     %     %   name\n    0       4321     G    12     3     -     -   Xorg\n";
+        assert_eq!(parse_nvidia_pmon(old).unwrap()[&4321], 12.0);
+        // no processes running on the GPU: header only
+        assert!(parse_nvidia_pmon("# gpu pid type sm mem\n# Idx # C/G % %\n    0          -     -     -     -   -\n").unwrap().is_empty());
+        assert!(parse_nvidia_pmon("Failed to initialize NVML").is_none());
+    }
 
     #[test]
     fn nvidia_smi() {

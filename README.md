@@ -97,9 +97,9 @@ which runs the equivalent `kill`/`renice`/`chrt`/`taskset` command through `pkex
   process (including loopback traffic), from the moment the helper starts. It needs the default install;
   with `--no-root` the Network column shows "—".
 - **Disk I/O of other users' processes** needs the default install; with `--no-root` it shows "—".
-- **Per-process GPU usage** comes from DRM fdinfo, which amdgpu, Intel (i915/xe), nouveau and NVIDIA's
-  open kernel modules provide. The proprietary NVIDIA driver reports whole-GPU usage through
-  `nvidia-smi` only.
+- **Per-process GPU usage** comes from DRM fdinfo (amdgpu, Intel i915/xe, nouveau, NVIDIA open
+  kernel modules) or, with the proprietary NVIDIA driver, from `nvidia-smi pmon` (shader utilisation,
+  refreshed about every 3 seconds).
 - **Wayland** does not let other programs list windows, so on a Wayland session apps are recognised
   by their `.desktop` entries instead of their windows, and "Switch to" may not work. X11 (Cinnamon's
   default) has full support.
