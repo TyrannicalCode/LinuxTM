@@ -17,11 +17,15 @@ pub struct GpuDevice {
     pub name: String,
     pub driver: String,
     pub pci_slot: String,
+    /// The GPU was asleep at detection, so `name` is generic until it wakes (lspci would wake it).
+    pub name_pending: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct GpuState {
     pub name: String,
+    /// `name` is generic; `lspci` is asked once the GPU is awake.
+    pub name_pending: bool,
     pub vendor: GpuVendor,
     pub driver: String,
     pub driver_version: String,
@@ -210,6 +214,16 @@ fn rd(p: impl AsRef<Path>) -> String {
     std::fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
+/// "Vendor Device" from `lspci -mm` for a PCI slot.
+pub fn lspci_name(slot: &str) -> Option<String> {
+    let s = crate::util::run_capture("lspci", &["-mm", "-s", slot])?;
+    let q: Vec<&str> = s.split('"').collect();
+    // "slot" "class" "vendor" "device" ...
+    Some(format!("{} {}", q.get(5)?, q.get(7)?))
+}
+
+/// Detect the GPUs. A runtime-suspended one is not named by `lspci` (reading its config space
+/// resumes a D3cold device): it gets a generic name with `name_pending`.
 pub fn detect_gpus(sys_root: &Path) -> Vec<GpuDevice> {
     let drm = sys_root.join("class/drm");
     let Ok(rdir) = std::fs::read_dir(&drm) else { return vec![] };
@@ -237,12 +251,10 @@ pub fn detect_gpus(sys_root: &Path) -> Vec<GpuDevice> {
             .ok()
             .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
             .unwrap_or_default();
-        let name = crate::util::run_capture("lspci", &["-mm", "-s", &pci_slot])
-            .and_then(|s| {
-                let q: Vec<&str> = s.split('"').collect();
-                // "slot" "class" "vendor" "device" ...
-                Some(format!("{} {}", q.get(5)?, q.get(7)?))
-            })
+        let name_pending = runtime_suspended(&dev);
+        let name = (!name_pending)
+            .then(|| lspci_name(&pci_slot))
+            .flatten()
             .unwrap_or_else(|| {
                 match vendor {
                     GpuVendor::Nvidia => "NVIDIA GPU",
@@ -252,7 +264,7 @@ pub fn detect_gpus(sys_root: &Path) -> Vec<GpuDevice> {
                 }
                 .to_string()
             });
-        out.push(GpuDevice { device_dir: dev, vendor, name, driver, pci_slot });
+        out.push(GpuDevice { device_dir: dev, vendor, name, driver, pci_slot, name_pending });
     }
     out
 }
@@ -263,6 +275,7 @@ impl GpuState {
         let _ = index;
         GpuState {
             name: d.name.clone(),
+            name_pending: d.name_pending,
             vendor: d.vendor,
             driver: d.driver.clone(),
             driver_version,
@@ -290,7 +303,14 @@ impl GpuState {
         let slot = self.pci_slot.to_lowercase();
         // A lone NVIDIA row whose bus id does not match still belongs to the lone NVIDIA GPU, never to another vendor's.
         let row = || nv.iter().find(|r| r.bus_id.ends_with(&slot) || (d.vendor == GpuVendor::Nvidia && nv.len() == 1));
-        if runtime_suspended(dev) {
+        let asleep = runtime_suspended(dev);
+        if self.name_pending && !asleep {
+            self.name_pending = false;
+            if let Some(n) = lspci_name(&self.pci_slot) {
+                self.name = n;
+            }
+        }
+        if asleep {
             util = Some(0.0);
         } else if let Some(r) = row() {
             util = Some(r.util);
@@ -398,7 +418,7 @@ mod tests {
     #[test]
     fn nvidia_row_only_for_awake_nvidia_gpu() {
         let dir = tempfile::tempdir().unwrap();
-        let dev = |vendor, slot: &str| GpuDevice { device_dir: dir.path().join(slot), vendor, name: "x".into(), driver: "none".into(), pci_slot: slot.into() };
+        let dev = |vendor, slot: &str| GpuDevice { device_dir: dir.path().join(slot), vendor, name: "x".into(), driver: "none".into(), pci_slot: slot.into(), name_pending: false };
         let row = NvidiaRow { name: "n".into(), util: 77.0, mem_used: 1, mem_total: 2, temp: None, driver: String::new(), bus_id: "00000000:99:00.0".into() };
         let (intel, nvidia) = (dev(GpuVendor::Intel, "0000:00:02.0"), dev(GpuVendor::Nvidia, "0000:01:00.0"));
         let mut g = GpuState::new(0, &intel);
@@ -415,7 +435,7 @@ mod tests {
 
     #[test]
     fn engine_rings_keep_defaults() {
-        let d = GpuDevice { device_dir: PathBuf::new(), vendor: GpuVendor::Other, name: "x".into(), driver: "none".into(), pci_slot: String::new() };
+        let d = GpuDevice { device_dir: PathBuf::new(), vendor: GpuVendor::Other, name: "x".into(), driver: "none".into(), pci_slot: String::new(), name_pending: false };
         let mut g = GpuState::new(0, &d);
         g.update_engines(&[("3D", 40.0), ("Compute", 5.0)]);
         assert_eq!(g.engines.len(), 5);
@@ -460,6 +480,24 @@ mod tests {
         assert_eq!(r[0].mem_used, 1024 * 1024 * 1024);
         assert_eq!(r[0].temp, Some(45.0));
         assert!(parse_nvidia_smi("").is_empty());
+    }
+
+    #[test]
+    fn suspended_gpu_gets_generic_name_first() {
+        let d = tempfile::tempdir().unwrap();
+        let dev = d.path().join("class/drm/card0/device");
+        std::fs::create_dir_all(dev.join("power")).unwrap();
+        std::fs::write(dev.join("vendor"), "0x10de\n").unwrap();
+        std::fs::write(dev.join("power/runtime_status"), "suspended\n").unwrap();
+        let devs = detect_gpus(d.path());
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].name, "NVIDIA GPU");
+        assert!(devs[0].name_pending);
+        let mut g = GpuState::new(0, &devs[0]);
+        assert!(g.name_pending);
+        std::fs::write(dev.join("power/runtime_status"), "active\n").unwrap();
+        g.update(&devs[0], &[], None);
+        assert!(!g.name_pending);
     }
 
     #[test]

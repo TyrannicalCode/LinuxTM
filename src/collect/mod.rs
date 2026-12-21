@@ -183,8 +183,8 @@ fn slow_loop(slow: Arc<Mutex<SlowData>>, want_nv: bool, flags: Arc<CollectorFlag
     let have = |c: &str| crate::util::which(c).is_some();
     let (nmcli, gdbus) = (have("nmcli"), have("gdbus"));
     let wifi = nmcli && have_wireless();
-    let mut nvml = if want_nv { nvml::open() } else { None };
-    let smi = want_nv && nvml.is_none() && have("nvidia-smi");
+    // NVML is opened once an NVIDIA GPU is awake (opening it resumes a sleeping one); nvidia-smi is the fallback.
+    let (mut nvml, mut nv_tried, mut smi) = (None, !want_nv, false);
     let awake = |bus: &str| !nv_devs.iter().any(|(slot, dir)| bus.ends_with(slot.as_str()) && gpu::runtime_suspended(dir));
     let all_asleep = || !nv_devs.is_empty() && nv_devs.iter().all(|(_, dir)| gpu::runtime_suspended(dir));
     let due = |last: Option<Instant>, secs: u64| last.is_none_or(|t| t.elapsed() >= Duration::from_secs(secs));
@@ -194,6 +194,11 @@ fn slow_loop(slow: Arc<Mutex<SlowData>>, want_nv: bool, flags: Arc<CollectorFlag
     let mut d = SlowData::default();
     loop {
         let quiet = flags.quiet();
+        if !nv_tried && !all_asleep() {
+            nv_tried = true;
+            nvml = nvml::open();
+            smi = nvml.is_none() && have("nvidia-smi");
+        }
         if let Some(src) = nvml.as_mut() {
             if due(t_nv, 1) {
                 t_nv = Some(Instant::now());
