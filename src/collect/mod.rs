@@ -269,7 +269,7 @@ impl Collector {
 
         // Processes
         let ncpu = self.cpu.per_core.len().max(1);
-        let mut samples = self.procs.sample_all(Path::new("/proc"));
+        let mut samples = self.procs.sample_all(Path::new("/proc"), process::SampleOpts { cycles: true, drm: !self.gpu_devs.is_empty() });
         let (net_helper, netstats) = read_netstats(Path::new(NETSTATS_PATH));
         if net_helper == NetHelper::Running {
             for s in &mut samples {
