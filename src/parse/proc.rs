@@ -1,0 +1,422 @@
+//! Parsers for /proc files.
+
+/// Aggregated jiffies from a `cpu` line of /proc/stat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuTimes {
+    pub user: u64,
+    pub nice: u64,
+    pub system: u64,
+    pub idle: u64,
+    pub iowait: u64,
+    pub irq: u64,
+    pub softirq: u64,
+    pub steal: u64,
+}
+
+impl CpuTimes {
+    pub fn total(&self) -> u64 {
+        self.user + self.nice + self.system + self.idle + self.iowait + self.irq + self.softirq + self.steal
+    }
+    pub fn busy(&self) -> u64 {
+        self.total() - self.idle - self.iowait
+    }
+    pub fn kernel(&self) -> u64 {
+        self.system + self.irq + self.softirq
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProcStat {
+    pub total: CpuTimes,
+    pub per_cpu: Vec<CpuTimes>,
+    pub ctxt: u64,
+    pub boot_time: u64,
+    pub procs_running: u32,
+}
+
+fn cpu_times(fields: &[&str]) -> CpuTimes {
+    let n = |i: usize| fields.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+    CpuTimes {
+        user: n(0),
+        nice: n(1),
+        system: n(2),
+        idle: n(3),
+        iowait: n(4),
+        irq: n(5),
+        softirq: n(6),
+        steal: n(7),
+    }
+}
+
+pub fn parse_proc_stat(s: &str) -> Option<ProcStat> {
+    let mut out = ProcStat::default();
+    let mut saw_total = false;
+    for line in s.lines() {
+        let mut it = line.split_whitespace();
+        let Some(key) = it.next() else { continue };
+        let rest: Vec<&str> = it.collect();
+        if key == "cpu" {
+            out.total = cpu_times(&rest);
+            saw_total = true;
+        } else if key.starts_with("cpu") {
+            out.per_cpu.push(cpu_times(&rest));
+        } else if key == "ctxt" {
+            out.ctxt = rest.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+        } else if key == "btime" {
+            out.boot_time = rest.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+        } else if key == "procs_running" {
+            out.procs_running = rest.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+        }
+    }
+    saw_total.then_some(out)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PidStat {
+    pub pid: i32,
+    pub comm: String,
+    pub state: char,
+    pub ppid: i32,
+    pub pgrp: i32,
+    pub session: i32,
+    pub utime: u64,
+    pub stime: u64,
+    pub priority: i64,
+    pub nice: i32,
+    pub num_threads: u32,
+    pub starttime: u64,
+    pub vsize: u64,
+    pub rss_pages: u64,
+    pub processor: i32,
+    pub rt_priority: u32,
+    pub policy: u32,
+    pub minflt: u64,
+    pub majflt: u64,
+}
+
+/// /proc/<pid>/stat. The comm field sits between the first '(' and the LAST ')'.
+pub fn parse_pid_stat(s: &str) -> Option<PidStat> {
+    let open = s.find('(')?;
+    let close = s.rfind(')')?;
+    if close < open {
+        return None;
+    }
+    let pid = s[..open].trim().parse().ok()?;
+    let comm = s[open + 1..close].to_string();
+    let f: Vec<&str> = s[close + 1..].split_whitespace().collect();
+    // f[0] is field 3 (state)
+    let g = |i: usize| -> u64 { f.get(i - 3).and_then(|v| v.parse().ok()).unwrap_or(0) };
+    let gi = |i: usize| -> i64 { f.get(i - 3).and_then(|v| v.parse().ok()).unwrap_or(0) };
+    Some(PidStat {
+        pid,
+        comm,
+        state: f.first()?.chars().next()?,
+        ppid: gi(4) as i32,
+        pgrp: gi(5) as i32,
+        session: gi(6) as i32,
+        minflt: g(10),
+        majflt: g(12),
+        utime: g(14),
+        stime: g(15),
+        priority: gi(18),
+        nice: gi(19) as i32,
+        num_threads: g(20) as u32,
+        starttime: g(22),
+        vsize: g(23),
+        rss_pages: g(24),
+        processor: gi(39) as i32,
+        rt_priority: g(40) as u32,
+        policy: g(41) as u32,
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PidStatus {
+    pub uid: u32,
+    pub euid: u32,
+    pub vm_size: u64,
+    pub vm_rss: u64,
+    pub vm_hwm: u64,
+    pub rss_anon: u64,
+    pub rss_file: u64,
+    pub rss_shmem: u64,
+    pub vm_swap: u64,
+    pub threads: u32,
+    pub voluntary_ctxt: u64,
+    pub cpus_allowed_list: String,
+}
+
+fn kb(v: &str) -> u64 {
+    v.split_whitespace().next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0) * 1024
+}
+
+pub fn parse_pid_status(s: &str) -> PidStatus {
+    let mut o = PidStatus::default();
+    for line in s.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let v = v.trim();
+        match k {
+            "Uid" => {
+                let mut it = v.split_whitespace().filter_map(|x| x.parse().ok());
+                o.uid = it.next().unwrap_or(0);
+                o.euid = it.next().unwrap_or(o.uid);
+            }
+            "VmSize" => o.vm_size = kb(v),
+            "VmRSS" => o.vm_rss = kb(v),
+            "VmHWM" => o.vm_hwm = kb(v),
+            "RssAnon" => o.rss_anon = kb(v),
+            "RssFile" => o.rss_file = kb(v),
+            "RssShmem" => o.rss_shmem = kb(v),
+            "VmSwap" => o.vm_swap = kb(v),
+            "Threads" => o.threads = v.parse().unwrap_or(0),
+            "voluntary_ctxt_switches" => o.voluntary_ctxt = v.parse().unwrap_or(0),
+            "Cpus_allowed_list" => o.cpus_allowed_list = v.to_string(),
+            _ => {}
+        }
+    }
+    o
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PidIo {
+    pub rchar: u64,
+    pub wchar: u64,
+    pub syscr: u64,
+    pub syscw: u64,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+}
+
+pub fn parse_pid_io(s: &str) -> Option<PidIo> {
+    let mut o = PidIo::default();
+    let mut any = false;
+    for line in s.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let v: u64 = v.trim().parse().unwrap_or(0);
+        any = true;
+        match k {
+            "rchar" => o.rchar = v,
+            "wchar" => o.wchar = v,
+            "syscr" => o.syscr = v,
+            "syscw" => o.syscw = v,
+            "read_bytes" => o.read_bytes = v,
+            "write_bytes" => o.write_bytes = v,
+            _ => {}
+        }
+    }
+    any.then_some(o)
+}
+
+/// The systemd unit (".service"/".scope") a process belongs to, from /proc/<pid>/cgroup.
+pub fn parse_cgroup_unit(s: &str) -> Option<String> {
+    let path = s
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .or_else(|| s.lines().find_map(|l| l.split_once(":name=systemd:").map(|x| x.1)))?;
+    path.split('/')
+        .rev()
+        .find(|seg| seg.ends_with(".service") || seg.ends_with(".scope"))
+        .map(str::to_string)
+}
+
+/// The full cgroup path (v2 line).
+pub fn parse_cgroup_path(s: &str) -> Option<String> {
+    s.lines().find_map(|l| l.strip_prefix("0::")).map(str::to_string)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MemInfo {
+    pub total: u64,
+    pub free: u64,
+    pub available: u64,
+    pub buffers: u64,
+    pub cached: u64,
+    pub dirty: u64,
+    pub writeback: u64,
+    pub slab_reclaimable: u64,
+    pub slab_unreclaimable: u64,
+    pub swap_total: u64,
+    pub swap_free: u64,
+    pub committed_as: u64,
+    pub commit_limit: u64,
+    pub shmem: u64,
+    pub zswap: u64,
+    pub sreclaimable_present: bool,
+}
+
+pub fn parse_meminfo(s: &str) -> MemInfo {
+    let mut m = MemInfo::default();
+    for line in s.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let v = kb(v);
+        match k {
+            "MemTotal" => m.total = v,
+            "MemFree" => m.free = v,
+            "MemAvailable" => m.available = v,
+            "Buffers" => m.buffers = v,
+            "Cached" => m.cached = v,
+            "Dirty" => m.dirty = v,
+            "Writeback" => m.writeback = v,
+            "SReclaimable" => {
+                m.slab_reclaimable = v;
+                m.sreclaimable_present = true
+            }
+            "SUnreclaim" => m.slab_unreclaimable = v,
+            "SwapTotal" => m.swap_total = v,
+            "SwapFree" => m.swap_free = v,
+            "Committed_AS" => m.committed_as = v,
+            "CommitLimit" => m.commit_limit = v,
+            "Shmem" => m.shmem = v,
+            "Zswap" => m.zswap = v,
+            _ => {}
+        }
+    }
+    if m.available == 0 {
+        m.available = m.free + m.cached + m.buffers;
+    }
+    m
+}
+
+/// /proc/sys/fs/file-nr: "allocated unused max". Returns allocated handles.
+pub fn parse_file_nr(s: &str) -> Option<u64> {
+    s.split_whitespace().next()?.parse().ok()
+}
+
+/// /proc/uptime: first field seconds.
+pub fn parse_uptime(s: &str) -> Option<f64> {
+    s.split_whitespace().next()?.parse().ok()
+}
+
+/// "0-3,6" -> mask of len n.
+pub fn affinity_from_list(list: &str, n: usize) -> Vec<bool> {
+    let mut v = vec![false; n];
+    for part in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (a, b) = match part.split_once('-') {
+            Some((a, b)) => (a.parse::<usize>().ok(), b.parse::<usize>().ok()),
+            None => (part.parse().ok(), part.parse().ok()),
+        };
+        if let (Some(a), Some(b)) = (a, b) {
+            for i in a..=b.min(n.saturating_sub(1)) {
+                if i < n {
+                    v[i] = true;
+                }
+            }
+        }
+    }
+    v
+}
+
+/// Mask -> "0-3,6".
+pub fn list_from_affinity(mask: &[bool]) -> String {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < mask.len() {
+        if mask[i] {
+            let start = i;
+            while i + 1 < mask.len() && mask[i + 1] {
+                i += 1;
+            }
+            parts.push(if start == i { start.to_string() } else { format!("{start}-{i}") });
+        }
+        i += 1;
+    }
+    parts.join(",")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STAT: &str = "cpu  100 5 50 800 10 3 2 0 0 0
+cpu0 25 1 12 200 2 1 1 0 0 0
+cpu1 25 1 13 200 3 1 0 0 0 0
+cpu2 25 2 12 200 2 0 1 0 0 0
+cpu3 25 1 13 200 3 1 0 0 0 0
+intr 12345 0 0
+ctxt 987654
+btime 1766300000
+processes 4242
+procs_running 3
+procs_blocked 0
+";
+
+    #[test]
+    fn proc_stat() {
+        let p = parse_proc_stat(STAT).unwrap();
+        assert_eq!(p.total.user, 100);
+        assert_eq!(p.total.total(), 970);
+        assert_eq!(p.total.busy(), 160);
+        assert_eq!(p.per_cpu.len(), 4);
+        assert_eq!(p.ctxt, 987654);
+        assert_eq!(p.boot_time, 1766300000);
+        assert_eq!(p.procs_running, 3);
+        assert!(parse_proc_stat("").is_none());
+    }
+
+    #[test]
+    fn pid_stat_with_spaces_and_parens() {
+        let s = "1234 (tmux: server) S 1 1234 1234 0 -1 4194560 300 0 0 0 150 50 0 0 20 0 1 0 5000 12345678 900 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 2 0 0 0 0 0";
+        let p = parse_pid_stat(s).unwrap();
+        assert_eq!(p.pid, 1234);
+        assert_eq!(p.comm, "tmux: server");
+        assert_eq!(p.state, 'S');
+        assert_eq!(p.ppid, 1);
+        assert_eq!(p.utime, 150);
+        assert_eq!(p.stime, 50);
+        assert_eq!(p.nice, 0);
+        assert_eq!(p.num_threads, 1);
+        assert_eq!(p.starttime, 5000);
+        assert_eq!(p.rss_pages, 900);
+        assert_eq!(p.processor, 2);
+        let q = parse_pid_stat("5 (a) b) R 2 0 0 0 -1 0 0 0 0 0 1 2 0 0 20 -5 3 0 77 0 0").unwrap();
+        assert_eq!(q.comm, "a) b");
+        assert_eq!(q.state, 'R');
+        assert_eq!(q.nice, -5);
+        assert_eq!(q.starttime, 77);
+    }
+
+    #[test]
+    fn pid_status() {
+        let s = "Name:\tbash\nUid:\t1000\t1000\t1000\t1000\nVmSize:\t  10000 kB\nVmRSS:\t   2000 kB\nRssAnon:\t 1500 kB\nVmSwap:\t 10 kB\nThreads:\t4\nCpus_allowed_list:\t0-7\n";
+        let p = parse_pid_status(s);
+        assert_eq!(p.uid, 1000);
+        assert_eq!(p.vm_rss, 2000 * 1024);
+        assert_eq!(p.rss_anon, 1500 * 1024);
+        assert_eq!(p.vm_swap, 10 * 1024);
+        assert_eq!(p.threads, 4);
+        assert_eq!(p.cpus_allowed_list, "0-7");
+    }
+
+    #[test]
+    fn pid_io() {
+        assert!(parse_pid_io("").is_none());
+        let io = parse_pid_io("rchar: 10\nwchar: 20\nsyscr: 1\nsyscw: 2\nread_bytes: 4096\nwrite_bytes: 8192\ncancelled_write_bytes: 0\n").unwrap();
+        assert_eq!(io.read_bytes, 4096);
+        assert_eq!(io.write_bytes, 8192);
+    }
+
+    #[test]
+    fn cgroup() {
+        assert_eq!(parse_cgroup_unit("0::/system.slice/cron.service\n").as_deref(), Some("cron.service"));
+        assert_eq!(
+            parse_cgroup_unit("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-firefox-123.scope\n").as_deref(),
+            Some("app-firefox-123.scope")
+        );
+        assert_eq!(parse_cgroup_unit("0::/\n"), None);
+    }
+
+    #[test]
+    fn meminfo() {
+        let m = parse_meminfo("MemTotal:       16000000 kB\nMemFree:         1000000 kB\nMemAvailable:    8000000 kB\nCached:          5000000 kB\nSwapTotal:       2000000 kB\nSwapFree:        1500000 kB\nCommitted_AS:    9000000 kB\nCommitLimit:    10000000 kB\n");
+        assert_eq!(m.total, 16_000_000 * 1024);
+        assert_eq!(m.available, 8_000_000 * 1024);
+        assert_eq!(m.swap_total - m.swap_free, 500_000 * 1024);
+    }
+
+    #[test]
+    fn affinity() {
+        assert_eq!(affinity_from_list("0-3,6", 8), vec![true, true, true, true, false, false, true, false]);
+        assert_eq!(list_from_affinity(&[true, true, true, true, false, false, true, false]), "0-3,6");
+        assert_eq!(parse_file_nr("1234\t0\t9223372036854775807\n"), Some(1234));
+    }
+}
