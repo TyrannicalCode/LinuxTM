@@ -115,12 +115,34 @@ pub struct CollectorFlags {
     pub want_cycles: AtomicBool,
     /// A GPU panel was shown: OpenGL/Vulkan versions are wanted (two process spawns, once).
     pub want_gpu_versions: AtomicBool,
+    /// Set to wake the slow loop early (the window got focus); it then reads NVIDIA at once.
+    slow_wake: (Mutex<bool>, std::sync::Condvar),
+    /// The collector's command channel, so the slow loop can ask for a pass after an early read.
+    refresh: Mutex<Option<Sender<CollectorCmd>>>,
 }
 
 impl CollectorFlags {
     /// Nothing on screen needs per-second updates: light ticks, and repaints only after full passes.
     pub fn quiet(&self) -> bool {
         self.hidden.load(Ordering::Relaxed) || self.static_page.load(Ordering::Relaxed) || self.covered.load(Ordering::Relaxed)
+    }
+
+    /// Wake the slow loop now.
+    pub fn wake_slow(&self) {
+        if let Ok(mut w) = self.slow_wake.0.lock() {
+            *w = true;
+            self.slow_wake.1.notify_all();
+        }
+    }
+
+    /// Sleep up to `max`; true when woken early by `wake_slow`.
+    pub fn wait_slow(&self, max: Duration) -> bool {
+        let Ok(g) = self.slow_wake.0.lock() else {
+            std::thread::sleep(max);
+            return false;
+        };
+        let Ok((mut g, _)) = self.slow_wake.1.wait_timeout_while(g, max, |w| !*w) else { return false };
+        std::mem::take(&mut *g)
     }
 }
 
@@ -192,7 +214,11 @@ fn slow_loop(slow: Arc<Mutex<SlowData>>, want_nv: bool, flags: Arc<CollectorFlag
     let mut versions_done = false;
     // Values not due this round keep what was read before.
     let mut d = SlowData::default();
+    let mut woken = false;
     loop {
+        if woken {
+            t_nv = None;
+        }
         let quiet = flags.quiet();
         if !nv_tried && !all_asleep() {
             nv_tried = true;
@@ -244,7 +270,13 @@ fn slow_loop(slow: Arc<Mutex<SlowData>>, want_nv: bool, flags: Arc<CollectorFlag
         if let Ok(mut g) = slow.lock() {
             *g = d.clone();
         }
-        std::thread::sleep(Duration::from_secs(1));
+        if woken {
+            // NVIDIA numbers are fresh now; let the collector show them.
+            if let Some(tx) = flags.refresh.lock().ok().and_then(|g| g.clone()) {
+                let _ = tx.send(CollectorCmd::RefreshNow);
+            }
+        }
+        woken = flags.wait_slow(Duration::from_secs(1));
     }
 }
 
@@ -587,6 +619,9 @@ impl CollectorHandle {
         let flags = Arc::new(CollectorFlags::default());
         let (tx, rx): (Sender<CollectorCmd>, Receiver<CollectorCmd>) = channel();
         let on_sample: Arc<Mutex<Option<SampleHook>>> = Arc::default();
+        if let Ok(mut r) = flags.refresh.lock() {
+            *r = Some(tx.clone());
+        }
         let (l2, f2, h2) = (latest.clone(), flags.clone(), on_sample.clone());
         std::thread::Builder::new()
             .name("linuxtm-collector".into())
@@ -656,6 +691,13 @@ impl CollectorHandle {
     pub fn refresh_now(&self) {
         let _ = self.ctl.send(CollectorCmd::RefreshNow);
     }
+    /// The window got focus (e.g. Alt+Tab): it is on top, so take a full reading now, GPU included,
+    /// instead of waiting for the next tick or the next coverage check.
+    pub fn focus_gained(&self) {
+        self.flags.covered.store(false, Ordering::Relaxed);
+        self.refresh_now();
+        self.flags.wake_slow();
+    }
     /// Tell the collector whether the window is visible and whether a static page is shown.
     /// Leaving quiet mode refreshes at once, so the process list is not up to 5 s old.
     pub fn set_view(&self, hidden: bool, static_page: bool) {
@@ -713,6 +755,19 @@ mod tests {
         assert_eq!(cmds.len(), 1);
         assert!(matches!(cmds[0], CollectorCmd::RefreshNow));
         assert!(!h.flags().quiet());
+    }
+
+    #[test]
+    fn focus_refreshes_and_wakes_slow_loop() {
+        let (h, rx) = CollectorHandle::test_handle();
+        h.flags().covered.store(true, Ordering::Relaxed);
+        h.focus_gained();
+        assert!(!h.flags().quiet());
+        assert!(matches!(rx.try_iter().collect::<Vec<_>>()[..], [CollectorCmd::RefreshNow]));
+        let t = Instant::now();
+        assert!(h.flags().wait_slow(Duration::from_secs(5)), "woken, not timed out");
+        assert!(t.elapsed() < Duration::from_secs(1));
+        assert!(!h.flags().wait_slow(Duration::from_millis(20)), "the wake is used up");
     }
 
     #[test]
