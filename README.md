@@ -27,7 +27,7 @@ before, you already know how to use it.
 - **Performance** graphs for CPU, memory, every disk, every network adapter, every GPU (with engine
   graphs) and Intel NPUs, plus a compact graph summary window.
 - **Per-process network and GPU usage**, measured with a small eBPF helper and DRM fdinfo or
-  `nvidia-smi`.
+  NVML (or `nvidia-smi`).
 - **App history** of CPU time, network, disk I/O, notifications and launches per app.
 - **Startup apps** from XDG autostart and systemd user units, with measured startup impact.
 - **Users**, **Details** (30+ columns, priority and affinity) and **Services** (start, stop,
@@ -207,7 +207,7 @@ through `pkexec`.
 | Page | What you get | Where the data comes from |
 |---|---|---|
 | **Processes** | Apps / Background / System groups, apps expand to their child processes and window titles; CPU, Memory, Disk, Network, GPU, Power usage and Power usage trend with heat shading; header totals; End task, End process tree, Efficiency mode, Suspend/Resume, Switch to, Go to details, Open file location, Search online, Create dump file, Properties | `/proc`, X11 `_NET_CLIENT_LIST` + `_NET_WM_PID`, `.desktop` entries |
-| **Performance** | CPU (overall, NUMA nodes or per logical processor, kernel time shading), Memory (composition bar, committed, cached, swap, speed, slots used, form factor, hardware reserved), each Disk (active time, transfer rate, response time, capacity, system disk, swap), each network adapter (send/receive, IPv4/IPv6, link speed, SSID, signal strength, DNS name), each GPU (four engine graphs with pickers, dedicated and shared memory, temperature, driver version and date, OpenGL and Vulkan versions), NPUs; graph summary window; Copy (Ctrl+C) | `/proc/stat`, `/proc/meminfo`, `/proc/diskstats`, `/proc/net/dev`, `/sys`, SMBIOS (via the helper), NetworkManager, `nvidia-smi`, amdgpu sysfs, DRM fdinfo, `/sys/class/accel` |
+| **Performance** | CPU (overall, NUMA nodes or per logical processor, kernel time shading), Memory (composition bar, committed, cached, swap, speed, slots used, form factor, hardware reserved), each Disk (active time, transfer rate, response time, capacity, system disk, swap), each network adapter (send/receive, IPv4/IPv6, link speed, SSID, signal strength, DNS name), each GPU (four engine graphs with pickers, dedicated and shared memory, temperature, driver version and date, OpenGL and Vulkan versions), NPUs; graph summary window; Copy (Ctrl+C) | `/proc/stat`, `/proc/meminfo`, `/proc/diskstats`, `/proc/net/dev`, `/sys`, SMBIOS (via the helper), NetworkManager, NVML (or `nvidia-smi`), amdgpu sysfs, DRM fdinfo, `/sys/class/accel` |
 | **App history** | CPU time, network, metered and non-metered network, downloads, uploads, notifications, disk I/O and launches per app since a date; optionally every process; Delete usage history | Recorded by LinuxTM while it runs, saved in `~/.local/share/linuxtm/app_history.json` |
 | **Startup apps** | Name, publisher (owning package), status, measured startup impact, CPU and disk I/O at startup, running now, disabled time, source, command; Enable/Disable; last firmware (BIOS) time | XDG autostart folders, `systemctl --user`, `systemd-analyze`, the startup recorder |
 | **Users** | One row per signed-in user with client name, CPU/memory/disk/network/GPU totals and GPU engine, expandable to their processes; Connect, Disconnect (lock), Sign out, Send message, Manage user accounts; full account names | `loginctl`, `/etc/passwd`, `/proc` |
@@ -221,8 +221,8 @@ through `pkexec`.
 - **Per-process network usage** counts TCP and UDP bytes (IPv4 and IPv6, including loopback) from
   the moment the helper starts, and needs the extra permissions.
 - **Per-process GPU usage** comes from DRM fdinfo (amdgpu, Intel i915/xe, nouveau, NVIDIA open
-  kernel modules) or, with the proprietary NVIDIA driver, from `nvidia-smi pmon` (refreshed about
-  every 3 seconds).
+  kernel modules) or, with the proprietary NVIDIA driver, from NVML (`libnvidia-ml`, part of the
+  driver), with `nvidia-smi pmon` as a fallback.
 - **Wayland** does not let programs list other windows, so on Wayland apps are recognised by their
   `.desktop` entries and "Switch to" may not work. X11 has full support.
 - **App history** only counts time while LinuxTM is running.
