@@ -93,7 +93,10 @@ pub struct Settings {
     pub group_by_type: bool,
     pub show_kernel_times: bool,
     pub confirm_end_task: bool,
+    /// Show memory as a percentage (the name predates the disk and network ones).
     pub values_as_percent: bool,
+    pub disk_as_percent: bool,
+    pub network_as_percent: bool,
     pub processes_columns: Vec<String>,
     pub details_columns: Vec<String>,
     /// Users page: show the full account name instead of the login name.
@@ -108,6 +111,8 @@ pub struct Settings {
     pub confirm_efficiency: bool,
     /// App history: list every process, not only apps.
     pub history_all_processes: bool,
+    /// App history: keep recording while the window is closed (`linuxtm --record-history`).
+    pub history_in_background: bool,
 }
 
 pub const MAX_RECENT: usize = 10;
@@ -125,6 +130,8 @@ impl Default for Settings {
             show_kernel_times: true,
             confirm_end_task: true,
             values_as_percent: false,
+            disk_as_percent: false,
+            network_as_percent: false,
             processes_columns: ["name", "status", "cpu", "memory", "disk", "network", "gpu", "power"]
                 .map(String::from)
                 .to_vec(),
@@ -137,6 +144,7 @@ impl Default for Settings {
             hide_when_minimized: false,
             confirm_efficiency: true,
             history_all_processes: false,
+            history_in_background: true,
         }
     }
 }

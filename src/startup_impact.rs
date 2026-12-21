@@ -1,6 +1,6 @@
 //! Startup impact: a small recorder (`linuxtm --record-startup`, run from its own autostart entry at
 //! sign-in) measures CPU time and disk I/O of each startup item's processes during the first minute,
-//! and the Startup page reads the result. Also tracks when items were disabled.
+//! and the Startup page reads the result. The same process then goes on as the App history recorder. Also tracks when items were disabled.
 
 use crate::parse::proc::{parse_cgroup_unit, parse_pid_io, parse_pid_stat};
 use crate::startup::Impact;
@@ -199,7 +199,9 @@ pub fn run_recorder() {
     // Autostart entries are launched together; allow ones that started a little before us.
     let from = me.starttime.saturating_sub(30 * clk);
     let to = me.starttime + WINDOW.as_secs() * clk;
-    std::thread::sleep(WINDOW);
+    if crate::sys::sleep_held(WINDOW) == crate::sys::Slept::Stop {
+        std::process::exit(0);
+    }
     let (items, _) = crate::startup::load_startup_items(false);
     let ms = matchers(&items);
     let procs = scan_procs(uid);

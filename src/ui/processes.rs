@@ -4,6 +4,7 @@ use super::table::{self, col, ColumnDef, SortState};
 use super::{theme, PageOut};
 use crate::actions::Action;
 use crate::apps::ProcKind;
+use crate::collect::diskuse::busiest;
 use crate::collect::process::ProcessInfo;
 use crate::collect::Snapshot;
 use crate::settings::{Page, Settings};
@@ -50,6 +51,7 @@ pub struct Row {
     pub cpu: f32,
     pub mem: u64,
     pub disk: f64,
+    pub disk_pct: f32,
     pub net: Option<f64>,
     pub gpu: Option<f32>,
     pub status: String,
@@ -60,6 +62,8 @@ pub struct Row {
 
 pub struct State {
     pub sort: SortState,
+    /// The Disk column shows percents, so it sorts by them.
+    pub disk_pct: bool,
     pub expanded: HashSet<String>,
     pub collapsed_groups: HashSet<ProcKind>,
     pub selected_is_group: bool,
@@ -72,6 +76,7 @@ impl Default for State {
     fn default() -> Self {
         State {
             sort: SortState::new("name", false),
+            disk_pct: false,
             expanded: HashSet::new(),
             collapsed_groups: HashSet::new(),
             selected_is_group: false,
@@ -134,11 +139,13 @@ pub fn app_owner_fn(snap: &Snapshot) -> impl Fn(i32) -> Option<String> {
     move |pid| m.get(&pid).cloned()
 }
 
-fn cmp_rows(a: &Row, b: &Row, sort: &SortState, snap: &Snapshot) -> std::cmp::Ordering {
+fn cmp_rows(a: &Row, b: &Row, st: &State, snap: &Snapshot) -> std::cmp::Ordering {
     use std::cmp::Ordering;
+    let sort = &st.sort;
     let o = match sort.col {
         "cpu" | "power" | "powertrend" => a.cpu.partial_cmp(&b.cpu).unwrap_or(Ordering::Equal),
         "memory" => a.mem.cmp(&b.mem),
+        "disk" if st.disk_pct => a.disk_pct.partial_cmp(&b.disk_pct).unwrap_or(Ordering::Equal),
         "disk" => a.disk.partial_cmp(&b.disk).unwrap_or(Ordering::Equal),
         "network" => a.net.unwrap_or(-1.0).partial_cmp(&b.net.unwrap_or(-1.0)).unwrap_or(Ordering::Equal),
         "gpu" => a.gpu.unwrap_or(-1.0).partial_cmp(&b.gpu.unwrap_or(-1.0)).unwrap_or(Ordering::Equal),
@@ -197,6 +204,7 @@ pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> 
             cpu: ps.iter().map(|p| p.cpu_pct).sum::<f32>().min(100.0),
             mem: ps.iter().map(|p| p.private_bytes).sum(),
             disk: ps.iter().map(|p| p.disk_bps()).sum(),
+            disk_pct: busiest(ps.iter().map(|p| &p.disk_use)),
             net: ps.iter().filter_map(|p| p.net_bps()).reduce(|a, b| a + b),
             gpu: (!gpus.is_empty()).then(|| gpus.iter().sum::<f32>().min(100.0)),
             status: status_of(&ps),
@@ -204,7 +212,7 @@ pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> 
             has_window,
         });
     }
-    parents.sort_by(|a, b| cmp_rows(a, b, &st.sort, snap));
+    parents.sort_by(|a, b| cmp_rows(a, b, st, snap));
     let kinds: &[ProcKind] = if group_by_type { &[ProcKind::App, ProcKind::Background, ProcKind::System] } else { &[ProcKind::App] };
     let mut out = Vec::new();
     for &k in kinds {
@@ -223,6 +231,7 @@ pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> 
                 cpu: 0.0,
                 mem: 0,
                 disk: 0.0,
+                disk_pct: 0.0,
                 net: None,
                 gpu: None,
                 status: String::new(),
@@ -256,6 +265,7 @@ pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> 
                         cpu: p.cpu_pct,
                         mem: p.private_bytes,
                         disk: p.disk_bps(),
+                        disk_pct: p.disk_pct(),
                         net: p.net_bps(),
                         gpu: p.gpu_pct,
                         status: status_of(&[p]),
@@ -264,7 +274,7 @@ pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> 
                         expanded: false,
                     })
                     .collect();
-                kids.sort_by(|a, b| cmp_rows(a, b, &st.sort, snap));
+                kids.sort_by(|a, b| cmp_rows(a, b, st, snap));
                 out.extend(kids);
             }
         }
@@ -294,7 +304,7 @@ fn power_heat(cpu: f32, gpu: f32) -> f32 {
     ((cpu + gpu * 0.5) / 30.0).clamp(0.0, 1.0)
 }
 
-pub fn toolbar(ui: &mut egui::Ui, st: &mut State, settings: &mut Settings, out: &mut PageOut) {
+pub fn toolbar(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut Settings, out: &mut PageOut) {
     ui.menu_button("👁 View ⏷", |ui| {
         if ui.checkbox(&mut settings.group_by_type, "Group by type").changed() {
             out.settings_changed = true;
@@ -309,10 +319,7 @@ pub fn toolbar(ui: &mut egui::Ui, st: &mut State, settings: &mut Settings, out: 
             ui.close();
         }
         ui.separator();
-        ui.label(RichText::new("Memory values").small());
-        if ui.radio_value(&mut settings.values_as_percent, false, "Values").clicked() || ui.radio_value(&mut settings.values_as_percent, true, "Percents").clicked() {
-            out.settings_changed = true;
-        }
+        ui.menu_button("Resource values", |ui| super::resource_values_menu(ui, snap, settings, out));
     });
 }
 
@@ -338,14 +345,7 @@ fn row_menu(ui: &mut egui::Ui, r: &Row, st: &mut State, snap: &Snapshot, setting
             ui.close();
         }
     }
-    ui.menu_button("Resource values", |ui| {
-        ui.menu_button("Memory", |ui| {
-            if ui.radio_value(&mut settings.values_as_percent, false, "Values").clicked() || ui.radio_value(&mut settings.values_as_percent, true, "Percents").clicked() {
-                out.settings_changed = true;
-                ui.close();
-            }
-        });
-    });
+    ui.menu_button("Resource values", |ui| super::resource_values_menu(ui, snap, settings, out));
     if let Some(p) = p {
         let on = p.efficiency;
         if ui.add(egui::Button::new("Efficiency mode").selected(on)).clicked() {
@@ -384,7 +384,7 @@ fn row_menu(ui: &mut egui::Ui, r: &Row, st: &mut State, snap: &Snapshot, setting
         ui.close();
     }
     if ui.button("Properties").clicked() {
-        out.dialogs.push(super::dialogs::properties(snap, pid));
+        out.dialogs.push(super::properties::process(snap, pid));
         ui.close();
     }
 }
@@ -396,6 +396,8 @@ fn toggle(st: &mut State, key: &str) {
 }
 
 pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut Settings, q: &str, selected: &mut Option<i32>, out: &mut PageOut) {
+    let usage = super::Usage::new(snap, settings);
+    st.disk_pct = usage.disk_pct;
     // Expand all request
     if st.expanded.remove("__all__") {
         let rows = build_rows(snap, st, settings.group_by_type, q);
@@ -425,7 +427,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
     let dark = ui.visuals().dark_mode;
     let mem_total = snap.mem.info.total.max(1) as f32;
     let net_total: f32 = snap.nets.iter().map(|n| n.send.last() + n.recv.last()).sum();
-    let net_cap: f32 = snap.nets.iter().filter_map(|n| n.link_mbps).map(|m| m as f32 * 125_000.0).sum();
+    let net_cap = usage.net_cap as f32;
     let totals: HashMap<&str, String> = [
         ("cpu", format!("{:.0}%", snap.cpu.total.last())),
         ("memory", format!("{:.0}%", snap.mem.used.last())),
@@ -510,7 +512,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
             };
             row.set_selected(is_sel);
             for c in &cols {
-                row.col(|ui| cell(ui, c, r, snap, settings, st, dark, mem_total));
+                row.col(|ui| cell(ui, c, r, snap, &usage, st, dark, mem_total));
             }
             let resp = row.response();
             if resp.clicked() || resp.secondary_clicked() {
@@ -549,7 +551,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cell(ui: &mut egui::Ui, c: &ColumnDef, r: &Row, snap: &Snapshot, settings: &Settings, st: &mut State, dark: bool, mem_total: f32) {
+fn cell(ui: &mut egui::Ui, c: &ColumnDef, r: &Row, snap: &Snapshot, usage: &super::Usage, st: &mut State, dark: bool, mem_total: f32) {
     if let RowKind::Group(..) = r.kind {
         if c.id == "name" {
             let arrow = if r.expanded { "⏷" } else { "⏵" };
@@ -598,17 +600,16 @@ fn cell(ui: &mut egui::Ui, c: &ColumnDef, r: &Row, snap: &Snapshot, settings: &S
         }
         "memory" => {
             table::heat_bg(ui, r.mem as f32 / mem_total * 4.0);
-            let t = if settings.values_as_percent { format!("{:.1}%", r.mem as f32 / mem_total * 100.0) } else { util::fmt_bytes(r.mem) };
-            table::cell_text(ui, true, t);
+            table::cell_text(ui, true, usage.mem(r.mem));
         }
         "disk" => {
-            table::heat_bg(ui, (r.disk / (100.0 * 1024.0 * 1024.0)) as f32);
-            table::cell_text(ui, true, util::fmt_rate(r.disk));
+            table::heat_bg(ui, if usage.disk_pct { r.disk_pct / 50.0 } else { (r.disk / (100.0 * 1024.0 * 1024.0)) as f32 });
+            table::cell_text(ui, true, usage.disk(r.disk, r.disk_pct));
         }
         "network" => match r.net {
             Some(n) => {
                 table::heat_bg(ui, (n / (10.0 * 1024.0 * 1024.0)) as f32);
-                table::cell_text(ui, true, util::fmt_mbps(n));
+                table::cell_text(ui, true, usage.net(n));
             }
             None => {
                 table::cell_text(ui, true, RichText::new("—").color(super::muted(ui)));
@@ -696,6 +697,7 @@ mod tests {
             cpu_pct: cpu,
             disk_read_bps: 0.0,
             disk_write_bps: 0.0,
+            disk_use: vec![],
             gpu_pct: None,
             gpu_engines: vec![],
             gpu_pdev: None,
@@ -753,6 +755,23 @@ mod tests {
         assert_eq!(rows[2].kind, RowKind::Window);
         assert_eq!(rows[2].name, "Mozilla Firefox");
         assert!(rows.iter().any(|r| r.kind == RowKind::Child && r.pid == Some(11)));
+    }
+
+    #[test]
+    fn disk_sorts_by_what_it_shows() {
+        let mut s = snap();
+        let ps = Arc::make_mut(&mut s.processes);
+        // The browser moves more bytes, but keeps its disk busy for less time.
+        ps[0].disk_read_bps = 9e6;
+        ps[0].disk_use = vec![((259, 0), 4.0)];
+        ps[1].disk_use = vec![((259, 0), 1.0), ((8, 0), 2.0)];
+        ps[2].disk_read_bps = 1e6;
+        ps[2].disk_use = vec![((8, 0), 60.0)];
+        let mut st = State { sort: SortState::new("disk", true), ..Default::default() };
+        let first = |st: &State| build_rows(&s, st, false, "").iter().map(|r| (r.pid, r.disk_pct)).next();
+        assert_eq!(first(&st), Some((Some(10), 5.0)));
+        st.disk_pct = true;
+        assert_eq!(first(&st), Some((Some(20), 60.0)));
     }
 
     #[test]

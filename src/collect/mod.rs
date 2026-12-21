@@ -2,6 +2,7 @@
 
 pub mod cpu;
 pub mod disk;
+pub mod diskuse;
 pub mod gpu;
 pub mod history;
 pub mod memory;
@@ -49,6 +50,8 @@ pub struct Snapshot {
     pub self_uid: u32,
     pub interval: Duration,
     pub net_helper: NetHelper,
+    /// The helper measures disk time, so `ProcessInfo::disk_use` is known.
+    pub disk_times: bool,
     pub npus: Vec<npu::NpuState>,
     /// Memory slots/speed from the root helper; None without it.
     pub mem_hw: Option<crate::parse::hwinfo::MemHw>,
@@ -68,6 +71,7 @@ pub enum NetHelper {
 }
 
 pub const NETSTATS_PATH: &str = "/run/linuxtm/netstats";
+pub const DISKSTATS_PATH: &str = "/run/linuxtm/diskstats";
 pub const HWINFO_PATH: &str = "/run/linuxtm/hwinfo";
 
 /// Read the helper's counters if the file is fresh (updated in the last 5 seconds).
@@ -81,6 +85,17 @@ pub fn read_netstats(path: &Path) -> (NetHelper, HashMap<i32, (u64, u64)>) {
         Ok(s) => (NetHelper::Running, crate::parse::net::parse_netstats(&s)),
         Err(_) => (NetHelper::Missing, HashMap::new()),
     }
+}
+
+/// Fill in each process's network counters from the helper, if it is running.
+pub fn add_net(samples: &mut [process::ProcSample]) -> NetHelper {
+    let (helper, netstats) = read_netstats(Path::new(NETSTATS_PATH));
+    if helper == NetHelper::Running {
+        for s in samples.iter_mut().filter(|s| !s.info.kernel_thread) {
+            s.net = Some(netstats.get(&s.pid).copied().unwrap_or((0, 0)));
+        }
+    }
+    helper
 }
 
 impl Snapshot {
@@ -177,6 +192,18 @@ pub fn parse_nm_metered(s: &str) -> Option<bool> {
     }
 }
 
+/// Ask NetworkManager (through `gdbus`) whether the connection is metered.
+pub fn read_metered() -> Option<bool> {
+    crate::util::run_capture(
+        "gdbus",
+        &[
+            "call", "--system", "--dest", "org.freedesktop.NetworkManager", "--object-path", "/org/freedesktop/NetworkManager", "--method",
+            "org.freedesktop.DBus.Properties.Get", "org.freedesktop.NetworkManager", "Metered",
+        ],
+    )
+    .and_then(|s| parse_nm_metered(&s))
+}
+
 /// GPU rows and per-process use from `nvidia-smi` (the fallback without NVML).
 fn nvidia_smi(on: bool) -> (Vec<NvidiaRow>, Option<HashMap<i32, gpu::PmonRow>>) {
     if !on {
@@ -253,14 +280,7 @@ fn slow_loop(slow: Arc<Mutex<SlowData>>, want_nv: bool, flags: Arc<CollectorFlag
         // Also while quiet: App history splits traffic by it.
         if gdbus && due(t_metered, 30) {
             t_metered = Some(Instant::now());
-            d.metered = crate::util::run_capture(
-                "gdbus",
-                &[
-                    "call", "--system", "--dest", "org.freedesktop.NetworkManager", "--object-path", "/org/freedesktop/NetworkManager", "--method",
-                    "org.freedesktop.DBus.Properties.Get", "org.freedesktop.NetworkManager", "Metered",
-                ],
-            )
-            .and_then(|s| parse_nm_metered(&s));
+            d.metered = read_metered();
         }
         if !versions_done && flags.want_gpu_versions.load(Ordering::Relaxed) {
             versions_done = true;
@@ -289,6 +309,7 @@ pub struct Collector {
     cpu_static: Arc<CpuStatic>,
     mem: MemState,
     disks: DiskTracker,
+    disk_use: diskuse::DiskUseTracker,
     nets: NetTracker,
     gpu_devs: Vec<GpuDevice>,
     gpus: Vec<GpuState>,
@@ -320,6 +341,7 @@ struct ProcData {
     windows: Arc<HashMap<i32, Vec<String>>>,
     have_windows: bool,
     net_helper: NetHelper,
+    disk_times: bool,
 }
 
 struct Names {
@@ -379,6 +401,7 @@ impl Collector {
             cpu_static: Arc::new(CpuStatic::load()),
             mem: MemState::default(),
             disks: DiskTracker::default(),
+            disk_use: Default::default(),
             nets: NetTracker::default(),
             gpu_devs,
             gpus,
@@ -508,22 +531,22 @@ impl Collector {
             .unwrap_or_default();
         // Processes
         if full {
-            let opts = process::SampleOpts { cycles: self.flags.want_cycles.load(Ordering::Relaxed), drm: !self.flags.quiet() && !self.gpu_devs.is_empty() };
+            let opts = process::SampleOpts { cycles: self.flags.want_cycles.load(Ordering::Relaxed), drm: !self.flags.quiet() && !self.gpu_devs.is_empty(), only_uid: None };
             let mut samples = self.procs.sample_all(Path::new("/proc"), opts);
-            let (net_helper, netstats) = read_netstats(Path::new(NETSTATS_PATH));
-            if net_helper == NetHelper::Running {
-                for s in &mut samples {
-                    if !s.info.kernel_thread {
-                        s.net = Some(netstats.get(&s.pid).copied().unwrap_or((0, 0)));
-                    }
-                }
-            }
+            let net_helper = add_net(&mut samples);
             let mut processes = self.procs.update(samples, now, self.cpu.per_core.len().max(1));
             self.cpu.processes = processes.iter().filter(|p| !p.sample.info.kernel_thread).count() as u32;
             self.cpu.threads = processes.iter().map(|p| p.sample.threads).sum();
             if let Some(pm) = &pmon {
                 merge_pmon(&mut processes, pm);
             }
+            self.disk_use.update(Path::new(DISKSTATS_PATH));
+            if let Some(m) = &self.disk_use.by_pid {
+                for p in &mut processes {
+                    p.disk_use = m.get(&p.pid()).cloned().unwrap_or_default();
+                }
+            }
+            self.pd.disk_times = self.disk_use.by_pid.is_some();
             self.pd.net_helper = net_helper;
             self.pd.processes = Arc::new(processes);
         }
@@ -544,7 +567,13 @@ impl Collector {
         };
         let single = self.gpu_devs.len() == 1;
         for (st, dev) in self.gpus.iter_mut().zip(&self.gpu_devs) {
-            st.update(dev, &nv, if single { fd_sum } else { None });
+            let slot = st.pci_slot.to_lowercase();
+            let fd_shared = processes
+                .iter()
+                .filter(|p| single || p.gpu_pdev.as_deref().is_some_and(|d| d.ends_with(&slot)))
+                .filter_map(|p| p.gpu_shared)
+                .reduce(|a, b| a + b);
+            st.update(dev, &nv, if single { fd_sum } else { None }, fd_shared);
             // Device engine use = sum over the processes on this GPU.
             let mut eng: Vec<(&'static str, f32)> = Vec::new();
             for p in processes.iter().filter(|p| single || p.gpu_pdev.as_deref().is_some_and(|d| d.ends_with(&st.pci_slot.to_lowercase()))) {
@@ -581,6 +610,7 @@ impl Collector {
             windows: pd.windows.clone(),
             have_windows: pd.have_windows,
             net_helper: pd.net_helper,
+            disk_times: pd.disk_times,
             cpu: self.cpu.clone(),
             cpu_static: self.cpu_static.clone(),
             mem: self.mem.clone(),

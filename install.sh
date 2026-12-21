@@ -8,8 +8,8 @@
 #   * /usr/local/bin/linuxtm gets the file capabilities cap_sys_ptrace,cap_sys_nice in the
 #     *permitted* set only. LinuxTM switches them on just for its background threads, to read
 #     other users' disk usage and to set High/Realtime priority without a password prompt.
-#   * linuxtm-netd, a small root service, counts network bytes per process with eBPF and
-#     writes them to /run/linuxtm/netstats for the Network column.
+#   * linuxtm-netd, a small root service, counts network bytes and disk time per process with
+#     eBPF and writes them to /run/linuxtm for the Network column and disk percentages.
 set -e
 cd "$(dirname "$0")"
 
@@ -34,14 +34,15 @@ BIN="${XDG_BIN_HOME:-$HOME/.local/bin}"
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
 
-# Startup impact recorder: runs once at each sign-in, measures startup apps for 60 s, then exits.
+# Background recorder: starts at each sign-in, measures startup apps for 60 s, then keeps App history
+# while the LinuxTM window is closed.
 install_recorder() {
     mkdir -p "$AUTOSTART"
     cat > "$AUTOSTART/linuxtm-startup-recorder.desktop" <<EOD
 [Desktop Entry]
 Type=Application
-Name=LinuxTM startup recorder
-Comment=Measures the startup impact of your startup apps for LinuxTM
+Name=LinuxTM background recorder
+Comment=Measures startup impact and keeps App history while LinuxTM is closed
 Exec=$1 --record-startup
 NoDisplay=true
 Terminal=false

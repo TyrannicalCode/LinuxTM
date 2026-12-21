@@ -50,6 +50,7 @@ fn user_key(id: &str, u: &crate::users::UserRow) -> (f64, String) {
         "cpu" => (u.cpu_pct as f64, String::new()),
         "memory" => (u.mem_bytes as f64, String::new()),
         "disk" => (u.disk_bps, String::new()),
+        "diskpct" => (u.disk_pct as f64, String::new()),
         "network" => (u.net_bps.unwrap_or(-1.0), String::new()),
         "gpu" => (u.gpu_pct.map(|g| g as f64).unwrap_or(-1.0), String::new()),
         "client" => (0.0, u.sessions.iter().find_map(|s| s.remote_host.clone()).unwrap_or_default()),
@@ -64,6 +65,7 @@ fn proc_key(id: &str, p: &crate::collect::process::ProcessInfo, snap: &Snapshot)
         "cpu" => (p.cpu_pct as f64, String::new()),
         "memory" => (p.private_bytes as f64, String::new()),
         "disk" => (p.disk_bps(), String::new()),
+        "diskpct" => (p.disk_pct() as f64, String::new()),
         "network" => (p.net_bps().unwrap_or(-1.0), String::new()),
         "gpu" => (p.gpu_pct.map(|g| g as f64).unwrap_or(-1.0), String::new()),
         "gpuengine" => (0.0, super::gpu_engine_text(snap, std::iter::once(p)).unwrap_or_default()),
@@ -131,7 +133,11 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
     st.loader.ensure(ui.ctx(), Duration::from_secs(10), force, load_sessions);
     let sessions = st.loader.value.clone().unwrap_or_default();
     let mut users: Vec<_> = aggregate_users(snap, &sessions).into_iter().filter(|u| q.is_empty() || u.name.to_lowercase().contains(q)).collect();
-    let sort = st.sort;
+    let usage = super::Usage::new(snap, settings);
+    let mut sort = st.sort;
+    if sort.col == "disk" && usage.disk_pct {
+        sort.col = "diskpct";
+    }
     users.sort_by(|a, b| cmp_keys(user_key(sort.col, a), user_key(sort.col, b), &sort).then_with(|| a.uid.cmp(&b.uid)));
     // Flatten rows: (Some(user idx), None) = user row; (Some, Some(pid)) = process row
     let mut rows: Vec<(usize, Option<i32>)> = Vec::new();
@@ -214,11 +220,10 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
                     });
                     row.col(|ui| {
                         super::table::heat_bg(ui, u.mem_bytes as f32 / mem_total * 2.0);
-                        let t = if settings.values_as_percent { format!("{:.1}%", u.mem_bytes as f32 / mem_total * 100.0) } else { util::fmt_bytes(u.mem_bytes) };
-                        super::table::cell_text(ui, true, t);
+                        super::table::cell_text(ui, true, usage.mem(u.mem_bytes));
                     });
-                    row.col(|ui| super::table::cell_text(ui, true, util::fmt_rate(u.disk_bps)));
-                    row.col(|ui| net_cell(ui, u.net_bps, snap));
+                    row.col(|ui| super::table::cell_text(ui, true, usage.disk(u.disk_bps, u.disk_pct)));
+                    row.col(|ui| net_cell(ui, u.net_bps, snap, &usage));
                     row.col(|ui| super::table::cell_text(ui, true, u.gpu_pct.map(|g| format!("{g:.0}%")).unwrap_or_else(|| "—".into())));
                     row.col(|ui| {
                         ui.label(super::gpu_engine_text(snap, u.pids.iter().filter_map(|p| snap.proc(*p))).unwrap_or_default());
@@ -289,9 +294,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
                         super::table::heat_bg(ui, p.cpu_pct / 50.0);
                         super::table::cell_text(ui, true, format!("{:.1}%", p.cpu_pct));
                     });
-                    row.col(|ui| super::table::cell_text(ui, true, util::fmt_bytes(p.private_bytes)));
-                    row.col(|ui| super::table::cell_text(ui, true, util::fmt_rate(p.disk_bps())));
-                    row.col(|ui| net_cell(ui, p.net_bps(), snap));
+                    row.col(|ui| super::table::cell_text(ui, true, usage.mem(p.private_bytes)));
+                    row.col(|ui| super::table::cell_text(ui, true, usage.disk(p.disk_bps(), p.disk_pct())));
+                    row.col(|ui| net_cell(ui, p.net_bps(), snap, &usage));
                     row.col(|ui| super::table::cell_text(ui, true, p.gpu_pct.map(|g| format!("{g:.0}%")).unwrap_or_else(|| "—".into())));
                     row.col(|ui| {
                         ui.label(super::gpu_engine_text(snap, std::iter::once(p)).unwrap_or_default());
@@ -313,9 +318,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
     });
 }
 
-fn net_cell(ui: &mut egui::Ui, v: Option<f64>, snap: &Snapshot) {
+fn net_cell(ui: &mut egui::Ui, v: Option<f64>, snap: &Snapshot, usage: &super::Usage) {
     match v {
-        Some(n) => super::table::cell_text(ui, true, util::fmt_mbps(n)),
+        Some(n) => super::table::cell_text(ui, true, usage.net(n)),
         None => {
             super::table::cell_text(ui, true, RichText::new("—").color(super::muted(ui)));
             ui.response().on_hover_text(super::net_unavailable_text(snap));

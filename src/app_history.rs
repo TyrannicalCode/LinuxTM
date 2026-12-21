@@ -1,4 +1,6 @@
-//! Per-app resource usage history, kept by LinuxTM itself while it runs.
+//! Per-app resource usage history. The window records it while open, and the background recorder
+//! (`crate::recorder`) while it is closed; the file carries each process's last counters, so whoever
+//! records next continues where the other stopped.
 
 use crate::collect::Snapshot;
 use serde::{Deserialize, Serialize};
@@ -35,17 +37,55 @@ fn yes() -> bool {
     true
 }
 
-/// (cpu ticks, disk bytes, network (tx, rx)) at the previous sample.
-type LastSample = (u64, u64, Option<(u64, u64)>);
+/// Counters of a process up to which its use is already in the history.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct Counted {
+    pid: i32,
+    starttime: u64,
+    cpu_ticks: u64,
+    disk: u64,
+    /// (sent, received)
+    net: Option<(u64, u64)>,
+    /// Its launch was counted, or it was already running when recording first began.
+    launched: bool,
+}
+
+/// When the last sample was taken: which boot, and clock ticks since it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct SampledAt {
+    boot: String,
+    ticks: u64,
+}
+
+fn boot_id() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default().trim().to_string()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppHistory {
     pub since: u64,
     pub apps: BTreeMap<String, AppUsage>,
-    #[serde(skip)]
-    last: HashMap<(i32, u64), LastSample>,
+    #[serde(default, with = "counted_list")]
+    last: HashMap<(i32, u64), Counted>,
+    /// None until the first sample ever, and in files from before v0.6.
+    #[serde(default)]
+    sampled_at: Option<SampledAt>,
     #[serde(skip)]
     last_proc_seq: u64,
+}
+
+/// JSON has no tuple keys, so the map is stored as a list.
+mod counted_list {
+    use super::Counted;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::collections::HashMap;
+
+    pub fn serialize<S: Serializer>(m: &HashMap<(i32, u64), Counted>, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(m.values())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<HashMap<(i32, u64), Counted>, D::Error> {
+        Ok(Vec::<Counted>::deserialize(d)?.into_iter().map(|c| ((c.pid, c.starttime), c)).collect())
+    }
 }
 
 pub fn default_path() -> PathBuf {
@@ -54,7 +94,7 @@ pub fn default_path() -> PathBuf {
 
 impl Default for AppHistory {
     fn default() -> Self {
-        AppHistory { since: crate::util::now_unix(), apps: BTreeMap::new(), last: HashMap::new(), last_proc_seq: 0 }
+        AppHistory { since: crate::util::now_unix(), apps: BTreeMap::new(), last: HashMap::new(), sampled_at: None, last_proc_seq: 0 }
     }
 }
 
@@ -70,7 +110,10 @@ impl AppHistory {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        std::fs::write(path, serde_json::to_string_pretty(self).unwrap_or_default())
+        // Renamed into place, so a crash never leaves half a file.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string(self).unwrap_or_default())?;
+        std::fs::rename(tmp, path)
     }
 
     pub fn reset(&mut self) {
@@ -101,49 +144,59 @@ impl AppHistory {
         self.last_proc_seq = snap.proc_seq;
         let clk = crate::sys::clk_tck();
         let now = crate::util::now_unix();
-        let mut next = HashMap::new();
+        let at = SampledAt { boot: boot_id(), ticks: (snap.cpu.uptime.as_secs_f64() * clk as f64) as u64 };
+        let prev_at = self.sampled_at.replace(at.clone());
+        let same_boot = prev_at.as_ref().is_some_and(|p| p.boot == at.boot);
+        // Started since the last sample, so all of its use is still uncounted.
+        let is_new = |starttime: u64| prev_at.as_ref().is_some_and(|p| !same_boot || starttime >= p.ticks);
+        let last = if same_boot { std::mem::take(&mut self.last) } else { HashMap::new() };
         for p in snap.processes.iter() {
             if p.sample.uid != snap.self_uid {
                 continue;
             }
+            let s = &p.sample;
+            let disk = s.io.map(|i| i.read_bytes + i.write_bytes).unwrap_or(0);
+            let cur = Counted { pid: s.pid, starttime: s.starttime, cpu_ticks: s.cpu_ticks, disk, net: s.net, launched: false };
+            let prev = last.get(&s.key()).copied().unwrap_or_else(|| {
+                if is_new(s.starttime) {
+                    Counted { cpu_ticks: 0, disk: 0, net: Some((0, 0)), ..cur }
+                } else {
+                    // Already running when recording began: count from here on.
+                    Counted { launched: prev_at.is_none(), ..cur }
+                }
+            });
             let (app, is_app) = match app_of(p.pid()) {
                 Some(a) => (a, true),
                 None if all => (snap.name_of(p.pid()), false),
-                None => continue,
+                None => {
+                    // Not an app so far. Its use stays uncounted until its window appears.
+                    self.last.insert(s.key(), prev);
+                    continue;
+                }
             };
-            let key = p.sample.key();
-            let disk = p.sample.io.map(|i| i.read_bytes + i.write_bytes).unwrap_or(0);
-            let cur = (p.sample.cpu_ticks, disk, p.sample.net);
             let entry = self.apps.entry(app.clone()).or_insert_with(|| AppUsage { is_app, ..Default::default() });
             entry.is_app |= is_app;
-            match self.last.get(&key) {
-                Some(prev) => {
-                    entry.cpu_time_ms += cur.0.saturating_sub(prev.0) * 1000 / clk;
-                    entry.disk_bytes += cur.1.saturating_sub(prev.1);
-                    if let (Some((atx, arx)), Some((btx, brx))) = (prev.2, cur.2) {
-                        let (dtx, drx) = (btx.saturating_sub(atx), brx.saturating_sub(arx));
-                        entry.net_bytes += dtx + drx;
-                        entry.net_tx += dtx;
-                        entry.net_rx += drx;
-                        if snap.metered == Some(true) {
-                            entry.metered_bytes += dtx + drx;
-                        } else {
-                            entry.non_metered_bytes += dtx + drx;
-                        }
-                    }
-                }
-                None => {
-                    // First sighting: count a launch for the app's root process only.
-                    let parent_same = app_of(p.sample.ppid).map(|a| a == app).unwrap_or(false);
-                    if !parent_same && self.last_proc_seq > 1 {
-                        entry.launches += 1;
-                    }
+            entry.cpu_time_ms += cur.cpu_ticks.saturating_sub(prev.cpu_ticks) * 1000 / clk;
+            entry.disk_bytes += cur.disk.saturating_sub(prev.disk);
+            if let (Some((atx, arx)), Some((btx, brx))) = (prev.net, cur.net) {
+                let (dtx, drx) = (btx.saturating_sub(atx), brx.saturating_sub(arx));
+                entry.net_bytes += dtx + drx;
+                entry.net_tx += dtx;
+                entry.net_rx += drx;
+                if snap.metered == Some(true) {
+                    entry.metered_bytes += dtx + drx;
+                } else {
+                    entry.non_metered_bytes += dtx + drx;
                 }
             }
+            // One launch per app start: only its root process counts.
+            if !prev.launched && app_of(s.ppid).as_ref() != Some(&app) {
+                entry.launches += 1;
+            }
             entry.last_seen = now;
-            next.insert(key, cur);
+            self.last.insert(s.key(), Counted { launched: true, net: cur.net.or(prev.net), ..cur });
         }
-        self.last = next;
+        // Processes that have ended are dropped with `last`.
     }
 }
 
@@ -185,6 +238,7 @@ mod tests {
                 cpu_pct: 0.0,
                 disk_read_bps: 0.0,
                 disk_write_bps: 0.0,
+                disk_use: vec![],
                 gpu_pct: None,
                 gpu_engines: vec![],
                 gpu_pdev: None,
@@ -232,6 +286,61 @@ mod tests {
         assert_eq!(h.last_proc_seq, 1, "a light tick is not folded in again");
         h.record(&Snapshot { proc_seq: 2, ..snap(3, 200) }, &f, false);
         assert_eq!(h.apps["Editor"].cpu_time_ms, before.cpu_time_ms + 1000 * 100 / crate::sys::clk_tck());
+    }
+
+    fn at(mut s: Snapshot, uptime_ticks: u64, starttime: u64) -> Snapshot {
+        s.cpu.uptime = Duration::from_secs_f64(uptime_ticks as f64 / crate::sys::clk_tck() as f64);
+        let mut p = s.processes.to_vec();
+        p[0].sample.starttime = starttime;
+        s.processes = p.into();
+        s
+    }
+
+    #[test]
+    fn the_next_recorder_continues_from_the_file() {
+        let clk = crate::sys::clk_tck();
+        let f = |pid: i32| (pid == 10).then(|| "Editor".to_string());
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("h.json");
+        let mut window = AppHistory::default();
+        window.record(&at(snap(1, 50 * clk), 1000 * clk, 5), &f, false);
+        assert_eq!(window.apps["Editor"].cpu_time_ms, 0, "use from before the first sample ever is not counted");
+        assert_eq!(window.apps["Editor"].launches, 0);
+        window.save(&path).unwrap();
+        // Another program instance picks the same process up later: only the difference counts.
+        let mut rec = AppHistory::load(&path);
+        rec.record(&at(snap(1, 53 * clk), 1010 * clk, 5), &f, false);
+        assert_eq!((rec.apps["Editor"].cpu_time_ms, rec.apps["Editor"].launches), (3000, 0));
+        // A process started since the last sample counts in full, launch included.
+        rec.record(&at(snap(2, 2 * clk), 1020 * clk, 1015 * clk), &f, false);
+        assert_eq!((rec.apps["Editor"].cpu_time_ms, rec.apps["Editor"].launches), (5000, 1));
+        rec.record(&at(snap(3, 2 * clk), 1030 * clk, 1015 * clk), &f, false);
+        assert_eq!((rec.apps["Editor"].cpu_time_ms, rec.apps["Editor"].launches), (5000, 1), "nothing twice");
+    }
+
+    #[test]
+    fn after_a_reboot_everything_running_is_new() {
+        let clk = crate::sys::clk_tck();
+        let f = |pid: i32| (pid == 10).then(|| "Editor".to_string());
+        let mut h = AppHistory::default();
+        h.record(&at(snap(1, 50 * clk), 9000 * clk, 5), &f, false);
+        h.sampled_at.as_mut().unwrap().boot = "another boot".into();
+        // Same pid and start time as before the reboot, but a different process.
+        h.record(&at(snap(2, 4 * clk), 100 * clk, 5), &f, false);
+        assert_eq!((h.apps["Editor"].cpu_time_ms, h.apps["Editor"].launches), (4000, 1));
+    }
+
+    #[test]
+    fn use_before_the_window_appears_is_counted() {
+        let clk = crate::sys::clk_tck();
+        let none = |_: i32| None::<String>;
+        let f = |pid: i32| (pid == 10).then(|| "Editor".to_string());
+        let mut h = AppHistory::default();
+        h.record(&Snapshot { processes: Default::default(), ..at(snap(1, 0), 100 * clk, 5) }, &none, false);
+        h.record(&at(snap(2, 2 * clk), 110 * clk, 105 * clk), &none, false);
+        assert!(h.apps.is_empty());
+        h.record(&at(snap(3, 3 * clk), 120 * clk, 105 * clk), &f, false);
+        assert_eq!((h.apps["Editor"].cpu_time_ms, h.apps["Editor"].launches), (3000, 1));
     }
 
     #[test]

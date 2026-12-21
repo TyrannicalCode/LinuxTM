@@ -296,8 +296,9 @@ impl GpuState {
     }
 
     /// Update from sysfs (AMD), NVML or nvidia-smi rows (NVIDIA) or the fdinfo sum fallback.
+    /// `fdinfo_shared` (summed over the processes on this GPU) is used when the driver has no total.
     /// A runtime-suspended GPU is left asleep and shows 0%.
-    pub fn update(&mut self, d: &GpuDevice, nv: &[NvidiaRow], fdinfo_util: Option<f32>) {
+    pub fn update(&mut self, d: &GpuDevice, nv: &[NvidiaRow], fdinfo_util: Option<f32>, fdinfo_shared: Option<u64>) {
         let dev = &d.device_dir;
         let mut util = None;
         let slot = self.pci_slot.to_lowercase();
@@ -310,6 +311,8 @@ impl GpuState {
                 self.name = n;
             }
         }
+        // Not reported unless a source below says otherwise.
+        self.shared_used = self.shared_used.filter(|_| asleep).map(|_| 0);
         if asleep {
             util = Some(0.0);
         } else if let Some(r) = row() {
@@ -341,6 +344,7 @@ impl GpuState {
             }
         }
         self.util.push(util.or(fdinfo_util).unwrap_or(0.0).clamp(0.0, 100.0));
+        self.shared_used = self.shared_used.or(fdinfo_shared);
         let mp = if self.mem_total > 0 { self.mem_used as f32 / self.mem_total as f32 * 100.0 } else { 0.0 };
         self.mem.push(mp);
         if self.shared_total.is_none() {
@@ -360,7 +364,8 @@ impl GpuState {
             }
         }
         for (label, ring) in &mut self.engines {
-            let v = vals.iter().filter(|(l, _)| l == label).map(|x| x.1).sum::<f32>().min(100.0);
+            // An empty f32 sum is -0.0, which would show as "-0%".
+            let v = vals.iter().filter(|(l, _)| l == label).fold(0.0, |a, x| a + x.1).min(100.0);
             ring.push(v);
         }
     }
@@ -416,20 +421,43 @@ mod tests {
     }
 
     #[test]
+    fn shared_memory_from_fdinfo_or_unreported() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = GpuDevice {
+            device_dir: dir.path().to_path_buf(),
+            vendor: GpuVendor::Intel,
+            name: "Intel".into(),
+            driver: "i915".into(),
+            pci_slot: "0000:00:02.0".into(),
+            name_pending: false,
+        };
+        let mut g = GpuState::new(0, &d);
+        g.update(&d, &[], None, None);
+        assert_eq!(g.shared_used, None);
+        g.update(&d, &[], None, Some(1 << 30));
+        assert_eq!(g.shared_used, Some(1 << 30));
+        assert!(g.shared_ring.last() > 0.0);
+        // The driver's own total (amdgpu) wins over the sum.
+        std::fs::write(dir.path().join("mem_info_gtt_used"), "4096\n").unwrap();
+        g.update(&d, &[], None, Some(1 << 30));
+        assert_eq!(g.shared_used, Some(4096));
+    }
+
+    #[test]
     fn nvidia_row_only_for_awake_nvidia_gpu() {
         let dir = tempfile::tempdir().unwrap();
         let dev = |vendor, slot: &str| GpuDevice { device_dir: dir.path().join(slot), vendor, name: "x".into(), driver: "none".into(), pci_slot: slot.into(), name_pending: false };
         let row = NvidiaRow { name: "n".into(), util: 77.0, mem_used: 1, mem_total: 2, temp: None, driver: String::new(), bus_id: "00000000:99:00.0".into() };
         let (intel, nvidia) = (dev(GpuVendor::Intel, "0000:00:02.0"), dev(GpuVendor::Nvidia, "0000:01:00.0"));
         let mut g = GpuState::new(0, &intel);
-        g.update(&intel, std::slice::from_ref(&row), None);
+        g.update(&intel, std::slice::from_ref(&row), None, None);
         assert_eq!(g.util.last(), 0.0, "an NVIDIA row never fills another vendor's GPU");
         let mut g = GpuState::new(1, &nvidia);
-        g.update(&nvidia, std::slice::from_ref(&row), None);
+        g.update(&nvidia, std::slice::from_ref(&row), None, None);
         assert_eq!(g.util.last(), 77.0, "a lone row belongs to the lone NVIDIA GPU");
         std::fs::create_dir_all(nvidia.device_dir.join("power")).unwrap();
         std::fs::write(nvidia.device_dir.join("power/runtime_status"), "suspended\n").unwrap();
-        g.update(&nvidia, std::slice::from_ref(&row), None);
+        g.update(&nvidia, std::slice::from_ref(&row), None, None);
         assert_eq!(g.util.last(), 0.0, "a sleeping GPU shows 0%");
     }
 
@@ -496,7 +524,7 @@ mod tests {
         let mut g = GpuState::new(0, &devs[0]);
         assert!(g.name_pending);
         std::fs::write(dev.join("power/runtime_status"), "active\n").unwrap();
-        g.update(&devs[0], &[], None);
+        g.update(&devs[0], &[], None, None);
         assert!(!g.name_pending);
     }
 

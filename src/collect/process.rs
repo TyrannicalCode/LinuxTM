@@ -26,7 +26,8 @@ pub struct GpuSample {
     pub pdev: Option<String>,
     pub engines: Vec<(String, u64)>,
     pub dedicated: u64,
-    pub shared: u64,
+    /// None when the driver does not report system memory use.
+    pub shared: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +71,8 @@ pub struct ProcessInfo {
     pub cpu_pct: f32,
     pub disk_read_bps: f64,
     pub disk_write_bps: f64,
+    /// Percent of the time each disk worked for this process (`Snapshot::disk_times`).
+    pub disk_use: super::diskuse::DiskUse,
     pub gpu_pct: Option<f32>,
     /// Per-engine GPU % (engine label, %), busiest first.
     pub gpu_engines: Vec<(&'static str, f32)>,
@@ -95,6 +98,9 @@ impl ProcessInfo {
     }
     pub fn disk_bps(&self) -> f64 {
         self.disk_read_bps + self.disk_write_bps
+    }
+    pub fn disk_pct(&self) -> f32 {
+        super::diskuse::busiest(std::iter::once(&self.disk_use))
     }
     pub fn net_bps(&self) -> Option<f64> {
         Some(self.net_tx_bps? + self.net_rx_bps?)
@@ -187,6 +193,8 @@ pub struct SampleOpts {
     pub cycles: bool,
     /// Read per-process GPU use from DRM fdinfo.
     pub drm: bool,
+    /// Only this user's processes.
+    pub only_uid: Option<u32>,
 }
 
 fn count_entries(dir: &Path) -> Option<u32> {
@@ -244,7 +252,7 @@ fn add_drm_fd(dir: &mut PathBuf, buf: &mut String, fd: &str, clients: &mut Vec<S
         }
     }
     g.dedicated += info.dedicated;
-    g.shared += info.shared;
+    g.shared = info.shared.map(|s| s + g.shared.unwrap_or(0)).or(g.shared);
     true
 }
 
@@ -368,6 +376,9 @@ impl ProcessTracker {
         };
         let st = if read(dir, buf, "stat") { pp::parse_pid_stat(buf)? } else { return None };
         let status = if read(dir, buf, "status") { pp::parse_pid_status(buf) } else { pp::parse_pid_status("") };
+        if opts.only_uid.is_some_and(|u| u != status.uid) {
+            return None;
+        }
         let key = (pid, st.starttime);
         let info = self.cache.get(&key).cloned().unwrap_or_else(|| Arc::new(load_static(dir, &st.comm, st.ppid, pid)));
         let kernel = info.kernel_thread;
@@ -478,10 +489,11 @@ impl ProcessTracker {
                 cpu_pct: cpu,
                 disk_read_bps: rd,
                 disk_write_bps: wr,
+                disk_use: Vec::new(),
                 gpu_pct: gpu,
                 gpu_pdev: s.gpu.as_ref().and_then(|g| g.pdev.clone()),
                 gpu_dedicated: s.gpu.as_ref().map(|g| g.dedicated),
-                gpu_shared: s.gpu.as_ref().map(|g| g.shared),
+                gpu_shared: s.gpu.as_ref().and_then(|g| g.shared),
                 gpu_engines: extra.engines,
                 cycle_pct: extra.cycle,
                 ws_delta: extra.ws_delta,
@@ -635,7 +647,7 @@ mod fd_tests {
     fn cycles_only_when_asked() {
         let me = std::process::id() as i32;
         let run_ns = |cycles| {
-            let s = ProcessTracker::default().sample_all(Path::new("/proc"), SampleOpts { cycles, drm: false });
+            let s = ProcessTracker::default().sample_all(Path::new("/proc"), SampleOpts { cycles, ..Default::default() });
             s.iter().find(|s| s.pid == me).unwrap().run_ns
         };
         assert_eq!(run_ns(false), None);
@@ -663,7 +675,7 @@ mod fd_tests {
             "pos:\t0\nflags:\t02100002\ndrm-driver:\tamdgpu\ndrm-pdev:\t0000:03:00.0\ndrm-client-id:\t42\ndrm-engine-gfx:\t1000 ns\n",
         )
         .unwrap();
-        let opts = SampleOpts { cycles: false, drm: true };
+        let opts = SampleOpts { drm: true, ..Default::default() };
         let mut t = ProcessTracker::default();
         let gpu = |s: &[ProcSample]| s.iter().find(|s| s.pid == 42).and_then(|s| s.gpu.clone());
         assert!(gpu(&t.sample_all(root.path(), opts)).is_some(), "first sight scans the fds");
@@ -685,11 +697,11 @@ mod fd_tests {
         std::fs::write(d.join("status"), "").unwrap();
         std::fs::write(d.join("io"), "").unwrap();
         let mut t = ProcessTracker::default();
-        let on = SampleOpts { cycles: false, drm: true };
+        let on = SampleOpts { drm: true, ..Default::default() };
         let s = t.sample_all(root.path(), on);
         t.update(s, Instant::now(), 1);
         // Window hidden: no DRM reads; the process starts using the GPU meanwhile.
-        let s = t.sample_all(root.path(), SampleOpts { cycles: false, drm: false });
+        let s = t.sample_all(root.path(), SampleOpts::default());
         t.update(s, Instant::now(), 1);
         std::os::unix::fs::symlink("/dev/dri/renderD128", d.join("fd/5")).unwrap();
         std::fs::write(d.join("fdinfo/5"), "drm-driver:\tamdgpu\ndrm-client-id:\t42\ndrm-engine-gfx:\t1000 ns\n").unwrap();

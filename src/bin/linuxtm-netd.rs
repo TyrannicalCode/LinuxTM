@@ -1,6 +1,6 @@
-//! linuxtm-netd: root helper that counts network bytes per process with eBPF and publishes
-//! the totals for LinuxTM in /run/linuxtm/netstats (world-readable, one line per process:
-//! `tgid tx_bytes rx_bytes`). It reads nothing from users and accepts no input.
+//! linuxtm-netd: root helper that counts network bytes and disk time per process with eBPF and
+//! publishes the totals for LinuxTM in /run/linuxtm/netstats (world-readable, one line per process:
+//! `tgid tx_bytes rx_bytes`) and /run/linuxtm/diskstats (see `netbpf::disk::render`). It reads nothing from users and accepts no input.
 
 #[path = "../netbpf/mod.rs"]
 mod netbpf;
@@ -10,10 +10,10 @@ mod hwinfo;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn usage() -> ! {
-    println!("linuxtm-netd {}\nCounts network bytes per process for LinuxTM.\n\nUsage: linuxtm-netd [--dir DIR] [--once]\n  --dir DIR  output directory (default /run/linuxtm)\n  --once     print one sample to stdout after 1 s and exit", env!("CARGO_PKG_VERSION"));
+    println!("linuxtm-netd {}\nCounts network bytes and disk time per process for LinuxTM.\n\nUsage: linuxtm-netd [--dir DIR] [--once]\n  --dir DIR  output directory (default /run/linuxtm)\n  --once     print one sample to stdout after 1 s and exit", env!("CARGO_PKG_VERSION"));
     std::process::exit(0)
 }
 
@@ -37,11 +37,16 @@ fn write_hwinfo(dir: &std::path::Path) {
     let raws: Vec<Vec<u8>> = devs.into_iter().map(|d| d.1).collect();
     let iomem = std::fs::read_to_string("/proc/iomem").unwrap_or_default();
     let text = hwinfo::render(&hwinfo::mem_hw(&raws, &iomem));
-    let tmp = dir.join(".hwinfo.tmp");
+    publish(dir, "hwinfo", &text);
+}
+
+/// Replace `dir/name` in one step, so readers never see half a file.
+fn publish(dir: &std::path::Path, name: &str, text: &str) {
+    let tmp = dir.join(format!(".{name}.tmp"));
     if std::fs::write(&tmp, text).is_ok() {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
-        let _ = std::fs::rename(&tmp, dir.join("hwinfo"));
+        let _ = std::fs::rename(&tmp, dir.join(name));
     }
 }
 
@@ -60,39 +65,51 @@ fn main() {
     if !once {
         write_hwinfo(&dir);
     }
-    let tracker = match netbpf::Tracker::open(&dir.join("tracefs")) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("linuxtm-netd: cannot start per-process network counting: {e}");
-            if once {
-                std::process::exit(1);
-            }
-            // Keep serving hwinfo; the app shows "—" for network.
-            loop {
-                std::thread::sleep(Duration::from_secs(3600));
-            }
-        }
-    };
-    eprintln!("linuxtm-netd: counting per-process network bytes using {}", tracker.mode);
+    let tracker = netbpf::Tracker::open(&dir.join("tracefs"));
+    match &tracker {
+        Ok(t) => eprintln!("linuxtm-netd: counting per-process network bytes using {}", t.mode),
+        Err(e) => eprintln!("linuxtm-netd: cannot start per-process network counting: {e}"),
+    }
+    let disks = netbpf::disk::DiskTracker::open(&dir.join("tracefs"));
+    match &disks {
+        Ok(_) => eprintln!("linuxtm-netd: measuring per-process disk time"),
+        Err(e) => eprintln!("linuxtm-netd: cannot start per-process disk timing: {e}"),
+    }
+    let started = Instant::now();
+    let disk_text = |times: &[netbpf::disk::DiskTime]| netbpf::disk::render(started.elapsed().as_millis(), times, &std::fs::read_to_string("/proc/diskstats").unwrap_or_default());
     if once {
         std::thread::sleep(Duration::from_secs(1));
-        print!("{}", netbpf::render(&tracker.read()));
-        return;
+        if let Ok(t) = &tracker {
+            print!("{}", netbpf::render(&t.read()));
+        }
+        if let Ok(d) = &disks {
+            print!("{}", disk_text(&d.read()));
+        }
+        std::process::exit(if tracker.is_err() { 1 } else { 0 });
     }
-    let out = dir.join("netstats");
-    let tmp = dir.join(".netstats.tmp");
+    if tracker.is_err() && disks.is_err() {
+        // Keep serving hwinfo; the app shows "—" for network and MB/s for disk.
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    }
     let mut tick = 0u64;
     loop {
-        let counts = tracker.read();
-        let text = netbpf::render(&counts);
-        if std::fs::write(&tmp, text).is_ok() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
-            let _ = std::fs::rename(&tmp, &out);
-        }
         tick += 1;
-        if tick % 10 == 0 {
-            tracker.prune(&counts, &alive_pids());
+        let prune = tick % 10 == 0;
+        if let Ok(t) = &tracker {
+            let counts = t.read();
+            publish(&dir, "netstats", &netbpf::render(&counts));
+            if prune {
+                t.prune(&counts, &alive_pids());
+            }
+        }
+        if let Ok(d) = &disks {
+            let times = d.read();
+            publish(&dir, "diskstats", &disk_text(&times));
+            if prune {
+                d.prune(&times, &alive_pids());
+            }
         }
         std::thread::sleep(Duration::from_secs(1));
     }

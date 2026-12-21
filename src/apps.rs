@@ -129,6 +129,11 @@ impl X11 {
         Some(X11 { conn, root, atoms })
     }
 
+    /// The X server still answers (it stops when the session ends).
+    pub fn alive(&self) -> bool {
+        self.conn.get_input_focus().is_ok_and(|c| c.reply().is_ok())
+    }
+
     fn clients(&self) -> Vec<Window> {
         self.conn
             .get_property(false, self.root, self.atoms[CLIENT_LIST], AtomEnum::WINDOW, 0, 4096)

@@ -163,9 +163,18 @@ linuxtm --new-instance    # skip the single-instance check
 AppIndicator extension). Hover for CPU and memory, click to open, right-click for more. With
 *Hide when minimized* on (X11), the minimized window leaves the taskbar and comes back from the tray.
 
-**Startup impact:** a hidden autostart entry, *LinuxTM startup recorder*, waits 60 seconds after
-each sign-in, measures the CPU time and disk I/O of every startup app, and exits. Impact is High
-above 1 s of CPU or 3 MB of disk, Medium above 300 ms or 300 KB, otherwise Low.
+**Background recorder:** a hidden autostart entry, *LinuxTM background recorder*, does two things:
+
+- *Startup impact:* 60 seconds after each sign-in it measures the CPU time and disk I/O of every
+  startup app. Impact is High above 1 s of CPU or 3 MB of disk, Medium above 300 ms or 300 KB,
+  otherwise Low.
+- *App history:* it then keeps App history going while the window is closed, reading your own
+  processes every 10 seconds. It pauses while LinuxTM is open, which records by itself. Turn it off
+  with **Settings → Keep recording App history while LinuxTM is closed**.
+
+**Analyze wait chain** (Details, right-click) shows a tree of what a process waits for: a mutex, a
+thread it joins, a file lock, a pipe or a child process. Tick processes in it to end them. A chain
+that leads back to itself is marked as a possible deadlock.
 
 ## Extra permissions
 
@@ -175,12 +184,12 @@ adds two narrow things:
 | What | How | Unlocks |
 |---|---|---|
 | File capabilities `cap_sys_ptrace,cap_sys_nice` on the `linuxtm` program, in the *permitted* set only | Nothing is active at start. LinuxTM switches them on only for its background data-collection and action threads, never for the window, and programs it starts get none | Disk usage and details of other users' processes; High and Realtime priority without a password prompt |
-| `linuxtm-netd`, a small root service | Runs under a locked-down systemd unit with no network access. It loads a tiny eBPF program on the kernel's socket send and receive tracepoints (Linux 6.4+, kprobes on older kernels) and writes per-process byte totals to `/run/linuxtm/netstats` once a second | The Network column on Processes, Users and Details, and network totals in App history |
+| `linuxtm-netd`, a small root service | Runs under a locked-down systemd unit with no network access. It loads a tiny eBPF program on the kernel's socket send and receive tracepoints (Linux 6.4+, kprobes on older kernels) and writes per-process byte totals to `/run/linuxtm/netstats` once a second. More small programs on the kernel's block and writeback tracepoints time disk requests, for `/run/linuxtm/diskstats` | The Network column on Processes, Users and Details, network totals in App history, and Disk as a percentage |
 
 **Settings → Extra permissions** shows which are active. Check the helper with
 `systemctl status linuxtm-netd`.
 
-Without them (`./install.sh --no-root` or the AppImage), the Network column shows "—", other
+Without them (`./install.sh --no-root` or the AppImage), the Network column shows "—", Disk has no percentages, other
 users' disk I/O stays hidden, and priority changes and actions on other users' processes offer
 **Retry as administrator**, which runs the matching `kill`, `renice`, `chrt` or `taskset` command
 through `pkexec`.
@@ -208,10 +217,10 @@ through `pkexec`.
 |---|---|---|
 | **Processes** | Apps / Background / System groups, apps expand to their child processes and window titles; CPU, Memory, Disk, Network, GPU, Power usage and Power usage trend with heat shading; header totals; End task, End process tree, Efficiency mode, Suspend/Resume, Switch to, Go to details, Open file location, Search online, Create dump file, Properties | `/proc`, X11 `_NET_CLIENT_LIST` + `_NET_WM_PID`, `.desktop` entries |
 | **Performance** | CPU (overall, NUMA nodes or per logical processor, kernel time shading), Memory (composition bar, committed, cached, swap, speed, slots used, form factor, hardware reserved), each Disk (active time, transfer rate, response time, capacity, system disk, swap), each network adapter (send/receive, IPv4/IPv6, link speed, SSID, signal strength, DNS name), each GPU (four engine graphs with pickers, dedicated and shared memory, temperature, driver version and date, OpenGL and Vulkan versions), NPUs; graph summary window; Copy (Ctrl+C) | `/proc/stat`, `/proc/meminfo`, `/proc/diskstats`, `/proc/net/dev`, `/sys`, SMBIOS (via the helper), NetworkManager, NVML (or `nvidia-smi`), amdgpu sysfs, DRM fdinfo, `/sys/class/accel` |
-| **App history** | CPU time, network, metered and non-metered network, downloads, uploads, notifications, disk I/O and launches per app since a date; optionally every process; Delete usage history | Recorded by LinuxTM while it runs, saved in `~/.local/share/linuxtm/app_history.json` |
-| **Startup apps** | Name, publisher (owning package), status, measured startup impact, CPU and disk I/O at startup, running now, disabled time, source, command; Enable/Disable; last firmware (BIOS) time | XDG autostart folders, `systemctl --user`, `systemd-analyze`, the startup recorder |
+| **App history** | CPU time, network, metered and non-metered network, downloads, uploads, notifications, disk I/O and launches per app since a date; optionally every process; Delete usage history | Recorded by the window while open and by the background recorder while closed, saved in `~/.local/share/linuxtm/app_history.json` |
+| **Startup apps** | Name, publisher (owning package), status, measured startup impact, CPU and disk I/O at startup, running now, disabled time, source, command; Enable/Disable; last firmware (BIOS) time | XDG autostart folders, `systemctl --user`, `systemd-analyze`, the background recorder |
 | **Users** | One row per signed-in user with client name, CPU/memory/disk/network/GPU totals and GPU engine, expandable to their processes; Connect, Disconnect (lock), Sign out, Send message, Manage user accounts; full account names | `loginctl`, `/etc/passwd`, `/proc` |
-| **Details** | Every process with 30+ selectable columns (PID, status, user, CPU, private working set, architecture, description, CPU time, threads, handles, base priority, commit size, page faults, I/O counters, network rate and bytes, cgroup, systemd unit, start time, elevated, publisher, package name, GPU engine and memory, and more); Set priority, Set affinity, Suspend, Kill, Go to service(s) | `/proc` |
+| **Details** | Every process with 30+ selectable columns (PID, status, user, CPU, private working set, architecture, description, CPU time, threads, handles, base priority, commit size, page faults, I/O counters, network rate and bytes, cgroup, systemd unit, start time, elevated, publisher, package name, GPU engine and memory, and more); Set priority, Set affinity, Analyze wait chain, Suspend, Kill, Go to service(s) | `/proc` |
 | **Services** | System or per-user systemd services: name, PID, description, status, startup type; Start, Stop, Restart, Enable, Disable, open status in a terminal, Go to details | `systemctl` (polkit asks for your password when needed) |
 | **Settings** | Theme (system/light/dark), default start page, update speed (High 0.5 s, Normal 1 s, Low 4 s, Paused), always on top, minimize on use, compact mode, tray icon, hide when minimized, confirm before ending, ask before Efficiency mode, full account names, history for all processes | `~/.config/linuxtm/settings.json` |
 </details>
@@ -225,7 +234,18 @@ through `pkexec`.
   driver), with `nvidia-smi pmon` as a fallback.
 - **Wayland** does not let programs list other windows, so on Wayland apps are recognised by their
   `.desktop` entries and "Switch to" may not work. X11 has full support.
-- **App history** only counts time while LinuxTM is running.
+- **App history** misses programs that start and end between two readings: 10 seconds while the
+  window is closed, one second while it is open (5 seconds when minimized or covered). The file is
+  written once a minute, so programs that ended in the minute before you open LinuxTM can be missing too. The AppImage has no background recorder.
+- **Disk percent** (Processes, Users) is measured by the helper: how long each process's requests
+  kept each disk active. For an app that uses several disks it shows the busiest one. Writes that
+  Linux saves up and sends later count for the program that wrote the file, but on
+  encrypted disks they can show up under "Linux kernel" instead. Without the helper the column
+  stays in MB/s. **Network percent** is of the link speed, and stays in Mbps when no adapter reports one.
+- **Shared GPU memory** comes from amdgpu, or from DRM fdinfo (Intel and others). NVIDIA's driver
+  does not report any, so that graph stays empty.
+- **Analyze wait chain** knows glibc mutexes; locks of other runtimes, D-Bus calls and sockets are
+  not followed.
 - **Quiet redraws:** LinuxTM redraws only when something on screen changes: static pages, and
   windows that are covered, minimized or on another workspace, update every 5 s.
 - **NPU** usage is shown for Intel NPUs (`intel_vpu`); other NPUs are listed without a graph.
