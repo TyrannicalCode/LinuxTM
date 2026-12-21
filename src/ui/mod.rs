@@ -70,6 +70,8 @@ pub struct PageOut {
     pub settings_changed: bool,
     pub toast: Option<String>,
     pub select_service: Option<(String, bool)>,
+    /// A GPU panel was drawn: fetch the OpenGL/Vulkan versions.
+    pub want_gpu_versions: bool,
 }
 
 impl PageOut {
@@ -114,6 +116,8 @@ pub struct LinuxTmApp {
     nav_collapsed: bool,
     history: AppHistory,
     history_saved: Instant,
+    /// `proc_seq` of the last snapshot folded into the history.
+    hist_proc_seq: u64,
     /// Snapshot held while Ctrl alone is pressed, so a moving list can be read.
     frozen: Option<std::sync::Arc<Snapshot>>,
     raise_rx: Option<Receiver<Option<Page>>>,
@@ -149,6 +153,7 @@ impl LinuxTmApp {
             nav_collapsed: false,
             history: AppHistory::load(&crate::app_history::default_path()),
             history_saved: Instant::now(),
+            hist_proc_seq: 0,
             frozen: None,
             raise_rx,
             tray: if settings.tray_icon { crate::tray::TrayHandle::spawn(&cc.egui_ctx, settings.always_on_top) } else { None },
@@ -239,6 +244,9 @@ impl LinuxTmApp {
         }
         if let Some(t) = out.toast {
             self.toasts.push((t, Instant::now(), false));
+        }
+        if out.want_gpu_versions {
+            self.collector.want_gpu_versions();
         }
     }
 
@@ -550,16 +558,13 @@ impl LinuxTmApp {
             }
             self.hidden_from_taskbar = want_hidden;
         }
-        if minimized {
-            // Keep the meter moving while minimized.
-            ctx.request_repaint_after(Duration::from_secs(1));
-        }
     }
 }
 
 impl eframe::App for LinuxTmApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
+    /// Work that does not draw. eframe also calls this while the window is minimized (when `ui` is not),
+    /// woken by the collector's repaint request on each snapshot, so the tray and App history keep going.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(rx) = &self.raise_rx {
             if let Ok(page) = rx.try_recv() {
                 if let Some(p) = page {
@@ -584,14 +589,28 @@ impl eframe::App for LinuxTmApp {
         }
         self.handle_results();
         let live = self.collector.snapshot();
-        self.tray_tick(&ctx, &live);
-        let classify = processes::app_owner_fn(&live);
-        self.history.record(&live, &classify, self.settings.history_all_processes);
+        self.tray_tick(ctx, &live);
+        if live.proc_seq != self.hist_proc_seq {
+            self.hist_proc_seq = live.proc_seq;
+            let classify = processes::app_owner_fn(&live);
+            self.history.record(&live, &classify, self.settings.history_all_processes);
+        }
         if let Some(rx) = &self.notify_rx {
             for app in rx.try_iter() {
                 self.history.add_notification(&app);
             }
         }
+        if self.history_saved.elapsed() > Duration::from_secs(60) {
+            let _ = self.history.save(&crate::app_history::default_path());
+            self.history_saved = Instant::now();
+        }
+        self.collector.set_hidden(ctx.input(|i| i.viewport().visible() == Some(false)));
+        self.collector.set_want_cycles(self.page == Page::Details && self.settings.details_columns.iter().any(|c| c == "cycle"));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let live = self.collector.snapshot();
         // Holding Ctrl by itself pauses the display (like the classic task manager).
         let ctrl_alone = ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.keys_down.is_empty() && !i.pointer.any_down());
         if ctrl_alone && self.dialogs.is_empty() {
@@ -600,10 +619,6 @@ impl eframe::App for LinuxTmApp {
             self.frozen = None;
         }
         let snap = self.frozen.clone().unwrap_or(live);
-        if self.history_saved.elapsed() > Duration::from_secs(60) {
-            let _ = self.history.save(&crate::app_history::default_path());
-            self.history_saved = Instant::now();
-        }
 
         let mut out = PageOut::default();
         let modal = !self.dialogs.is_empty();

@@ -174,6 +174,38 @@ pub fn parse_nvidia_pmon(s: &str) -> Option<HashMap<i32, PmonRow>> {
     cols.map(|_| out)
 }
 
+/// Per pid, the (sm, enc, dec) % of its newest sample. Input: (pid, timestamp in µs, sm, enc, dec).
+pub fn latest_per_pid(samples: &[(u32, u64, u32, u32, u32)]) -> HashMap<u32, (u32, u32, u32)> {
+    let mut best: HashMap<u32, (u64, (u32, u32, u32))> = HashMap::new();
+    for &(pid, ts, sm, enc, dec) in samples {
+        let e = best.entry(pid).or_insert((ts, (sm, enc, dec)));
+        if ts > e.0 {
+            *e = (ts, (sm, enc, dec));
+        }
+    }
+    best.into_iter().map(|(pid, (_, v))| (pid, v)).collect()
+}
+
+/// Combine NVML per-process utilization with per-process memory (bytes, summed per pid).
+pub fn merge_nv_processes(util: &HashMap<u32, (u32, u32, u32)>, mem: &[(u32, u64)]) -> HashMap<i32, PmonRow> {
+    let mut out: HashMap<i32, PmonRow> = HashMap::new();
+    for (&pid, &(sm, enc, dec)) in util {
+        let e = out.entry(pid as i32).or_default();
+        e.sm = sm.min(100) as f32;
+        e.enc = enc.min(100) as f32;
+        e.dec = dec.min(100) as f32;
+    }
+    for &(pid, b) in mem {
+        out.entry(pid as i32).or_default().fb += b;
+    }
+    out
+}
+
+/// The PCI device is runtime-suspended (reading its sensors would wake it up).
+pub fn runtime_suspended(pci_dev_dir: &Path) -> bool {
+    std::fs::read_to_string(pci_dev_dir.join("power/runtime_status")).is_ok_and(|s| s.trim() == "suspended")
+}
+
 fn rd(p: impl AsRef<Path>) -> String {
     std::fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default()
 }
@@ -250,11 +282,17 @@ impl GpuState {
         }
     }
 
-    /// Update from sysfs (AMD), nvidia-smi rows (NVIDIA) or the fdinfo sum fallback.
+    /// Update from sysfs (AMD), NVML or nvidia-smi rows (NVIDIA) or the fdinfo sum fallback.
+    /// A runtime-suspended GPU is left asleep and shows 0%.
     pub fn update(&mut self, d: &GpuDevice, nv: &[NvidiaRow], fdinfo_util: Option<f32>) {
         let dev = &d.device_dir;
         let mut util = None;
-        if let Some(r) = nv.iter().find(|r| r.bus_id.ends_with(&self.pci_slot.to_lowercase()) || nv.len() == 1) {
+        let slot = self.pci_slot.to_lowercase();
+        // A lone NVIDIA row whose bus id does not match still belongs to the lone NVIDIA GPU, never to another vendor's.
+        let row = || nv.iter().find(|r| r.bus_id.ends_with(&slot) || (d.vendor == GpuVendor::Nvidia && nv.len() == 1));
+        if runtime_suspended(dev) {
+            util = Some(0.0);
+        } else if let Some(r) = row() {
             util = Some(r.util);
             self.mem_used = r.mem_used;
             self.mem_total = r.mem_total;
@@ -313,6 +351,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn latest_sample_wins() {
+        let m = latest_per_pid(&[(7, 10, 5, 0, 0), (7, 20, 40, 1, 2), (8, 5, 3, 0, 0)]);
+        assert_eq!(m[&7], (40, 1, 2));
+        assert_eq!(m[&8], (3, 0, 0));
+        assert_eq!(m.len(), 2);
+    }
+
+    #[test]
+    fn merge_sums_memory_and_caps() {
+        let util = HashMap::from([(7, (150, 0, 0))]);
+        let m = merge_nv_processes(&util, &[(7, 100), (7, 50), (9, 10)]);
+        assert_eq!(m[&7].sm, 100.0);
+        assert_eq!(m[&7].fb, 150);
+        assert_eq!(m[&9].sm, 0.0);
+        assert_eq!(m[&9].fb, 10);
+    }
+
+    #[test]
+    fn runtime_status_suspended() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(!runtime_suspended(d.path()));
+        std::fs::create_dir(d.path().join("power")).unwrap();
+        std::fs::write(d.path().join("power/runtime_status"), "suspended\n").unwrap();
+        assert!(runtime_suspended(d.path()));
+        std::fs::write(d.path().join("power/runtime_status"), "active\n").unwrap();
+        assert!(!runtime_suspended(d.path()));
+    }
+
+    #[test]
     fn driver_info_parsers() {
         assert_eq!(
             parse_nvidia_driver_date("NVRM version: NVIDIA UNIX x86_64 Kernel Module  550.120  Fri Sep 13 10:10:01 UTC 2024\nGCC version: gcc 12\n").as_deref(),
@@ -326,6 +393,24 @@ mod tests {
         );
         assert_eq!(parse_vulkan_version("Devices:\n\tapiVersion         = 1.3.280\n").as_deref(), Some("1.3.280"));
         assert_eq!(parse_vulkan_version("\tapiVersion  = 4206847 (1.3.255)\n").as_deref(), Some("1.3.255"));
+    }
+
+    #[test]
+    fn nvidia_row_only_for_awake_nvidia_gpu() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = |vendor, slot: &str| GpuDevice { device_dir: dir.path().join(slot), vendor, name: "x".into(), driver: "none".into(), pci_slot: slot.into() };
+        let row = NvidiaRow { name: "n".into(), util: 77.0, mem_used: 1, mem_total: 2, temp: None, driver: String::new(), bus_id: "00000000:99:00.0".into() };
+        let (intel, nvidia) = (dev(GpuVendor::Intel, "0000:00:02.0"), dev(GpuVendor::Nvidia, "0000:01:00.0"));
+        let mut g = GpuState::new(0, &intel);
+        g.update(&intel, std::slice::from_ref(&row), None);
+        assert_eq!(g.util.last(), 0.0, "an NVIDIA row never fills another vendor's GPU");
+        let mut g = GpuState::new(1, &nvidia);
+        g.update(&nvidia, std::slice::from_ref(&row), None);
+        assert_eq!(g.util.last(), 77.0, "a lone row belongs to the lone NVIDIA GPU");
+        std::fs::create_dir_all(nvidia.device_dir.join("power")).unwrap();
+        std::fs::write(nvidia.device_dir.join("power/runtime_status"), "suspended\n").unwrap();
+        g.update(&nvidia, std::slice::from_ref(&row), None);
+        assert_eq!(g.util.last(), 0.0, "a sleeping GPU shows 0%");
     }
 
     #[test]

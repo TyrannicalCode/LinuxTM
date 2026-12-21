@@ -45,7 +45,7 @@ pub struct AppHistory {
     #[serde(skip)]
     last: HashMap<(i32, u64), LastSample>,
     #[serde(skip)]
-    last_seq: u64,
+    last_proc_seq: u64,
 }
 
 pub fn default_path() -> PathBuf {
@@ -54,7 +54,7 @@ pub fn default_path() -> PathBuf {
 
 impl Default for AppHistory {
     fn default() -> Self {
-        AppHistory { since: crate::util::now_unix(), apps: BTreeMap::new(), last: HashMap::new(), last_seq: 0 }
+        AppHistory { since: crate::util::now_unix(), apps: BTreeMap::new(), last: HashMap::new(), last_proc_seq: 0 }
     }
 }
 
@@ -95,14 +95,14 @@ impl AppHistory {
     /// Fold a snapshot in. `app_of` maps a pid to the app it belongs to (None = not an app).
     /// With `all`, processes outside apps are recorded too, under their process name.
     pub fn record(&mut self, snap: &Snapshot, app_of: &dyn Fn(i32) -> Option<String>, all: bool) {
-        if snap.seq == self.last_seq {
+        if snap.proc_seq == self.last_proc_seq {
             return;
         }
-        self.last_seq = snap.seq;
+        self.last_proc_seq = snap.proc_seq;
         let clk = crate::sys::clk_tck();
         let now = crate::util::now_unix();
         let mut next = HashMap::new();
-        for p in &snap.processes {
+        for p in snap.processes.iter() {
             if p.sample.uid != snap.self_uid {
                 continue;
             }
@@ -135,7 +135,7 @@ impl AppHistory {
                 None => {
                     // First sighting: count a launch for the app's root process only.
                     let parent_same = app_of(p.sample.ppid).map(|a| a == app).unwrap_or(false);
-                    if !parent_same && self.last_seq > 1 {
+                    if !parent_same && self.last_proc_seq > 1 {
                         entry.launches += 1;
                     }
                 }
@@ -178,6 +178,7 @@ mod tests {
         };
         Snapshot {
             seq,
+            proc_seq: seq,
             self_uid: 1000,
             processes: vec![ProcessInfo {
                 sample: s,
@@ -197,7 +198,8 @@ mod tests {
                 cpu_time: Duration::ZERO,
                 private_bytes: 0,
                 efficiency: false,
-            }],
+            }]
+            .into(),
             ..Default::default()
         }
     }
@@ -215,6 +217,21 @@ mod tests {
         assert_eq!(back.apps["Editor"].cpu_time_ms, 3000);
         h.reset();
         assert!(h.apps.is_empty());
+    }
+
+    #[test]
+    fn record_skips_unchanged_process_data() {
+        let mut h = AppHistory::default();
+        let f = |pid: i32| (pid == 10).then(|| "Editor".to_string());
+        h.record(&snap(1, 100), &f, false);
+        let before = h.apps["Editor"].clone();
+        // A light tick: new seq, same process data.
+        h.record(&Snapshot { proc_seq: 1, ..snap(2, 100) }, &f, false);
+        assert_eq!(h.apps["Editor"].launches, before.launches);
+        assert_eq!(h.apps["Editor"].cpu_time_ms, before.cpu_time_ms);
+        assert_eq!(h.last_proc_seq, 1, "a light tick is not folded in again");
+        h.record(&Snapshot { proc_seq: 2, ..snap(3, 200) }, &f, false);
+        assert_eq!(h.apps["Editor"].cpu_time_ms, before.cpu_time_ms + 1000 * 100 / crate::sys::clk_tck());
     }
 
     #[test]

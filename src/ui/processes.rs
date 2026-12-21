@@ -112,7 +112,7 @@ fn status_of(ps: &[&ProcessInfo]) -> String {
 pub fn app_members(snap: &Snapshot) -> HashMap<i32, String> {
     let parent: HashMap<i32, i32> = snap.processes.iter().map(|p| (p.pid(), p.sample.ppid)).collect();
     let mut out = HashMap::new();
-    for p in &snap.processes {
+    for p in snap.processes.iter() {
         // Walk up to find the nearest App ancestor (including self).
         let mut cur = p.pid();
         for _ in 0..64 {
@@ -166,7 +166,7 @@ pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> 
     let members = app_members(snap);
     // groups: (kind, name) → pids
     let mut groups: HashMap<(ProcKind, String), Vec<&ProcessInfo>> = HashMap::new();
-    for p in &snap.processes {
+    for p in snap.processes.iter() {
         if !matches(snap, p, q) && !members.get(&p.pid()).map(|n| n.to_lowercase().contains(q)).unwrap_or(false) {
             continue;
         }
@@ -713,11 +713,12 @@ mod tests {
     }
 
     fn snap() -> Snapshot {
-        let mut s = Snapshot { processes: vec![p(10, 1, "firefox", 2.0), p(11, 10, "Isolated Web Co", 3.0), p(20, 1, "syncthing", 1.0)], seq: 1, ..Default::default() };
-        s.kinds.insert(10, ProcKind::App);
-        s.kinds.insert(11, ProcKind::Background);
-        s.kinds.insert(20, ProcKind::Background);
-        s.windows.insert(10, vec!["Mozilla Firefox".into()]);
+        let mut s = Snapshot { processes: vec![p(10, 1, "firefox", 2.0), p(11, 10, "Isolated Web Co", 3.0), p(20, 1, "syncthing", 1.0)].into(), seq: 1, proc_seq: 1, ..Default::default() };
+        let kinds = Arc::make_mut(&mut s.kinds);
+        kinds.insert(10, ProcKind::App);
+        kinds.insert(11, ProcKind::Background);
+        kinds.insert(20, ProcKind::Background);
+        Arc::make_mut(&mut s.windows).insert(10, vec!["Mozilla Firefox".into()]);
         s
     }
 

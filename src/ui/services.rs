@@ -67,7 +67,7 @@ pub fn toolbar(ui: &mut egui::Ui, st: &mut State, out: &mut PageOut) {
 
 fn unit_pids(snap: &Snapshot, user: bool) -> HashMap<String, i32> {
     let mut m: HashMap<String, i32> = HashMap::new();
-    for p in &snap.processes {
+    for p in snap.processes.iter() {
         let Some(u) = &p.sample.info.cgroup_unit else { continue };
         let is_user = p.sample.info.cgroup_path.as_deref().map(|c| c.contains("/user@")).unwrap_or(false);
         if is_user != user {

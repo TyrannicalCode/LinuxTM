@@ -152,7 +152,7 @@ mod tests {
 
     #[test]
     fn sums_per_user() {
-        let snap = Snapshot { processes: vec![p(1, 1000, 2.0), p(2, 1000, 3.0), p(3, 0, 50.0)], self_uid: 1000, ..Default::default() };
+        let snap = Snapshot { processes: vec![p(1, 1000, 2.0), p(2, 1000, 3.0), p(3, 0, 50.0)].into(), self_uid: 1000, ..Default::default() };
         let sessions = parse_sessions("2 1000 alice seat0 tty2 active no -\n");
         let rows = aggregate_users(&snap, &sessions);
         assert_eq!(rows.len(), 1);

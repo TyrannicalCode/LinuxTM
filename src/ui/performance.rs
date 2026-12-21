@@ -671,6 +671,7 @@ pub fn show(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings, o
         ui.ctx().copy_text(stats_text(snap, st.device));
         out.toast = Some("Copied".into());
     }
+    out.want_gpu_versions |= matches!(st.device, Device::Gpu(_));
     egui::Panel::left("perf-list").resizable(false).exact_size(250.0).frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 8, top: 4, bottom: 4 })).show(ui, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| device_list(ui, st, snap, false));
     });
