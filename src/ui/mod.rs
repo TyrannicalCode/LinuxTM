@@ -604,7 +604,7 @@ impl eframe::App for LinuxTmApp {
             let _ = self.history.save(&crate::app_history::default_path());
             self.history_saved = Instant::now();
         }
-        self.collector.set_hidden(ctx.input(|i| i.viewport().visible() == Some(false)));
+        self.collector.set_view(ctx.input(|i| i.viewport().visible() == Some(false)), false);
         self.collector.set_want_cycles(self.page == Page::Details && self.settings.details_columns.iter().any(|c| c == "cycle"));
     }
 
