@@ -48,6 +48,7 @@ pub struct Row {
     pub cpu: f32,
     pub mem: u64,
     pub disk: f64,
+    pub net: Option<f64>,
     pub gpu: Option<f32>,
     pub status: String,
     pub proc_kind: ProcKind,
@@ -137,6 +138,7 @@ fn cmp_rows(a: &Row, b: &Row, sort: &SortState, snap: &Snapshot) -> std::cmp::Or
         "cpu" | "power" | "powertrend" => a.cpu.partial_cmp(&b.cpu).unwrap_or(Ordering::Equal),
         "memory" => a.mem.cmp(&b.mem),
         "disk" => a.disk.partial_cmp(&b.disk).unwrap_or(Ordering::Equal),
+        "network" => a.net.unwrap_or(-1.0).partial_cmp(&b.net.unwrap_or(-1.0)).unwrap_or(Ordering::Equal),
         "gpu" => a.gpu.unwrap_or(-1.0).partial_cmp(&b.gpu.unwrap_or(-1.0)).unwrap_or(Ordering::Equal),
         "pid" => a.pid.cmp(&b.pid),
         "status" => a.status.cmp(&b.status),
@@ -185,6 +187,7 @@ pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> 
             cpu: ps.iter().map(|p| p.cpu_pct).sum::<f32>().min(100.0),
             mem: ps.iter().map(|p| p.private_bytes).sum(),
             disk: ps.iter().map(|p| p.disk_bps()).sum(),
+            net: ps.iter().filter_map(|p| p.net_bps()).reduce(|a, b| a + b),
             gpu: (!gpus.is_empty()).then(|| gpus.iter().sum::<f32>().min(100.0)),
             status: status_of(&ps),
             proc_kind: kind,
@@ -210,6 +213,7 @@ pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> 
                 cpu: 0.0,
                 mem: 0,
                 disk: 0.0,
+                net: None,
                 gpu: None,
                 status: String::new(),
                 proc_kind: k,
@@ -242,6 +246,7 @@ pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> 
                         cpu: p.cpu_pct,
                         mem: p.private_bytes,
                         disk: p.disk_bps(),
+                        net: p.net_bps(),
                         gpu: p.gpu_pct,
                         status: status_of(&[p]),
                         proc_kind: r.proc_kind,
@@ -411,7 +416,14 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
         ("cpu", format!("{:.0}%", snap.cpu.total.last())),
         ("memory", format!("{:.0}%", snap.mem.used.last())),
         ("disk", format!("{:.0}%", snap.disks.iter().map(|d| d.active.last()).fold(0.0, f32::max))),
-        ("network", if net_cap > 0.0 { format!("{:.0}%", net_total / net_cap * 100.0) } else { "—".into() }),
+        (
+            "network",
+            match (net_cap > 0.0, snap.processes.iter().filter_map(|p| p.net_bps()).reduce(|a, b| a + b)) {
+                (true, _) => format!("{:.0}%", net_total / net_cap * 100.0),
+                (false, Some(sum)) => util::fmt_mbps(sum),
+                (false, None) => "—".into(),
+            },
+        ),
         ("gpu", if snap.gpus.is_empty() { "—".into() } else { format!("{:.0}%", snap.gpus.iter().map(|g| g.util.last()).fold(0.0, f32::max)) }),
     ]
     .into_iter()
@@ -577,10 +589,16 @@ fn cell(ui: &mut egui::Ui, c: &ColumnDef, r: &Row, snap: &Snapshot, settings: &S
             table::heat_bg(ui, (r.disk / (100.0 * 1024.0 * 1024.0)) as f32);
             table::cell_text(ui, true, util::fmt_rate(r.disk));
         }
-        "network" => {
-            table::cell_text(ui, true, RichText::new("—").color(super::muted(ui)));
-            ui.response().on_hover_text("Linux does not expose per-process network throughput to unprivileged apps.");
-        }
+        "network" => match r.net {
+            Some(n) => {
+                table::heat_bg(ui, (n / (10.0 * 1024.0 * 1024.0)) as f32);
+                table::cell_text(ui, true, util::fmt_mbps(n));
+            }
+            None => {
+                table::cell_text(ui, true, RichText::new("—").color(super::muted(ui)));
+                ui.response().on_hover_text(super::net_unavailable_text(snap));
+            }
+        },
         "gpu" => match r.gpu {
             Some(g) => {
                 table::heat_bg(ui, g / 100.0);
@@ -656,11 +674,14 @@ mod tests {
                 io: None,
                 gpu_ns: None,
                 page_faults: 0,
+                net: None,
             },
             cpu_pct: cpu,
             disk_read_bps: 0.0,
             disk_write_bps: 0.0,
             gpu_pct: None,
+            net_tx_bps: None,
+            net_rx_bps: None,
             cpu_time: Duration::ZERO,
             private_bytes: 10,
             efficiency: false,

@@ -260,6 +260,7 @@ mod tests {
             io: None,
             gpu_ns: None,
             page_faults: 0,
+            net: None,
         }
     }
 

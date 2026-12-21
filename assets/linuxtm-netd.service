@@ -1,0 +1,33 @@
+[Unit]
+Description=LinuxTM per-process network usage counter (eBPF)
+Documentation=file:///usr/local/share/doc/linuxtm/README.md
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/linuxtm-netd
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=linuxtm
+RuntimeDirectoryMode=0755
+# Only what loading eBPF programs and mounting a private tracefs needs.
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+ReadWritePaths=/run/linuxtm
+
+[Install]
+WantedBy=multi-user.target

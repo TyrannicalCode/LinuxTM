@@ -36,7 +36,7 @@ pub fn toolbar(ui: &mut egui::Ui, h: &mut AppHistory, out: &mut PageOut) {
     }
 }
 
-pub fn show(ui: &mut egui::Ui, st: &mut State, h: &AppHistory, q: &str) {
+pub fn show(ui: &mut egui::Ui, st: &mut State, h: &AppHistory, snap: &crate::collect::Snapshot, q: &str) {
     ui.label(
         RichText::new(format!(
             "Resource usage since {} for the current user account. LinuxTM records usage while it is running.",
@@ -51,6 +51,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, h: &AppHistory, q: &str) {
         let o = match sort.col {
             "cpu" => a.1.cpu_time_ms.cmp(&b.1.cpu_time_ms),
             "disk" => a.1.disk_bytes.cmp(&b.1.disk_bytes),
+            "network" => a.1.net_bytes.cmp(&b.1.net_bytes),
             "launches" => a.1.launches.cmp(&b.1.launches),
             "last" => a.1.last_seen.cmp(&b.1.last_seen),
             _ => a.0.to_lowercase().cmp(&b.0.to_lowercase()),
@@ -88,7 +89,11 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, h: &AppHistory, q: &str) {
                         table::cell_text(ui, true, util::fmt_hms(Duration::from_millis(u.cpu_time_ms)));
                     }
                     "disk" => table::cell_text(ui, true, util::fmt_bytes(u.disk_bytes)),
-                    "network" => table::cell_text(ui, true, RichText::new("—").color(super::muted(ui))),
+                    "network" if u.net_bytes > 0 || snap.net_helper == crate::collect::NetHelper::Running => table::cell_text(ui, true, util::fmt_bytes(u.net_bytes)),
+                    "network" => {
+                        table::cell_text(ui, true, RichText::new("—").color(super::muted(ui)));
+                        ui.response().on_hover_text(super::net_unavailable_text(snap));
+                    }
                     "launches" => table::cell_text(ui, true, u.launches.to_string()),
                     "last" => table::cell_text(ui, false, util::fmt_unix_local(u.last_seen)),
                     _ => {}

@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 pub struct AppUsage {
     pub cpu_time_ms: u64,
     pub disk_bytes: u64,
+    /// Bytes sent + received (only counted while linuxtm-netd runs).
+    #[serde(default)]
+    pub net_bytes: u64,
     pub launches: u32,
     pub last_seen: u64,
 }
@@ -18,7 +21,7 @@ pub struct AppHistory {
     pub since: u64,
     pub apps: BTreeMap<String, AppUsage>,
     #[serde(skip)]
-    last: HashMap<(i32, u64), (u64, u64)>,
+    last: HashMap<(i32, u64), (u64, u64, Option<u64>)>,
     #[serde(skip)]
     last_seq: u64,
 }
@@ -69,12 +72,15 @@ impl AppHistory {
             let Some(app) = app_of(p.pid()) else { continue };
             let key = p.sample.key();
             let disk = p.sample.io.map(|i| i.read_bytes + i.write_bytes).unwrap_or(0);
-            let cur = (p.sample.cpu_ticks, disk);
+            let cur = (p.sample.cpu_ticks, disk, p.sample.net.map(|(tx, rx)| tx + rx));
             let entry = self.apps.entry(app.clone()).or_default();
             match self.last.get(&key) {
                 Some(prev) => {
                     entry.cpu_time_ms += cur.0.saturating_sub(prev.0) * 1000 / clk;
                     entry.disk_bytes += cur.1.saturating_sub(prev.1);
+                    if let (Some(a), Some(b)) = (prev.2, cur.2) {
+                        entry.net_bytes += b.saturating_sub(a);
+                    }
                 }
                 None => {
                     // First sighting: count a launch for the app's root process only.
@@ -117,6 +123,7 @@ mod tests {
             io: None,
             gpu_ns: None,
             page_faults: 0,
+            net: Some((ticks * 2, ticks)),
         };
         Snapshot {
             seq,
@@ -127,6 +134,8 @@ mod tests {
                 disk_read_bps: 0.0,
                 disk_write_bps: 0.0,
                 gpu_pct: None,
+                net_tx_bps: None,
+                net_rx_bps: None,
                 cpu_time: Duration::ZERO,
                 private_bytes: 0,
                 efficiency: false,
@@ -142,10 +151,19 @@ mod tests {
         h.record(&snap(1, 100), &f);
         h.record(&snap(2, 100 + 3 * crate::sys::clk_tck()), &f);
         assert_eq!(h.apps["Editor"].cpu_time_ms, 3000);
+        assert_eq!(h.apps["Editor"].net_bytes, 3 * 3 * crate::sys::clk_tck());
         let j = serde_json::to_string(&h).unwrap();
         let back: AppHistory = serde_json::from_str(&j).unwrap();
         assert_eq!(back.apps["Editor"].cpu_time_ms, 3000);
         h.reset();
         assert!(h.apps.is_empty());
+    }
+
+    #[test]
+    fn old_history_files_without_network_still_load() {
+        let old = r#"{"since":1,"apps":{"Editor":{"cpu_time_ms":5,"disk_bytes":6,"launches":1,"last_seen":2}}}"#;
+        let h: AppHistory = serde_json::from_str(old).unwrap();
+        assert_eq!(h.apps["Editor"].net_bytes, 0);
+        assert_eq!(h.apps["Editor"].disk_bytes, 6);
     }
 }

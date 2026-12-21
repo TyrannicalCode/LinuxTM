@@ -548,12 +548,12 @@ impl eframe::App for LinuxTmApp {
                 match self.page {
                     Page::Processes => processes::show(ui, &mut self.processes, &snap, &mut self.settings, &search, &mut self.selected, &mut out),
                     Page::Performance => performance::show(ui, &mut self.perf, &snap, &self.settings, &mut out),
-                    Page::AppHistory => app_history::show(ui, &mut self.app_hist, &self.history, &search),
+                    Page::AppHistory => app_history::show(ui, &mut self.app_hist, &self.history, &snap, &search),
                     Page::Startup => startup::show(ui, &mut self.startup, &search, &mut out),
                     Page::Users => users::show(ui, &mut self.users, &snap, &self.settings, &search, &mut self.selected, &mut out),
                     Page::Details => details::show(ui, &mut self.details, &snap, &mut self.settings, &search, &mut self.selected, &mut out),
                     Page::Services => services::show(ui, &mut self.services, &snap, &search, &mut out),
-                    Page::Settings => settings_page::show(ui, &mut self.settings, &mut out),
+                    Page::Settings => settings_page::show(ui, &mut self.settings, &snap, &mut out),
                 }
             });
             }
@@ -584,4 +584,12 @@ pub fn keys_free(ctx: &egui::Context) -> bool {
 
 pub fn muted(ui: &egui::Ui) -> Color32 {
     ui.visuals().weak_text_color()
+}
+
+/// Tooltip for a "—" in a per-process network cell.
+pub fn net_unavailable_text(snap: &crate::collect::Snapshot) -> &'static str {
+    match snap.net_helper {
+        crate::collect::NetHelper::Stale => "The network usage helper (linuxtm-netd) has stopped updating. Check: systemctl status linuxtm-netd",
+        _ => "Per-process network usage needs the linuxtm-netd helper. Run ./install.sh without --no-root to install it.",
+    }
 }

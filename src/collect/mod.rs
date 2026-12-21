@@ -43,6 +43,33 @@ pub struct Snapshot {
     pub boot_time: u64,
     pub self_uid: u32,
     pub interval: Duration,
+    pub net_helper: NetHelper,
+}
+
+/// State of the per-process network helper (linuxtm-netd).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetHelper {
+    /// No netstats file: helper not installed or not running.
+    #[default]
+    Missing,
+    /// File exists but has not been updated for a while.
+    Stale,
+    Running,
+}
+
+pub const NETSTATS_PATH: &str = "/run/linuxtm/netstats";
+
+/// Read the helper's counters if the file is fresh (updated in the last 5 seconds).
+pub fn read_netstats(path: &Path) -> (NetHelper, HashMap<i32, (u64, u64)>) {
+    let Ok(meta) = std::fs::metadata(path) else { return (NetHelper::Missing, HashMap::new()) };
+    let age = meta.modified().ok().and_then(|m| m.elapsed().ok()).unwrap_or(Duration::ZERO);
+    if age > Duration::from_secs(5) {
+        return (NetHelper::Stale, HashMap::new());
+    }
+    match std::fs::read_to_string(path) {
+        Ok(s) => (NetHelper::Running, crate::parse::net::parse_netstats(&s)),
+        Err(_) => (NetHelper::Missing, HashMap::new()),
+    }
 }
 
 impl Snapshot {
@@ -119,6 +146,7 @@ impl Collector {
             std::thread::Builder::new()
                 .name("linuxtm-slow".into())
                 .spawn(move || loop {
+                    crate::sys::raise_thread_caps();
                     let nv = if want_nv {
                         crate::util::run_capture(
                             "nvidia-smi",
@@ -193,7 +221,15 @@ impl Collector {
 
         // Processes
         let ncpu = self.cpu.per_core.len().max(1);
-        let samples = self.procs.sample_all(Path::new("/proc"));
+        let mut samples = self.procs.sample_all(Path::new("/proc"));
+        let (net_helper, netstats) = read_netstats(Path::new(NETSTATS_PATH));
+        if net_helper == NetHelper::Running {
+            for s in &mut samples {
+                if !s.info.kernel_thread {
+                    s.net = Some(netstats.get(&s.pid).copied().unwrap_or((0, 0)));
+                }
+            }
+        }
         let processes = self.procs.update(samples, now, ncpu);
         self.cpu.processes = processes.iter().filter(|p| !p.sample.info.kernel_thread).count() as u32;
         self.cpu.threads = processes.iter().map(|p| p.sample.threads).sum();
@@ -261,6 +297,7 @@ impl Collector {
             boot_time: stat.boot_time,
             self_uid,
             interval: self.interval,
+            net_helper,
         }
     }
 
@@ -280,6 +317,7 @@ impl CollectorHandle {
         std::thread::Builder::new()
             .name("linuxtm-collector".into())
             .spawn(move || {
+                crate::sys::raise_thread_caps();
                 let mut c = Collector::new();
                 let mut speed = speed;
                 // Two quick samples so rates are available immediately.

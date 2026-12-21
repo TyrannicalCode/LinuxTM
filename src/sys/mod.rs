@@ -114,3 +114,97 @@ pub fn statvfs(path: &str) -> Option<(u64, u64)> {
         Some((st.f_blocks as u64 * f, st.f_bavail as u64 * f))
     }
 }
+
+// ---------------------------------------------------------------------------
+// Thread-scoped capabilities.
+//
+// The installed binary carries *permitted-only* file capabilities
+// (cap_sys_ptrace,cap_sys_nice+p). Nothing is effective at exec, so the UI thread runs
+// with plain user rights. Background threads call `raise_thread_caps()`, which copies the
+// two permitted capabilities into that thread's effective set (capabilities are per-thread
+// on Linux). Child processes inherit nothing: the inheritable and ambient sets stay empty.
+
+pub const CAP_SYS_PTRACE: u32 = 19;
+pub const CAP_SYS_NICE: u32 = 23;
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: libc::c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Caps {
+    /// Read other users' /proc details (disk I/O, open files, command lines of protected processes).
+    pub ptrace: bool,
+    /// Raise priority above normal and use realtime scheduling.
+    pub nice: bool,
+}
+
+impl Caps {
+    pub fn from_mask(mask: u64) -> Caps {
+        Caps { ptrace: mask & (1 << CAP_SYS_PTRACE) != 0, nice: mask & (1 << CAP_SYS_NICE) != 0 }
+    }
+}
+
+fn capget() -> io::Result<[CapData; 2]> {
+    let mut h = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    let mut d = [CapData::default(); 2];
+    // SAFETY: header and a 2-element data array as the v3 ABI requires.
+    check(unsafe { libc::syscall(libc::SYS_capget, &mut h as *mut CapHeader, d.as_mut_ptr()) } as libc::c_int)?;
+    Ok(d)
+}
+
+/// Capabilities the process may raise (from the file capabilities, or everything for root).
+pub fn permitted_caps() -> Caps {
+    capget().map(|d| Caps::from_mask(d[0].permitted as u64)).unwrap_or_default()
+}
+
+/// Capabilities currently effective on the calling thread.
+pub fn effective_caps() -> Caps {
+    capget().map(|d| Caps::from_mask(d[0].effective as u64)).unwrap_or_default()
+}
+
+/// Raise CAP_SYS_PTRACE and CAP_SYS_NICE into the calling thread's effective set if they are
+/// permitted. Returns what is effective afterwards. Never call this on the UI thread.
+pub fn raise_thread_caps() -> Caps {
+    let Ok(mut d) = capget() else { return Caps::default() };
+    let want = (1u32 << CAP_SYS_PTRACE) | (1u32 << CAP_SYS_NICE);
+    let add = d[0].permitted & want;
+    if add & !d[0].effective != 0 {
+        d[0].effective |= add;
+        let mut h = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+        // SAFETY: as in capget; pid 0 = calling thread.
+        let _ = unsafe { libc::syscall(libc::SYS_capset, &mut h as *mut CapHeader, d.as_ptr()) };
+    }
+    effective_caps()
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+    #[test]
+    fn mask_bits() {
+        assert_eq!(Caps::from_mask(0), Caps::default());
+        assert_eq!(Caps::from_mask(1 << 19), Caps { ptrace: true, nice: false });
+        assert_eq!(Caps::from_mask(0x1ff_ffff_ffff), Caps { ptrace: true, nice: true });
+    }
+    #[test]
+    fn raise_on_a_thread_only_affects_that_thread() {
+        let before = effective_caps();
+        let raised = std::thread::spawn(raise_thread_caps).join().unwrap();
+        assert_eq!(effective_caps(), before);
+        // raise never removes anything and never grants what is not permitted
+        let p = permitted_caps();
+        assert_eq!(raised, Caps { ptrace: p.ptrace, nice: p.nice });
+    }
+}

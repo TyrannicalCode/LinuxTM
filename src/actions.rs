@@ -289,6 +289,7 @@ pub fn perform(a: &Action) -> Result<String, ActionError> {
             e(sys::kill(*pid, libc::SIGTERM))?;
             let (pid, st) = (*pid, *starttime);
             std::thread::spawn(move || {
+                sys::raise_thread_caps();
                 std::thread::sleep(Duration::from_secs(3));
                 if starttime_of(pid) == Some(st) || (st == 0 && starttime_of(pid).is_some()) {
                     let _ = sys::kill(pid, libc::SIGKILL);
@@ -423,6 +424,7 @@ impl Worker {
         std::thread::Builder::new()
             .name("linuxtm-actions".into())
             .spawn(move || {
+                sys::raise_thread_caps();
                 for a in rx {
                     let r = perform(&a);
                     if rtx.send((a, r)).is_err() {

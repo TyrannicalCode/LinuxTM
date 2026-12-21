@@ -14,7 +14,7 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(8.0);
 }
 
-pub fn show(ui: &mut egui::Ui, s: &mut Settings, out: &mut PageOut) {
+pub fn show(ui: &mut egui::Ui, s: &mut Settings, snap: &crate::collect::Snapshot, out: &mut PageOut) {
     let before = s.clone();
     egui::ScrollArea::vertical().show(ui, |ui| {
         section(ui, "App theme", |ui| {
@@ -72,6 +72,9 @@ pub fn show(ui: &mut egui::Ui, s: &mut Settings, out: &mut PageOut) {
                     .color(super::muted(ui)),
             );
         });
+        section(ui, "Extra permissions", |ui| {
+            extra_permissions(ui, snap);
+        });
         section(ui, "About", |ui| {
             ui.label(RichText::new(format!("LinuxTM {}", env!("CARGO_PKG_VERSION"))).color(theme::accent(ui.visuals().dark_mode)).strong());
             ui.label("A task manager for Linux, written in Rust.");
@@ -80,4 +83,35 @@ pub fn show(ui: &mut egui::Ui, s: &mut Settings, out: &mut PageOut) {
     if *s != before {
         out.settings_changed = true;
     }
+}
+
+fn extra_permissions(ui: &mut egui::Ui, snap: &crate::collect::Snapshot) {
+    let caps = crate::sys::permitted_caps();
+    let ok = |ui: &mut egui::Ui, on: bool, what: &str, off_hint: &str| {
+        ui.horizontal(|ui| {
+            if on {
+                ui.label(RichText::new("✔").color(super::theme::LEAF));
+                ui.label(what);
+            } else {
+                ui.label(RichText::new("✖").color(super::muted(ui)));
+                ui.label(RichText::new(what).color(super::muted(ui)));
+                ui.label(RichText::new(off_hint).small().color(super::muted(ui)));
+            }
+        });
+    };
+    let root = crate::sys::uid() == 0;
+    let hint = if root { "" } else { "(run ./install.sh to grant)" };
+    ok(ui, caps.ptrace, "Disk usage and details of other users' processes", hint);
+    ok(ui, caps.nice, "High and Realtime priority without a password prompt", hint);
+    let (net_on, net_hint) = match snap.net_helper {
+        crate::collect::NetHelper::Running => (true, ""),
+        crate::collect::NetHelper::Stale => (false, "(helper stopped: systemctl status linuxtm-netd)"),
+        crate::collect::NetHelper::Missing => (false, "(run ./install.sh to install the linuxtm-netd helper)"),
+    };
+    ok(ui, net_on, "Network usage per process", net_hint);
+    ui.label(
+        RichText::new("LinuxTM never runs as root. The installer gives the app two narrow abilities that are switched on only for its background threads, and a small separate service counts network bytes per process.")
+            .small()
+            .color(super::muted(ui)),
+    );
 }

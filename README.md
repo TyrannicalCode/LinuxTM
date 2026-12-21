@@ -16,11 +16,25 @@ sudo apt install build-essential libxkbcommon-x11-0 libgl1
 Then:
 
 ```sh
-./install.sh          # builds in release mode, installs to ~/.local/bin and adds a menu entry
+./install.sh          # builds, installs with the extra permissions below (asks for your password once)
 linuxtm               # or open "LinuxTM" from the app menu
 ```
 
-`./uninstall.sh` removes it again.
+`./install.sh --no-root` installs to `~/.local/bin` only, with nothing that needs root (the Network
+column then shows "—" and other users' disk I/O stays hidden). `./uninstall.sh` removes everything
+either way.
+
+### Extra permissions
+
+LinuxTM itself never runs as root. The default install adds two narrow things:
+
+| What | How | Unlocks |
+|---|---|---|
+| `/usr/local/bin/linuxtm` (owned by root) gets the file capabilities `cap_sys_ptrace,cap_sys_nice` in the *permitted* set only | Nothing is active at start. LinuxTM switches the two on only for its background data-collection and action threads, never for the window or graphics threads, and child programs it starts get none | Disk usage and details of other users' processes; High and Realtime priority without a password prompt |
+| `linuxtm-netd`, a small service (`/usr/local/libexec/linuxtm-netd`, unit `linuxtm-netd.service`) | Runs as root under a locked-down systemd unit with no network access. It loads a ~30-instruction eBPF program on the kernel's socket send/receive tracepoints (Linux 6.4+; kprobes on older kernels) and once a second writes per-process byte totals to `/run/linuxtm/netstats` | The Network column on Processes, Users and Details, and network totals in App history |
+
+**Settings → Extra permissions** shows which of these are active. Check the helper with
+`systemctl status linuxtm-netd`.
 
 **Ctrl+Shift+Esc:** open your desktop's keyboard settings (Cinnamon: *Keyboard → Shortcuts → Custom
 Shortcuts*), add a shortcut with the command `linuxtm` and bind it to Ctrl+Shift+Esc. LinuxTM is
@@ -33,14 +47,17 @@ single-instance check.
 
 | Page | What you get | Where the data comes from |
 |---|---|---|
-| **Processes** | Apps / Background / System groups, apps expand to their child processes and window titles; CPU, Memory, Disk, GPU, Power usage and Power usage trend with heat shading; header totals; End task, End process tree, Efficiency mode, Suspend/Resume, Switch to, Go to details, Open file location, Search online, Create dump file, Properties | `/proc`, X11 `_NET_CLIENT_LIST` + `_NET_WM_PID`, `.desktop` entries |
+| **Processes** | Apps / Background / System groups, apps expand to their child processes and window titles; CPU, Memory, Disk, Network, GPU, Power usage and Power usage trend with heat shading; header totals; End task, End process tree, Efficiency mode, Suspend/Resume, Switch to, Go to details, Open file location, Search online, Create dump file, Properties | `/proc`, X11 `_NET_CLIENT_LIST` + `_NET_WM_PID`, `.desktop` entries |
 | **Performance** | CPU (overall or per logical processor, kernel time shading), Memory (composition bar, committed, cached, swap), each Disk (active time, transfer rate, response time, capacity, system disk, swap), each network adapter (send/receive, IPv4/IPv6, link speed, SSID), each GPU (utilisation, memory, temperature, driver); graph summary window; Copy | `/proc/stat`, `/proc/meminfo`, `/proc/diskstats`, `/proc/net/dev`, `/sys`, `nvidia-smi`, amdgpu sysfs, DRM fdinfo |
-| **App history** | CPU time, disk I/O and launches per app since a date; Delete usage history | Recorded by LinuxTM while it runs, saved in `~/.local/share/linuxtm/app_history.json` |
+| **App history** | CPU time, disk I/O, network and launches per app since a date; Delete usage history | Recorded by LinuxTM while it runs, saved in `~/.local/share/linuxtm/app_history.json` |
 | **Startup apps** | Name, publisher (owning package), status, startup impact, source, command; Enable/Disable; last firmware (BIOS) time | XDG autostart folders, `systemctl --user`, `systemd-analyze` |
-| **Users** | One row per signed-in user with CPU/memory/disk/GPU totals, expandable to their processes; Disconnect (lock), Sign out, Manage user accounts | `loginctl`, `/proc` |
-| **Details** | Every process with 30+ selectable columns (PID, status, user, CPU, private working set, architecture, description, CPU time, threads, handles, base priority, commit size, page faults, I/O counters, cgroup, systemd unit, start time, elevated…); Set priority, Set affinity, Suspend, Kill, Go to service(s) and everything above | `/proc` |
+| **Users** | One row per signed-in user with CPU/memory/disk/network/GPU totals, expandable to their processes; Disconnect (lock), Sign out, Manage user accounts | `loginctl`, `/proc` |
+| **Details** | Every process with 30+ selectable columns (PID, status, user, CPU, private working set, architecture, description, CPU time, threads, handles, base priority, commit size, page faults, I/O counters, network rate and bytes sent/received, cgroup, systemd unit, start time, elevated…); Set priority, Set affinity, Suspend, Kill, Go to service(s) and everything above | `/proc` |
 | **Services** | System or per-user systemd services: name, PID, description, status, startup type; Start, Stop, Restart, Enable, Disable, open status in a terminal, Go to details | `systemctl` (polkit asks for your password when needed) |
 | **Settings** | Theme (system/light/dark), default start page, update speed (High 0.5 s, Normal 1 s, Low 4 s, Paused), always on top, minimize on use, compact mode, confirm before ending | `~/.config/linuxtm/settings.json` |
+
+Click any column header to sort by it: usage columns (CPU, Memory, Disk, Network, GPU, Power usage)
+sort highest first, names sort A to Z, and a second click flips the order.
 
 Keyboard: **Ctrl+F** search, **Ctrl+N** run new task, **Delete** or **Alt+E** end the selected task,
 **Ctrl+Tab / Ctrl+Shift+Tab** next/previous page, **↑/↓** move the selection, **←/→** collapse/expand a group,
@@ -70,15 +87,16 @@ Ubuntu font, with no Microsoft logos or artwork.
 | Low | nice 19 |
 | Efficiency mode | nice 19 + `SCHED_IDLE` |
 
-LinuxTM runs as your user. When an action needs root (another user's process, raising priority,
-real-time scheduling), it tells you and offers **Retry as administrator**, which runs the equivalent
-`kill`/`renice`/`chrt`/`taskset` command through `pkexec`.
+With the default install, raising priority and Realtime work directly. Without it (or for actions on
+another user's process, such as ending it), LinuxTM tells you and offers **Retry as administrator**,
+which runs the equivalent `kill`/`renice`/`chrt`/`taskset` command through `pkexec`.
 
 ## Limits on Linux
 
-- **Per-process network usage** is not available to normal programs on Linux (it needs root and eBPF),
-  so the Network column shows "—". Total network throughput is on the Performance page.
-- **Disk I/O of other users' processes** needs root to read, so it shows "—" for them.
+- **Per-process network usage** counts TCP and UDP bytes over IPv4 and IPv6 sent and received by each
+  process (including loopback traffic), from the moment the helper starts. It needs the default install;
+  with `--no-root` the Network column shows "—".
+- **Disk I/O of other users' processes** needs the default install; with `--no-root` it shows "—".
 - **Per-process GPU usage** comes from DRM fdinfo, which amdgpu, Intel (i915/xe), nouveau and NVIDIA's
   open kernel modules provide. The proprietary NVIDIA driver reports whole-GPU usage through
   `nvidia-smi` only.
@@ -92,6 +110,7 @@ real-time scheduling), it tells you and offers **Retry as administrator**, which
 
 ```sh
 cargo test                         # parser, collector, action and page-model tests
+                                   # (the eBPF end-to-end test runs only as root)
 cargo clippy --all-targets -- -D warnings
 cargo run -- --page performance
 ```

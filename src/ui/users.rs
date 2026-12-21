@@ -1,5 +1,6 @@
 //! Users page: one row per signed-in user, expandable into their processes.
 
+use super::table::{self, col, ColumnDef, SortState};
 use super::{theme, Loader, PageOut};
 use crate::actions::{Action, SessionVerb};
 use crate::collect::Snapshot;
@@ -12,12 +13,62 @@ use egui_extras::{Column, TableBuilder};
 use std::collections::HashSet;
 use std::time::Duration;
 
-#[derive(Default)]
+const COLUMNS: &[ColumnDef] = &[
+    col("user", "User", 220.0, false),
+    col("status", "Status", 100.0, false),
+    col("id", "ID", 70.0, true).asc(),
+    col("session", "Session", 90.0, false),
+    col("cpu", "CPU", 70.0, true),
+    col("memory", "Memory", 100.0, true),
+    col("disk", "Disk", 90.0, true),
+    col("network", "Network", 90.0, true),
+    col("gpu", "GPU", 60.0, true),
+];
+
 pub struct State {
     pub force_reload: bool,
     expanded: HashSet<u32>,
     selected_uid: Option<u32>,
     loader: Loader<Vec<Session>>,
+    sort: SortState,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State { force_reload: false, expanded: HashSet::new(), selected_uid: None, loader: Loader::default(), sort: SortState::new("user", false) }
+    }
+}
+
+/// Sort key for a user row or a process row: (number, text).
+fn user_key(id: &str, u: &crate::users::UserRow) -> (f64, String) {
+    match id {
+        "status" => (0.0, u.status.to_string()),
+        "id" => (u.sessions.first().and_then(|s| s.id.parse().ok()).unwrap_or(f64::MAX), String::new()),
+        "session" => (0.0, u.sessions.first().map(|s| s.tty.clone().or(s.seat.clone()).unwrap_or_default()).unwrap_or_default()),
+        "cpu" => (u.cpu_pct as f64, String::new()),
+        "memory" => (u.mem_bytes as f64, String::new()),
+        "disk" => (u.disk_bps, String::new()),
+        "network" => (u.net_bps.unwrap_or(-1.0), String::new()),
+        "gpu" => (u.gpu_pct.map(|g| g as f64).unwrap_or(-1.0), String::new()),
+        _ => (0.0, u.name.to_lowercase()),
+    }
+}
+
+fn proc_key(id: &str, p: &crate::collect::process::ProcessInfo, snap: &Snapshot) -> (f64, String) {
+    match id {
+        "status" => (0.0, super::details::status_text(p.sample.state).to_string()),
+        "id" => (p.pid() as f64, String::new()),
+        "cpu" => (p.cpu_pct as f64, String::new()),
+        "memory" => (p.private_bytes as f64, String::new()),
+        "disk" => (p.disk_bps(), String::new()),
+        "network" => (p.net_bps().unwrap_or(-1.0), String::new()),
+        "gpu" => (p.gpu_pct.map(|g| g as f64).unwrap_or(-1.0), String::new()),
+        _ => (0.0, snap.name_of(p.pid()).to_lowercase()),
+    }
+}
+
+fn cmp_keys(a: (f64, String), b: (f64, String), sort: &SortState) -> std::cmp::Ordering {
+    sort.apply(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)))
 }
 
 pub fn toolbar(ui: &mut egui::Ui, st: &mut State, out: &mut PageOut) {
@@ -48,55 +99,48 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
     let force = std::mem::take(&mut st.force_reload);
     st.loader.ensure(ui.ctx(), Duration::from_secs(10), force, load_sessions);
     let sessions = st.loader.value.clone().unwrap_or_default();
-    let users: Vec<_> = aggregate_users(snap, &sessions).into_iter().filter(|u| q.is_empty() || u.name.to_lowercase().contains(q)).collect();
+    let mut users: Vec<_> = aggregate_users(snap, &sessions).into_iter().filter(|u| q.is_empty() || u.name.to_lowercase().contains(q)).collect();
+    let sort = st.sort;
+    users.sort_by(|a, b| cmp_keys(user_key(sort.col, a), user_key(sort.col, b), &sort).then_with(|| a.uid.cmp(&b.uid)));
     // Flatten rows: (Some(user idx), None) = user row; (Some, Some(pid)) = process row
     let mut rows: Vec<(usize, Option<i32>)> = Vec::new();
     for (i, u) in users.iter().enumerate() {
         rows.push((i, None));
         if st.expanded.contains(&u.uid) {
             let mut pids = u.pids.clone();
-            pids.sort_by(|a, b| {
-                let c = |p: &i32| snap.proc(*p).map(|x| x.cpu_pct).unwrap_or(0.0);
-                c(b).partial_cmp(&c(a)).unwrap_or(std::cmp::Ordering::Equal)
+            pids.retain(|p| snap.proc(*p).is_some());
+            pids.sort_by(|a, b| match (snap.proc(*a), snap.proc(*b)) {
+                (Some(x), Some(y)) => cmp_keys(proc_key(sort.col, x, snap), proc_key(sort.col, y, snap), &sort).then_with(|| a.cmp(b)),
+                _ => std::cmp::Ordering::Equal,
             });
             rows.extend(pids.into_iter().map(|p| (i, Some(p))));
         }
     }
     let mem_total = snap.mem.info.total.max(1) as f32;
-    let tb = TableBuilder::new(ui)
-        .id_salt("users")
+    let mut tb = TableBuilder::new(ui)
+        .id_salt("users-v3")
         .striped(false)
         .resizable(true)
         .sense(egui::Sense::click())
-        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .column(Column::initial(260.0).clip(true))
-        .column(Column::initial(100.0))
-        .column(Column::initial(70.0))
-        .column(Column::initial(110.0))
-        .column(Column::initial(70.0))
-        .column(Column::initial(100.0))
-        .column(Column::initial(90.0))
-        .column(Column::remainder());
-    let headers = [
-        ("User", None),
-        ("Status", None),
-        ("ID", None),
-        ("Session", None),
-        ("CPU", Some(format!("{:.0}%", snap.cpu.total.last()))),
-        ("Memory", Some(format!("{:.0}%", snap.mem.used.last()))),
-        ("Disk", Some(format!("{:.0}%", snap.disks.iter().map(|d| d.active.last()).fold(0.0, f32::max)))),
-        ("GPU", if snap.gpus.is_empty() { None } else { Some(format!("{:.0}%", snap.gpus.iter().map(|g| g.util.last()).fold(0.0, f32::max))) }),
-    ];
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+    for (i, c) in COLUMNS.iter().enumerate() {
+        tb = tb.column(if i == COLUMNS.len() - 1 { Column::remainder() } else { Column::initial(c.width).clip(i == 0) });
+    }
+    let net_total: Option<f64> = snap.processes.iter().filter_map(|p| p.net_bps()).reduce(|a, b| a + b);
+    let total = |id: &str| -> Option<String> {
+        match id {
+            "cpu" => Some(format!("{:.0}%", snap.cpu.total.last())),
+            "memory" => Some(format!("{:.0}%", snap.mem.used.last())),
+            "disk" => Some(format!("{:.0}%", snap.disks.iter().map(|d| d.active.last()).fold(0.0, f32::max))),
+            "network" => net_total.map(util::fmt_mbps),
+            "gpu" => (!snap.gpus.is_empty()).then(|| format!("{:.0}%", snap.gpus.iter().map(|g| g.util.last()).fold(0.0, f32::max))),
+            _ => None,
+        }
+    };
+    let mut ids: Vec<String> = COLUMNS.iter().map(|c| c.id.to_string()).collect();
     tb.header(40.0, |mut h| {
-        for (t, total) in &headers {
-            h.col(|ui| {
-                ui.vertical(|ui| {
-                    if let Some(x) = total {
-                        ui.label(RichText::new(x).strong().size(15.0));
-                    }
-                    ui.label(RichText::new(*t).small());
-                });
-            });
+        for c in COLUMNS {
+            let _ = table::header_col(&mut h, c, &mut st.sort, total(c.id), COLUMNS, &mut ids);
         }
     })
     .body(|body| {
@@ -139,6 +183,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
                         super::table::cell_text(ui, true, t);
                     });
                     row.col(|ui| super::table::cell_text(ui, true, util::fmt_rate(u.disk_bps)));
+                    row.col(|ui| net_cell(ui, u.net_bps, snap));
                     row.col(|ui| super::table::cell_text(ui, true, u.gpu_pct.map(|g| format!("{g:.0}%")).unwrap_or_else(|| "—".into())));
                     let r = row.response();
                     if r.clicked() || r.secondary_clicked() {
@@ -173,7 +218,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
                 }
                 Some(pid) => {
                     let Some(p) = snap.proc(pid) else {
-                        for _ in 0..8 {
+                        for _ in 0..COLUMNS.len() {
                             row.col(|_| {});
                         }
                         return;
@@ -197,6 +242,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
                     });
                     row.col(|ui| super::table::cell_text(ui, true, util::fmt_bytes(p.private_bytes)));
                     row.col(|ui| super::table::cell_text(ui, true, util::fmt_rate(p.disk_bps())));
+                    row.col(|ui| net_cell(ui, p.net_bps(), snap));
                     row.col(|ui| super::table::cell_text(ui, true, p.gpu_pct.map(|g| format!("{g:.0}%")).unwrap_or_else(|| "—".into())));
                     let r = row.response();
                     if r.clicked() || r.secondary_clicked() {
@@ -213,4 +259,14 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
             }
         });
     });
+}
+
+fn net_cell(ui: &mut egui::Ui, v: Option<f64>, snap: &Snapshot) {
+    match v {
+        Some(n) => super::table::cell_text(ui, true, util::fmt_mbps(n)),
+        None => {
+            super::table::cell_text(ui, true, RichText::new("—").color(super::muted(ui)));
+            ui.response().on_hover_text(super::net_unavailable_text(snap));
+        }
+    }
 }

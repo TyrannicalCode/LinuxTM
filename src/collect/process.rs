@@ -37,6 +37,8 @@ pub struct ProcSample {
     pub io: Option<PidIo>,
     pub gpu_ns: Option<u64>,
     pub page_faults: u64,
+    /// Total (sent, received) socket bytes from linuxtm-netd; None when the helper is not running.
+    pub net: Option<(u64, u64)>,
 }
 
 impl ProcSample {
@@ -56,6 +58,9 @@ pub struct ProcessInfo {
     pub disk_read_bps: f64,
     pub disk_write_bps: f64,
     pub gpu_pct: Option<f32>,
+    /// Sent / received bytes per second; None when per-process network is unavailable.
+    pub net_tx_bps: Option<f64>,
+    pub net_rx_bps: Option<f64>,
     pub cpu_time: Duration,
     pub private_bytes: u64,
     pub efficiency: bool,
@@ -67,6 +72,9 @@ impl ProcessInfo {
     }
     pub fn disk_bps(&self) -> f64 {
         self.disk_read_bps + self.disk_write_bps
+    }
+    pub fn net_bps(&self) -> Option<f64> {
+        Some(self.net_tx_bps? + self.net_rx_bps?)
     }
 }
 
@@ -207,6 +215,7 @@ pub fn sample_pid(root: &Path, pid: i32, cache: Option<&HashMap<(i32, u64), Arc<
         io,
         gpu_ns,
         page_faults: st.minflt + st.majflt,
+        net: None,
         mem: status,
         info,
     })
@@ -243,7 +252,7 @@ impl ProcessTracker {
         let mut cache = HashMap::with_capacity(samples.len());
         for s in samples {
             let key = s.key();
-            let (cpu, rd, wr, gpu) = match self.prev.get(&key) {
+            let (cpu, rd, wr, gpu, ntx, nrx) = match self.prev.get(&key) {
                 Some((p, t)) => {
                     let dt = now.saturating_duration_since(*t);
                     let secs = dt.as_secs_f64().max(1e-3);
@@ -259,9 +268,18 @@ impl ProcessTracker {
                         (_, Some(_)) => Some(0.0),
                         _ => None,
                     };
-                    (cpu_pct(p.cpu_ticks, s.cpu_ticks, dt, clk, ncpu), rd, wr, gpu)
+                    // A counter that went backwards (helper restarted) counts as no traffic.
+                    let (ntx, nrx) = match (p.net, s.net) {
+                        (Some(a), Some(b)) => (Some(b.0.saturating_sub(a.0) as f64 / secs), Some(b.1.saturating_sub(a.1) as f64 / secs)),
+                        (_, Some(_)) => (Some(0.0), Some(0.0)),
+                        _ => (None, None),
+                    };
+                    (cpu_pct(p.cpu_ticks, s.cpu_ticks, dt, clk, ncpu), rd, wr, gpu, ntx, nrx)
                 }
-                None => (0.0, 0.0, 0.0, s.gpu_ns.map(|_| 0.0)),
+                None => {
+                    let z = s.net.map(|_| 0.0);
+                    (0.0, 0.0, 0.0, s.gpu_ns.map(|_| 0.0), z, z)
+                }
             };
             cache.insert(key, s.info.clone());
             next.insert(key, (s.clone(), now));
@@ -273,6 +291,8 @@ impl ProcessTracker {
                 disk_read_bps: rd,
                 disk_write_bps: wr,
                 gpu_pct: gpu,
+                net_tx_bps: ntx,
+                net_rx_bps: nrx,
                 efficiency,
                 sample: s,
             });
@@ -306,7 +326,29 @@ mod tests {
             io: None,
             gpu_ns: None,
             page_faults: 0,
+            net: None,
         }
+    }
+
+    #[test]
+    fn net_rate_keyed_by_process_and_safe_on_reset() {
+        let mut t = ProcessTracker::default();
+        let t0 = Instant::now();
+        let with = |pid, start, tx, rx| ProcSample { net: Some((tx, rx)), ..fake(pid, start, 0) };
+        let out = t.update(vec![with(7, 1, 1000, 5000)], t0, 1);
+        assert_eq!(out[0].net_bps(), Some(0.0), "first sample is a baseline, not a spike");
+        let out = t.update(vec![with(7, 1, 3000, 9000)], t0 + Duration::from_secs(2), 1);
+        assert_eq!(out[0].net_tx_bps, Some(1000.0));
+        assert_eq!(out[0].net_rx_bps, Some(2000.0));
+        // helper restarted: counters dropped
+        let out = t.update(vec![with(7, 1, 10, 10)], t0 + Duration::from_secs(3), 1);
+        assert_eq!(out[0].net_bps(), Some(0.0));
+        // pid reused by another process: baseline again
+        let out = t.update(vec![with(7, 2, 999_999, 999_999)], t0 + Duration::from_secs(4), 1);
+        assert_eq!(out[0].net_bps(), Some(0.0));
+        // helper not running
+        let out = t.update(vec![fake(7, 2, 0)], t0 + Duration::from_secs(5), 1);
+        assert_eq!(out[0].net_bps(), None);
     }
 
     #[test]

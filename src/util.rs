@@ -173,3 +173,25 @@ mod tests {
         assert_eq!(fmt_hms(Duration::from_secs(3725)), "1:02:05");
     }
 }
+
+/// Per-process network rate the way the Processes table shows it: always in Mbps.
+pub fn fmt_mbps(bytes_per_s: f64) -> String {
+    let m = bytes_per_s * 8.0 / 1e6;
+    if m <= 0.0 {
+        "0 Mbps".into()
+    } else if m < 0.1 {
+        "0.1 Mbps".into()
+    } else {
+        format!("{m:.1} Mbps")
+    }
+}
+
+#[cfg(test)]
+mod mbps_tests {
+    #[test]
+    fn mbps() {
+        assert_eq!(super::fmt_mbps(0.0), "0 Mbps");
+        assert_eq!(super::fmt_mbps(10.0), "0.1 Mbps");
+        assert_eq!(super::fmt_mbps(1_250_000.0), "10.0 Mbps");
+    }
+}
