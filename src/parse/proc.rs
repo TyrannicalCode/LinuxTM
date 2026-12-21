@@ -103,31 +103,36 @@ pub fn parse_pid_stat(s: &str) -> Option<PidStat> {
     }
     let pid = s[..open].trim().parse().ok()?;
     let comm = s[open + 1..close].to_string();
-    let f: Vec<&str> = s[close + 1..].split_whitespace().collect();
-    // f[0] is field 3 (state)
-    let g = |i: usize| -> u64 { f.get(i - 3).and_then(|v| v.parse().ok()).unwrap_or(0) };
-    let gi = |i: usize| -> i64 { f.get(i - 3).and_then(|v| v.parse().ok()).unwrap_or(0) };
-    Some(PidStat {
-        pid,
-        comm,
-        state: f.first()?.chars().next()?,
-        ppid: gi(4) as i32,
-        pgrp: gi(5) as i32,
-        session: gi(6) as i32,
-        minflt: g(10),
-        majflt: g(12),
-        utime: g(14),
-        stime: g(15),
-        priority: gi(18),
-        nice: gi(19) as i32,
-        num_threads: g(20) as u32,
-        starttime: g(22),
-        vsize: g(23),
-        rss_pages: g(24),
-        processor: gi(39) as i32,
-        rt_priority: g(40) as u32,
-        policy: g(41) as u32,
-    })
+    let mut o = PidStat { pid, comm, ..Default::default() };
+    // Field numbers as in proc(5): the first field after the comm is field 3 (state).
+    for (i, v) in s[close + 1..].split_whitespace().enumerate() {
+        let u = || v.parse::<u64>().unwrap_or(0);
+        let n = || v.parse::<i64>().unwrap_or(0);
+        match i + 3 {
+            3 => o.state = v.chars().next()?,
+            4 => o.ppid = n() as i32,
+            5 => o.pgrp = n() as i32,
+            6 => o.session = n() as i32,
+            10 => o.minflt = u(),
+            12 => o.majflt = u(),
+            14 => o.utime = u(),
+            15 => o.stime = u(),
+            18 => o.priority = n(),
+            19 => o.nice = n() as i32,
+            20 => o.num_threads = u() as u32,
+            22 => o.starttime = u(),
+            23 => o.vsize = u(),
+            24 => o.rss_pages = u(),
+            39 => o.processor = n() as i32,
+            40 => o.rt_priority = u() as u32,
+            41 => {
+                o.policy = u() as u32;
+                break;
+            }
+            _ => {}
+        }
+    }
+    (o.state != '\0').then_some(o)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -211,9 +211,22 @@ pub fn needs_full_drm_scan(first_sight: bool, pid: i32, tick: u64) -> bool {
     first_sight || (pid as u64).wrapping_add(tick) % 15 == 0
 }
 
+/// Read a file into `buf` (cleared first).
+fn read_into(path: &Path, buf: &mut String) -> bool {
+    use std::io::Read;
+    buf.clear();
+    std::fs::File::open(path).and_then(|mut f| f.read_to_string(buf)).is_ok()
+}
+
 /// Fold one fd's fdinfo into `gpu`, skipping DRM clients already counted. Returns whether it parsed as DRM.
-fn add_drm_fd(dir: &Path, fd: &str, clients: &mut Vec<String>, gpu: &mut Option<GpuSample>) -> bool {
-    let Some(info) = read(&dir.join("fdinfo").join(fd)).and_then(|s| pp::parse_drm_fdinfo(&s)) else { return false };
+/// `dir` is the process dir; it is restored before returning.
+fn add_drm_fd(dir: &mut PathBuf, buf: &mut String, fd: &str, clients: &mut Vec<String>, gpu: &mut Option<GpuSample>) -> bool {
+    dir.push("fdinfo");
+    dir.push(fd);
+    let ok = read_into(dir, buf);
+    dir.pop();
+    dir.pop();
+    let Some(info) = ok.then(|| pp::parse_drm_fdinfo(buf)).flatten() else { return false };
     if let Some(c) = &info.client_id {
         if clients.contains(c) {
             return true;
@@ -237,7 +250,7 @@ fn add_drm_fd(dir: &Path, fd: &str, clients: &mut Vec<String>, gpu: &mut Option<
 
 /// List all fds and collect DRM engine time and GPU memory from fdinfo (deduplicated by drm-client-id).
 /// Also returns the fds whose fdinfo parsed as DRM.
-fn scan_drm(dir: &Path) -> (Vec<String>, Option<GpuSample>) {
+fn scan_drm(dir: &mut PathBuf, buf: &mut String) -> (Vec<String>, Option<GpuSample>) {
     let mut fds = Vec::new();
     let mut gpu = None;
     let Ok(rd) = std::fs::read_dir(dir.join("fd")) else { return (fds, gpu) };
@@ -248,7 +261,7 @@ fn scan_drm(dir: &Path) -> (Vec<String>, Option<GpuSample>) {
             continue;
         }
         let name = e.file_name().to_string_lossy().into_owned();
-        if add_drm_fd(dir, &name, &mut clients, &mut gpu) {
+        if add_drm_fd(dir, buf, &name, &mut clients, &mut gpu) {
             fds.push(name);
         }
     }
@@ -256,11 +269,11 @@ fn scan_drm(dir: &Path) -> (Vec<String>, Option<GpuSample>) {
 }
 
 /// Read GPU use from the fdinfo of fds already known to be DRM clients.
-fn read_drm(dir: &Path, fds: &[String]) -> Option<GpuSample> {
+fn read_drm(dir: &mut PathBuf, buf: &mut String, fds: &[String]) -> Option<GpuSample> {
     let mut gpu = None;
     let mut clients = Vec::new();
     for fd in fds {
-        add_drm_fd(dir, fd, &mut clients, &mut gpu);
+        add_drm_fd(dir, buf, fd, &mut clients, &mut gpu);
     }
     gpu
 }
@@ -300,40 +313,71 @@ pub fn engine_rates(prev: &[(String, u64)], cur: &[(String, u64)], secs: f64) ->
     out
 }
 
+/// What `update` keeps of a sample to compute rates at the next one.
+struct PrevSample {
+    cpu_ticks: u64,
+    io: Option<PidIo>,
+    gpu_engines: Vec<(String, u64)>,
+    run_ns: Option<u64>,
+    vm_rss: u64,
+    page_faults: u64,
+    net: Option<(u64, u64)>,
+    at: Instant,
+}
+
 #[derive(Default)]
 pub struct ProcessTracker {
-    prev: HashMap<(i32, u64), (ProcSample, Instant)>,
+    prev: HashMap<(i32, u64), PrevSample>,
     pub cache: HashMap<(i32, u64), Arc<StaticInfo>>,
     /// Fds whose fdinfo parsed as DRM, per process; re-found by a full fd scan now and then.
     drm_fds: HashMap<(i32, u64), Vec<String>>,
     tick: u64,
+    /// Read buffer and path reused across a whole pass.
+    buf: String,
+    path: PathBuf,
 }
 
 impl ProcessTracker {
     pub fn sample_all(&mut self, root: &Path, opts: SampleOpts) -> Vec<ProcSample> {
-        let out = list_pids(root).into_iter().filter_map(|pid| self.sample_pid(root, pid, opts)).collect();
+        let (mut dir, mut buf) = (std::mem::take(&mut self.path), std::mem::take(&mut self.buf));
+        let out = list_pids(root).into_iter().filter_map(|pid| self.read_pid(root, pid, opts, &mut dir, &mut buf)).collect();
+        (self.path, self.buf) = (dir, buf);
         self.tick += 1;
         out
     }
 
-    /// Read one process; static info comes from the cache if this (pid, starttime) was seen before.
+    #[cfg(test)]
     fn sample_pid(&mut self, root: &Path, pid: i32, opts: SampleOpts) -> Option<ProcSample> {
-        let dir = root.join(pid.to_string());
-        let st = pp::parse_pid_stat(&read(&dir.join("stat"))?)?;
-        let status = pp::parse_pid_status(&read(&dir.join("status")).unwrap_or_default());
+        self.read_pid(root, pid, opts, &mut PathBuf::new(), &mut String::new())
+    }
+
+    /// Read one process; static info comes from the cache if this (pid, starttime) was seen before.
+    fn read_pid(&mut self, root: &Path, pid: i32, opts: SampleOpts, dir: &mut PathBuf, buf: &mut String) -> Option<ProcSample> {
+        dir.clear();
+        dir.push(root);
+        dir.push(pid.to_string());
+        let read = |dir: &mut PathBuf, buf: &mut String, name: &str| {
+            dir.push(name);
+            let ok = read_into(dir, buf);
+            dir.pop();
+            ok
+        };
+        let st = if read(dir, buf, "stat") { pp::parse_pid_stat(buf)? } else { return None };
+        let status = if read(dir, buf, "status") { pp::parse_pid_status(buf) } else { pp::parse_pid_status("") };
         let key = (pid, st.starttime);
-        let info = self.cache.get(&key).cloned().unwrap_or_else(|| Arc::new(load_static(&dir, &st.comm, st.ppid, pid)));
-        let io = if info.kernel_thread { None } else { read(&dir.join("io")).and_then(|s| pp::parse_pid_io(&s)) };
-        let fds = if info.kernel_thread { None } else { fd_count(&dir) };
-        let gpu = if info.kernel_thread || !opts.drm {
+        let info = self.cache.get(&key).cloned().unwrap_or_else(|| Arc::new(load_static(dir, &st.comm, st.ppid, pid)));
+        let kernel = info.kernel_thread;
+        let io = if !kernel && read(dir, buf, "io") { pp::parse_pid_io(buf) } else { None };
+        let fds = if kernel { None } else { fd_count(dir) };
+        let gpu = if kernel || !opts.drm {
             None
         } else {
             let first_sight = !self.drm_fds.contains_key(&key) && !self.prev.contains_key(&key);
             let (list, gpu) = if needs_full_drm_scan(first_sight, pid, self.tick) {
-                scan_drm(&dir)
+                scan_drm(dir, buf)
             } else {
                 let list = self.drm_fds.remove(&key).unwrap_or_default();
-                let gpu = if list.is_empty() { None } else { read_drm(&dir, &list) };
+                let gpu = if list.is_empty() { None } else { read_drm(dir, buf, &list) };
                 (list, gpu)
             };
             if gpu.is_some() {
@@ -343,7 +387,7 @@ impl ProcessTracker {
             }
             gpu
         };
-        let run_ns = if info.kernel_thread || !opts.cycles { None } else { read(&dir.join("schedstat")).and_then(|s| pp::parse_schedstat(&s)) };
+        let run_ns = if !kernel && opts.cycles && read(dir, buf, "schedstat") { pp::parse_schedstat(buf) } else { None };
         Some(ProcSample {
             pid,
             ppid: st.ppid,
@@ -376,8 +420,8 @@ impl ProcessTracker {
             let key = s.key();
             let mut extra = Extra::default();
             let (cpu, rd, wr, ntx, nrx) = match self.prev.get(&key) {
-                Some((p, t)) => {
-                    let dt = now.saturating_duration_since(*t);
+                Some(p) => {
+                    let dt = now.saturating_duration_since(p.at);
                     let secs = dt.as_secs_f64().max(1e-3);
                     let (rd, wr) = match (&p.io, &s.io) {
                         (Some(a), Some(b)) => (
@@ -386,13 +430,13 @@ impl ProcessTracker {
                         ),
                         _ => (0.0, 0.0),
                     };
-                    if let (Some(a), Some(b)) = (&p.gpu, &s.gpu) {
-                        extra.engines = engine_rates(&a.engines, &b.engines, secs);
+                    if let (false, Some(b)) = (p.gpu_engines.is_empty(), &s.gpu) {
+                        extra.engines = engine_rates(&p.gpu_engines, &b.engines, secs);
                     }
                     if let (Some(a), Some(b)) = (p.run_ns, s.run_ns) {
                         extra.cycle = Some((b.saturating_sub(a) as f64 / (secs * 1e9 * ncpu.max(1) as f64) * 100.0).clamp(0.0, 100.0) as f32);
                     }
-                    extra.ws_delta = s.mem.vm_rss as i64 - p.mem.vm_rss as i64;
+                    extra.ws_delta = s.mem.vm_rss as i64 - p.vm_rss as i64;
                     extra.pf_delta = s.page_faults.saturating_sub(p.page_faults);
                     // A counter that went backwards (helper restarted) counts as no traffic.
                     let (ntx, nrx) = match (p.net, s.net) {
@@ -410,7 +454,19 @@ impl ProcessTracker {
             };
             let gpu = s.gpu.as_ref().map(|_| extra.engines.first().map(|e| e.1).unwrap_or(0.0));
             cache.insert(key, s.info.clone());
-            next.insert(key, (s.clone(), now));
+            next.insert(
+                key,
+                PrevSample {
+                    cpu_ticks: s.cpu_ticks,
+                    io: s.io,
+                    gpu_engines: s.gpu.as_ref().map(|g| g.engines.clone()).unwrap_or_default(),
+                    run_ns: s.run_ns,
+                    vm_rss: s.mem.vm_rss,
+                    page_faults: s.page_faults,
+                    net: s.net,
+                    at: now,
+                },
+            );
             let efficiency = s.nice == 19 && s.policy == crate::sys::SCHED_IDLE;
             out.push(ProcessInfo {
                 cpu_time: Duration::from_secs_f64(s.cpu_ticks as f64 / clk as f64),
@@ -504,6 +560,17 @@ mod tests {
         // same process twice → real rate
         let out = t.update(vec![fake(42, 9, 5 + crate::sys::clk_tck() / 2)], t0 + Duration::from_secs(2), 1);
         assert!((out[0].cpu_pct - 50.0).abs() < 0.5, "{}", out[0].cpu_pct);
+    }
+
+    #[test]
+    fn rates_survive_long_gap() {
+        let mut t = ProcessTracker::default();
+        let t0 = Instant::now();
+        let clk = crate::sys::clk_tck();
+        t.update(vec![fake(42, 1, 1000)], t0, 1);
+        let out = t.update(vec![fake(42, 1, 1500)], t0 + Duration::from_secs(5), 1);
+        assert_eq!(out[0].cpu_pct, cpu_pct(0, 500, Duration::from_secs(5), clk, 1));
+        assert!(t.prev[&(42, 1)].at == t0 + Duration::from_secs(5));
     }
 
     #[test]

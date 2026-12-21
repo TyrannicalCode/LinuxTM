@@ -197,6 +197,16 @@ pub struct Collector {
     mem_hw: Option<crate::parse::hwinfo::MemHw>,
     tick: u64,
     interval: Duration,
+    /// Classifier results per process, computed once per (pid, starttime).
+    names: HashMap<(i32, u64), Arc<Names>>,
+}
+
+struct Names {
+    display: Option<String>,
+    description: Option<String>,
+    icon: Option<std::path::PathBuf>,
+    /// Kind was System when the icon was chosen (it picks the generic icon).
+    system: bool,
 }
 
 fn read(p: &str) -> String {
@@ -241,6 +251,19 @@ impl Collector {
             mem_hw: None,
             tick: 0,
             interval: Duration::from_secs(1),
+            names: HashMap::new(),
+        }
+    }
+
+    /// Display name, description and icon of a process (the classifier's file lookups).
+    fn names_of(&self, p: &ProcessInfo, system: bool) -> Names {
+        let s = &p.sample;
+        let kernel = s.info.kernel_thread;
+        Names {
+            display: (!kernel).then(|| self.classifier.display_name(s)).filter(|d| *d != s.info.name),
+            description: if kernel { None } else { self.classifier.description(s) },
+            icon: self.classifier.icon(s, if system { ProcKind::System } else { ProcKind::Background }),
+            system,
         }
     }
 
@@ -252,6 +275,7 @@ impl Collector {
         if self.tick % 60 == 0 {
             self.users = load_users();
             self.classifier = Classifier::load();
+            self.names.clear();
         }
 
         // CPU
@@ -350,22 +374,27 @@ impl Collector {
         let mut display = HashMap::new();
         let mut descriptions = HashMap::new();
         let mut icons = HashMap::new();
+        let mut names = HashMap::with_capacity(processes.len());
         for p in &processes {
             let k = self.classifier.classify(&p.sample, &windows, have_windows, self_uid);
             kinds.insert(p.pid(), k);
-            if let Some(i) = self.classifier.icon(&p.sample, if p.sample.info.kernel_thread { ProcKind::System } else { k }) {
-                icons.insert(p.pid(), i);
+            let system = p.sample.info.kernel_thread || k == ProcKind::System;
+            let n = match self.names.remove(&p.sample.key()) {
+                Some(n) if n.system == system => n,
+                _ => Arc::new(self.names_of(p, system)),
+            };
+            if let Some(i) = &n.icon {
+                icons.insert(p.pid(), i.clone());
             }
-            if !p.sample.info.kernel_thread {
-                let dn = self.classifier.display_name(&p.sample);
-                if dn != p.sample.info.name {
-                    display.insert(p.pid(), dn);
-                }
-                if let Some(d) = self.classifier.description(&p.sample) {
-                    descriptions.insert(p.pid(), d);
-                }
+            if let Some(d) = &n.display {
+                display.insert(p.pid(), d.clone());
             }
+            if let Some(d) = &n.description {
+                descriptions.insert(p.pid(), d.clone());
+            }
+            names.insert(p.sample.key(), n);
         }
+        self.names = names;
 
         self.seq += 1;
         Snapshot {
