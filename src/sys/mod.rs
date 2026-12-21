@@ -9,12 +9,6 @@ pub fn clk_tck() -> u64 {
     *V.get_or_init(|| unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64)
 }
 
-pub fn page_size() -> u64 {
-    static V: OnceLock<u64> = OnceLock::new();
-    // SAFETY: sysconf has no preconditions.
-    *V.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64)
-}
-
 pub fn num_cpus() -> usize {
     // SAFETY: sysconf has no preconditions.
     (unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }).max(1) as usize
@@ -25,6 +19,7 @@ pub fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+#[cfg(test)]
 pub fn euid() -> u32 {
     // SAFETY: geteuid never fails.
     unsafe { libc::geteuid() }
@@ -51,7 +46,6 @@ pub fn set_nice(pid: i32, nice: i32) -> io::Result<()> {
 pub const SCHED_OTHER: u32 = 0;
 pub const SCHED_FIFO: u32 = 1;
 pub const SCHED_RR: u32 = 2;
-pub const SCHED_BATCH: u32 = 3;
 pub const SCHED_IDLE: u32 = 5;
 
 pub fn set_scheduler(pid: i32, policy: u32, prio: i32) -> io::Result<()> {

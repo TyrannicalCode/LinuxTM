@@ -1,0 +1,213 @@
+//! Services page (systemd units).
+
+use super::table::{self, col, ColumnDef, SortState};
+use super::{theme, Loader, PageOut};
+use crate::actions::{Action, ServiceVerb};
+use crate::collect::Snapshot;
+use crate::services::{load_services, Service, ServiceStatus};
+use crate::settings::Page;
+use egui::RichText;
+use egui_extras::{Column, TableBuilder};
+use std::collections::HashMap;
+use std::time::Duration;
+
+const COLUMNS: &[ColumnDef] = &[
+    col("name", "Name", 220.0, false),
+    col("pid", "PID", 70.0, true),
+    col("description", "Description", 320.0, false),
+    col("status", "Status", 90.0, false),
+    col("startup", "Startup type", 100.0, false),
+];
+
+pub struct State {
+    pub user: bool,
+    pub force_reload: bool,
+    pub selected: Option<String>,
+    pub scroll_to_selected: bool,
+    sort: SortState,
+    loader: Loader<Option<Vec<Service>>>,
+    loaded_user: bool,
+    cols: Vec<String>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            user: false,
+            force_reload: false,
+            selected: None,
+            scroll_to_selected: false,
+            sort: SortState::new("name", false),
+            loader: Loader::default(),
+            loaded_user: false,
+            cols: COLUMNS.iter().map(|c| c.id.to_string()).collect(),
+        }
+    }
+}
+
+pub fn toolbar(ui: &mut egui::Ui, st: &mut State, out: &mut PageOut) {
+    if ui.selectable_label(!st.user, "System services").clicked() && st.user {
+        st.user = false;
+        st.force_reload = true;
+    }
+    if ui.selectable_label(st.user, "My services").clicked() && !st.user {
+        st.user = true;
+        st.force_reload = true;
+    }
+    ui.separator();
+    let sel = st.selected.clone();
+    for (label, verb) in [("▶ Start", ServiceVerb::Start), ("■ Stop", ServiceVerb::Stop), ("⟳ Restart", ServiceVerb::Restart)] {
+        if ui.add_enabled(sel.is_some(), egui::Button::new(label)).clicked() {
+            if let Some(u) = &sel {
+                out.actions.push(Action::Service { unit: u.clone(), verb, user: st.user });
+            }
+        }
+    }
+}
+
+fn unit_pids(snap: &Snapshot, user: bool) -> HashMap<String, i32> {
+    let mut m: HashMap<String, i32> = HashMap::new();
+    for p in &snap.processes {
+        let Some(u) = &p.sample.info.cgroup_unit else { continue };
+        let is_user = p.sample.info.cgroup_path.as_deref().map(|c| c.contains("/user@")).unwrap_or(false);
+        if is_user != user {
+            continue;
+        }
+        let e = m.entry(u.clone()).or_insert(p.pid());
+        if p.pid() < *e {
+            *e = p.pid();
+        }
+    }
+    m
+}
+
+fn menu(ui: &mut egui::Ui, s: &Service, user: bool, out: &mut PageOut) {
+    let mut act = |ui: &mut egui::Ui, label: &str, verb: ServiceVerb, enabled: bool| {
+        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+            out.actions.push(Action::Service { unit: s.unit.clone(), verb, user });
+            ui.close();
+        }
+    };
+    let running = s.status == ServiceStatus::Running;
+    act(ui, "Start", ServiceVerb::Start, !running);
+    act(ui, "Stop", ServiceVerb::Stop, running);
+    act(ui, "Restart", ServiceVerb::Restart, true);
+    ui.separator();
+    act(ui, "Enable at boot", ServiceVerb::Enable, s.startup == "disabled");
+    act(ui, "Disable at boot", ServiceVerb::Disable, s.startup == "enabled");
+    ui.separator();
+    if ui.button("Open service status in a terminal").clicked() {
+        let cmd = format!("systemctl {}status {}; echo; read -p 'Press Enter to close' _", if user { "--user " } else { "" }, s.unit);
+        let term = ["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "xterm"]
+            .into_iter()
+            .find(|t| crate::util::which(t).is_some());
+        if let Some(t) = term {
+            out.actions.push(Action::OpenProgram(vec![t.into(), "-e".into(), "sh".into(), "-c".into(), cmd]));
+        } else {
+            out.toast = Some("No terminal emulator found".into());
+        }
+        ui.close();
+    }
+    if ui.button("Search online").clicked() {
+        out.actions.push(Action::SearchOnline(format!("{} systemd service", s.name())));
+        ui.close();
+    }
+    if let Some(pid) = s.pid {
+        if ui.button("Go to details").clicked() {
+            out.goto = Some((Page::Details, Some(pid)));
+            ui.close();
+        }
+    }
+}
+
+pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, q: &str, out: &mut PageOut) {
+    let pids = unit_pids(snap, st.user);
+    let user = st.user;
+    let force = st.force_reload || st.loaded_user != user;
+    st.force_reload = false;
+    if force {
+        st.loaded_user = user;
+        st.loader.value = None;
+    }
+    st.loader.ensure(ui.ctx(), Duration::from_secs(5), force, move || load_services(user, &pids));
+    // PIDs change faster than the list reload; patch them from the live snapshot.
+    let live = unit_pids(snap, st.user);
+    let Some(list) = st.loader.value.as_ref() else {
+        ui.centered_and_justified(|ui| ui.spinner());
+        return;
+    };
+    let Some(list) = list else {
+        ui.label(RichText::new("systemd is not available on this system, so services can't be listed.").color(super::muted(ui)));
+        return;
+    };
+    let mut rows: Vec<Service> = list
+        .iter()
+        .filter(|s| q.is_empty() || s.unit.to_lowercase().contains(q) || s.description.to_lowercase().contains(q))
+        .cloned()
+        .map(|mut s| {
+            s.pid = live.get(&s.unit).copied();
+            s
+        })
+        .collect();
+    let sort = st.sort;
+    rows.sort_by(|a, b| {
+        let o = match sort.col {
+            "pid" => a.pid.cmp(&b.pid),
+            "description" => a.description.to_lowercase().cmp(&b.description.to_lowercase()),
+            "status" => a.status.cmp(&b.status),
+            "startup" => a.startup.cmp(&b.startup),
+            _ => a.unit.cmp(&b.unit),
+        };
+        sort.apply(o).then(a.unit.cmp(&b.unit))
+    });
+    let running = rows.iter().filter(|s| s.status == ServiceStatus::Running).count();
+    ui.label(RichText::new(format!("{} services, {} running", rows.len(), running)).small().color(super::muted(ui)));
+    let cols = table::visible(COLUMNS, &st.cols);
+    let mut tb = TableBuilder::new(ui).id_salt("services").striped(true).resizable(true).sense(egui::Sense::click()).cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+    if st.scroll_to_selected {
+        st.scroll_to_selected = false;
+        if let Some(i) = rows.iter().position(|s| Some(&s.unit) == st.selected.as_ref()) {
+            tb = tb.scroll_to_row(i, Some(egui::Align::Center));
+        }
+    }
+    for (i, c) in cols.iter().enumerate() {
+        tb = tb.column(if i == cols.len() - 1 { Column::remainder() } else { Column::initial(c.width).at_least(40.0).clip(true) });
+    }
+    let mut ids = st.cols.clone();
+    tb.header(26.0, |mut h| {
+        for c in &cols {
+            h.col(|ui| {
+                table::header_cell(ui, c, &mut st.sort, None, COLUMNS, &mut ids);
+            });
+        }
+    })
+    .body(|body| {
+        body.rows(22.0, rows.len(), |mut row| {
+            let s = &rows[row.index()];
+            row.set_selected(st.selected.as_ref() == Some(&s.unit));
+            for c in &cols {
+                row.col(|ui| match c.id {
+                    "name" => table::cell_text(ui, false, s.name()),
+                    "pid" => table::cell_text(ui, true, s.pid.map(|p| p.to_string()).unwrap_or_default()),
+                    "description" => table::cell_text(ui, false, &s.description),
+                    "status" => {
+                        let color = match s.status {
+                            ServiceStatus::Running => theme::ACCENT,
+                            ServiceStatus::Failed => theme::WARN,
+                            _ => ui.visuals().text_color(),
+                        };
+                        table::cell_text(ui, false, RichText::new(s.status.label()).color(color));
+                    }
+                    "startup" => table::cell_text(ui, false, &s.startup),
+                    _ => {}
+                });
+            }
+            let r = row.response();
+            if r.clicked() || r.secondary_clicked() {
+                st.selected = Some(s.unit.clone());
+            }
+            r.context_menu(|ui| menu(ui, s, user, out));
+        });
+    });
+    st.cols = ids;
+}

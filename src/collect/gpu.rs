@@ -11,7 +11,6 @@ pub enum GpuVendor {
 
 #[derive(Clone, Debug)]
 pub struct GpuDevice {
-    pub card: String,
     pub device_dir: PathBuf,
     pub vendor: GpuVendor,
     pub name: String,
@@ -21,7 +20,6 @@ pub struct GpuDevice {
 
 #[derive(Clone, Debug)]
 pub struct GpuState {
-    pub index: usize,
     pub name: String,
     pub vendor: GpuVendor,
     pub driver: String,
@@ -114,7 +112,7 @@ pub fn detect_gpus(sys_root: &Path) -> Vec<GpuDevice> {
                 }
                 .to_string()
             });
-        out.push(GpuDevice { card, device_dir: dev, vendor, name, driver, pci_slot });
+        out.push(GpuDevice { device_dir: dev, vendor, name, driver, pci_slot });
     }
     out
 }
@@ -122,8 +120,8 @@ pub fn detect_gpus(sys_root: &Path) -> Vec<GpuDevice> {
 impl GpuState {
     pub fn new(index: usize, d: &GpuDevice) -> GpuState {
         let driver_version = rd(format!("/sys/module/{}/version", d.driver));
+        let _ = index;
         GpuState {
-            index,
             name: d.name.clone(),
             vendor: d.vendor,
             driver: d.driver.clone(),

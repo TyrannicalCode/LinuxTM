@@ -44,7 +44,6 @@ pub struct Service {
     pub unit: String,
     pub description: String,
     pub status: ServiceStatus,
-    pub sub: String,
     pub startup: String,
     pub pid: Option<i32>,
 }
@@ -68,7 +67,6 @@ pub fn merge(units: &str, files: &str, unit_pids: &HashMap<String, i32>) -> Vec<
         seen.insert(r.unit.clone());
         out.push(Service {
             status: ServiceStatus::from_active(&r.active, &r.sub),
-            sub: r.sub.clone(),
             startup: files.get(&r.unit).cloned().unwrap_or_else(|| if r.load == "masked" { "masked".into() } else { "static".into() }),
             pid: unit_pids.get(&r.unit).copied(),
             description: r.description,
@@ -82,7 +80,6 @@ pub fn merge(units: &str, files: &str, unit_pids: &HashMap<String, i32>) -> Vec<
         out.push(Service {
             description: String::new(),
             status: ServiceStatus::Stopped,
-            sub: "dead".into(),
             startup: state,
             pid: None,
             unit,

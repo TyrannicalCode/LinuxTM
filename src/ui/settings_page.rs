@@ -1,0 +1,80 @@
+//! Settings page.
+
+use super::{theme, PageOut};
+use crate::settings::{Page, Settings, Theme, UpdateSpeed};
+use egui::RichText;
+
+fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(8).inner_margin(12).show(ui, |ui| {
+        ui.set_width(ui.available_width().min(640.0));
+        ui.label(RichText::new(title).strong());
+        ui.add_space(4.0);
+        add(ui);
+    });
+    ui.add_space(8.0);
+}
+
+pub fn show(ui: &mut egui::Ui, s: &mut Settings, out: &mut PageOut) {
+    let before = s.clone();
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        section(ui, "App theme", |ui| {
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut s.theme, Theme::System, "Use system setting");
+                ui.radio_value(&mut s.theme, Theme::Light, "Light");
+                ui.radio_value(&mut s.theme, Theme::Dark, "Dark");
+            });
+        });
+        section(ui, "Default start page", |ui| {
+            egui::ComboBox::from_id_salt("startpage").selected_text(s.start_page.title()).show_ui(ui, |ui| {
+                for p in Page::ALL.into_iter().filter(|p| *p != Page::Settings) {
+                    ui.selectable_value(&mut s.start_page, p, p.title());
+                }
+            });
+        });
+        section(ui, "Real-time update speed", |ui| {
+            egui::ComboBox::from_id_salt("speed").selected_text(s.update_speed.label()).show_ui(ui, |ui| {
+                for sp in UpdateSpeed::ALL {
+                    ui.selectable_value(&mut s.update_speed, sp, sp.label());
+                }
+            });
+        });
+        section(ui, "Window management", |ui| {
+            ui.checkbox(&mut s.always_on_top, "Always on top");
+            ui.checkbox(&mut s.minimize_on_use, "Minimize when “Switch to” is used");
+            ui.checkbox(&mut s.compact, "Compact mode (show only apps and End task)");
+        });
+        section(ui, "Other options", |ui| {
+            ui.checkbox(&mut s.confirm_end_task, "Ask before ending a process");
+            ui.checkbox(&mut s.group_by_type, "Group processes by type");
+            ui.checkbox(&mut s.show_kernel_times, "Show kernel times on CPU graphs");
+            ui.checkbox(&mut s.values_as_percent, "Show memory as a percentage");
+        });
+        section(ui, "Keyboard shortcuts", |ui| {
+            egui::Grid::new("keys").num_columns(2).spacing([24.0, 2.0]).show(ui, |ui| {
+                for (k, v) in [
+                    ("Ctrl+F", "Search"),
+                    ("Ctrl+N", "Run new task"),
+                    ("Delete", "End the selected task"),
+                    ("F5", "Refresh now"),
+                    ("Esc", "Clear search"),
+                ] {
+                    ui.label(RichText::new(k).monospace());
+                    ui.label(v);
+                    ui.end_row();
+                }
+            });
+            ui.label(
+                RichText::new("Tip: to open LinuxTM with Ctrl+Shift+Esc, add a custom shortcut for the command “linuxtm” in your desktop's keyboard settings.")
+                    .small()
+                    .color(super::muted(ui)),
+            );
+        });
+        section(ui, "About", |ui| {
+            ui.label(RichText::new(format!("LinuxTM {}", env!("CARGO_PKG_VERSION"))).color(theme::ACCENT).strong());
+            ui.label("A task manager for Linux, written in Rust.");
+        });
+    });
+    if *s != before {
+        out.settings_changed = true;
+    }
+}

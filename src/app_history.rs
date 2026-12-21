@@ -13,7 +13,7 @@ pub struct AppUsage {
     pub last_seen: u64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppHistory {
     pub since: u64,
     pub apps: BTreeMap<String, AppUsage>,
@@ -27,16 +27,18 @@ pub fn default_path() -> PathBuf {
     crate::util::data_dir().join("app_history.json")
 }
 
-impl AppHistory {
-    pub fn new() -> AppHistory {
-        AppHistory { since: crate::util::now_unix(), ..Default::default() }
+impl Default for AppHistory {
+    fn default() -> Self {
+        AppHistory { since: crate::util::now_unix(), apps: BTreeMap::new(), last: HashMap::new(), last_seq: 0 }
     }
+}
 
+impl AppHistory {
     pub fn load(path: &Path) -> AppHistory {
         std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str::<AppHistory>(&s).ok())
-            .unwrap_or_else(AppHistory::new)
+            .unwrap_or_default()
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -135,7 +137,7 @@ mod tests {
 
     #[test]
     fn accumulates_and_resets() {
-        let mut h = AppHistory::new();
+        let mut h = AppHistory::default();
         let f = |pid: i32| (pid == 10).then(|| "Editor".to_string());
         h.record(&snap(1, 100), &f);
         h.record(&snap(2, 100 + 3 * crate::sys::clk_tck()), &f);

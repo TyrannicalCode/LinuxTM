@@ -1,0 +1,132 @@
+//! Shared table pieces: column definitions, sort state, header and column chooser.
+
+use egui::{RichText, Ui};
+
+#[derive(Clone, Copy, Debug)]
+pub struct ColumnDef {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub width: f32,
+    pub numeric: bool,
+}
+
+pub const fn col(id: &'static str, title: &'static str, width: f32, numeric: bool) -> ColumnDef {
+    ColumnDef { id, title, width, numeric }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SortState {
+    pub col: &'static str,
+    pub desc: bool,
+}
+
+impl SortState {
+    pub fn new(col: &'static str, desc: bool) -> SortState {
+        SortState { col, desc }
+    }
+    pub fn header_clicked(&mut self, c: &ColumnDef) {
+        if self.col == c.id {
+            self.desc = !self.desc;
+        } else {
+            self.col = c.id;
+            self.desc = c.numeric;
+        }
+    }
+    pub fn apply(&self, o: std::cmp::Ordering) -> std::cmp::Ordering {
+        if self.desc {
+            o.reverse()
+        } else {
+            o
+        }
+    }
+}
+
+/// Visible column defs in the order of `all`.
+pub fn visible<'a>(all: &'a [ColumnDef], ids: &[String]) -> Vec<&'a ColumnDef> {
+    let v: Vec<&ColumnDef> = all.iter().filter(|c| ids.iter().any(|i| i == c.id)).collect();
+    if v.is_empty() {
+        all.iter().take(1).collect()
+    } else {
+        v
+    }
+}
+
+/// Column chooser (used as a header context menu and in "Select columns").
+pub fn column_menu(ui: &mut Ui, all: &[ColumnDef], ids: &mut Vec<String>) -> bool {
+    let mut changed = false;
+    for c in all.iter().skip(1) {
+        let mut on = ids.iter().any(|i| i == c.id);
+        if ui.checkbox(&mut on, c.title).changed() {
+            changed = true;
+            if on {
+                ids.push(c.id.to_string());
+            } else {
+                ids.retain(|i| i != c.id);
+            }
+        }
+    }
+    // Keep stable order.
+    ids.sort_by_key(|i| all.iter().position(|c| c.id == i).unwrap_or(usize::MAX));
+    changed
+}
+
+/// A header cell: title with optional total above, sort arrow, click to sort, right-click to choose columns.
+pub fn header_cell(ui: &mut Ui, c: &ColumnDef, sort: &mut SortState, total: Option<String>, all: &[ColumnDef], ids: &mut Vec<String>) -> bool {
+    let mut changed = false;
+    let arrow = if sort.col == c.id { if sort.desc { " ⏷" } else { " ⏶" } } else { "" };
+    let layout = if c.numeric { egui::Layout::top_down(egui::Align::Max) } else { egui::Layout::top_down(egui::Align::Min) };
+    let resp = ui
+        .with_layout(layout, |ui| {
+            if let Some(t) = total {
+                ui.label(RichText::new(t).strong().size(15.0));
+            }
+            ui.label(RichText::new(format!("{}{}", c.title, arrow)).small())
+        })
+        .response
+        .interact(egui::Sense::click());
+    if resp.clicked() {
+        sort.header_clicked(c);
+    }
+    resp.context_menu(|ui| {
+        ui.label(RichText::new("Columns").strong());
+        changed |= column_menu(ui, all, ids);
+    });
+    changed
+}
+
+/// Cell text aligned for numeric columns.
+pub fn cell_text(ui: &mut Ui, numeric: bool, text: impl Into<egui::WidgetText>) {
+    let layout = if numeric {
+        egui::Layout::right_to_left(egui::Align::Center)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center)
+    };
+    ui.with_layout(layout, |ui| {
+        ui.add(egui::Label::new(text).truncate());
+    });
+}
+
+/// Paint a heat background behind the current cell.
+pub fn heat_bg(ui: &mut Ui, frac: f32) {
+    let dark = ui.visuals().dark_mode;
+    let r = ui.max_rect().expand2(egui::vec2(4.0, 2.0));
+    ui.painter().rect_filled(r, 0, super::theme::heat(frac, dark));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sort_toggle() {
+        let a = col("name", "Name", 100.0, false);
+        let b = col("cpu", "CPU", 60.0, true);
+        let mut s = SortState::new("name", false);
+        s.header_clicked(&a);
+        assert!(s.desc);
+        s.header_clicked(&a);
+        assert!(!s.desc);
+        s.header_clicked(&b);
+        assert_eq!(s.col, "cpu");
+        assert!(s.desc);
+    }
+}

@@ -27,13 +27,6 @@ impl Ring {
     pub fn len(&self) -> usize {
         self.buf.len()
     }
-    pub fn avg(&self) -> f32 {
-        if self.buf.is_empty() {
-            0.0
-        } else {
-            self.buf.iter().sum::<f32>() / self.buf.len() as f32
-        }
-    }
 }
 
 #[cfg(test)]

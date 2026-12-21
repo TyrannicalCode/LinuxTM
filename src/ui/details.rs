@@ -1,0 +1,294 @@
+//! Details page: every process in a flat, sortable table with all columns available.
+
+use super::table::{self, col, ColumnDef, SortState};
+use super::{theme, PageOut};
+use crate::actions::{Action, Priority};
+use crate::collect::process::ProcessInfo;
+use crate::collect::Snapshot;
+use crate::settings::Settings;
+use crate::util;
+use egui::RichText;
+use egui_extras::{Column, TableBuilder};
+
+pub const COLUMNS: &[ColumnDef] = &[
+    col("name", "Name", 200.0, false),
+    col("pid", "PID", 70.0, true),
+    col("status", "Status", 100.0, false),
+    col("user", "User name", 100.0, false),
+    col("cpu", "CPU", 60.0, true),
+    col("private", "Memory (private working set)", 150.0, true),
+    col("arch", "Architecture", 90.0, false),
+    col("description", "Description", 220.0, false),
+    col("ppid", "Parent PID", 80.0, true),
+    col("cputime", "CPU time", 90.0, true),
+    col("gpu", "GPU", 60.0, true),
+    col("cmdline", "Command line", 300.0, false),
+    col("path", "Image path name", 240.0, false),
+    col("threads", "Threads", 70.0, true),
+    col("handles", "Handles", 70.0, true),
+    col("priority", "Base priority", 100.0, false),
+    col("nice", "Nice", 50.0, true),
+    col("session", "Session ID", 80.0, true),
+    col("ws", "Working set (memory)", 140.0, true),
+    col("peakws", "Peak working set", 120.0, true),
+    col("commit", "Commit size", 100.0, true),
+    col("shared", "Memory (shared)", 110.0, true),
+    col("pagefaults", "Page faults", 100.0, true),
+    col("ioread", "I/O reads", 90.0, true),
+    col("iowrite", "I/O writes", 90.0, true),
+    col("ioreadbytes", "I/O read bytes", 110.0, true),
+    col("iowritebytes", "I/O write bytes", 110.0, true),
+    col("diskrate", "Disk", 80.0, true),
+    col("cgroup", "Control group", 260.0, false),
+    col("unit", "systemd unit", 180.0, false),
+    col("start", "Start time", 130.0, false),
+    col("elevated", "Elevated", 70.0, false),
+];
+
+pub struct State {
+    pub sort: SortState,
+    pub scroll_to_selected: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State { sort: SortState::new("name", false), scroll_to_selected: false }
+    }
+}
+
+pub fn status_text(state: char) -> &'static str {
+    match state {
+        'R' => "Running",
+        'S' => "Sleeping",
+        'D' => "Waiting (disk)",
+        'T' | 't' => "Suspended",
+        'Z' => "Zombie",
+        'I' => "Idle",
+        'X' => "Dead",
+        _ => "Unknown",
+    }
+}
+
+fn dash() -> String {
+    "—".into()
+}
+
+/// (display text, numeric sort key)
+pub fn value(id: &str, p: &ProcessInfo, snap: &Snapshot) -> (String, f64) {
+    let s = &p.sample;
+    let opt = |v: Option<u64>| v.map(|x| (x.to_string(), x as f64)).unwrap_or((dash(), -1.0));
+    let bytes = |v: u64| (util::fmt_bytes(v), v as f64);
+    match id {
+        "name" => (s.info.name.clone(), 0.0),
+        "pid" => (s.pid.to_string(), s.pid as f64),
+        "status" => (
+            if p.efficiency { "Efficiency mode".into() } else { status_text(s.state).into() },
+            0.0,
+        ),
+        "user" => (snap.user_name(s.uid), 0.0),
+        "cpu" => (format!("{:02.0}", p.cpu_pct), p.cpu_pct as f64),
+        "private" => bytes(p.private_bytes),
+        "arch" => (s.info.arch.to_string(), 0.0),
+        "description" => (snap.descriptions.get(&s.pid).cloned().unwrap_or_else(|| if s.info.kernel_thread { "Kernel thread".into() } else { String::new() }), 0.0),
+        "ppid" => (s.ppid.to_string(), s.ppid as f64),
+        "cputime" => (util::fmt_hms(p.cpu_time), p.cpu_time.as_secs_f64()),
+        "gpu" => p.gpu_pct.map(|g| (format!("{g:.0}"), g as f64)).unwrap_or((dash(), -1.0)),
+        "cmdline" => (s.info.cmdline.join(" "), 0.0),
+        "path" => (s.info.exe.as_ref().map(|e| e.display().to_string()).unwrap_or_default(), 0.0),
+        "threads" => (s.threads.to_string(), s.threads as f64),
+        "handles" => opt(s.fds.map(|f| f as u64)),
+        "priority" => (Priority::from_nice(s.nice, s.policy).label().into(), -(s.nice as f64)),
+        "nice" => (s.nice.to_string(), s.nice as f64),
+        "session" => (s.session.to_string(), s.session as f64),
+        "ws" => bytes(s.mem.vm_rss),
+        "peakws" => bytes(s.mem.vm_hwm),
+        "commit" => bytes(s.mem.vm_size),
+        "shared" => bytes(s.mem.rss_shmem + s.mem.rss_file),
+        "pagefaults" => (s.page_faults.to_string(), s.page_faults as f64),
+        "ioread" => opt(s.io.map(|i| i.syscr)),
+        "iowrite" => opt(s.io.map(|i| i.syscw)),
+        "ioreadbytes" => s.io.map(|i| bytes(i.read_bytes)).unwrap_or((dash(), -1.0)),
+        "iowritebytes" => s.io.map(|i| bytes(i.write_bytes)).unwrap_or((dash(), -1.0)),
+        "diskrate" => (util::fmt_rate(p.disk_bps()), p.disk_bps()),
+        "cgroup" => (s.info.cgroup_path.clone().unwrap_or_default(), 0.0),
+        "unit" => (s.info.cgroup_unit.clone().unwrap_or_default(), 0.0),
+        "start" => {
+            let secs = snap.boot_time + s.starttime / crate::sys::clk_tck();
+            (util::fmt_unix_local(secs), s.starttime as f64)
+        }
+        "elevated" => ((if s.euid == 0 { "Yes" } else { "No" }).into(), (s.euid == 0) as u8 as f64),
+        _ => (String::new(), 0.0),
+    }
+}
+
+pub fn toolbar(ui: &mut egui::Ui, _st: &mut State, settings: &mut Settings, out: &mut PageOut) {
+    ui.menu_button("☰ Select columns", |ui| {
+        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+            if table::column_menu(ui, COLUMNS, &mut settings.details_columns) {
+                out.settings_changed = true;
+            }
+        });
+    });
+}
+
+pub fn process_menu(ui: &mut egui::Ui, p: &ProcessInfo, snap: &Snapshot, settings: &Settings, out: &mut PageOut) {
+    let pid = p.pid();
+    let st = p.sample.starttime;
+    let name = p.sample.info.name.clone();
+    if ui.button("End task").clicked() {
+        out.end_task(settings, &name, Action::EndTask { pid, starttime: st });
+        ui.close();
+    }
+    if ui.button("End process tree").clicked() {
+        out.end_task(settings, &name, Action::EndTree { pid, starttime: st });
+        ui.close();
+    }
+    if ui.button("Kill (force end now)").on_hover_text("Sends SIGKILL; the process cannot clean up").clicked() {
+        out.end_task(settings, &name, Action::Kill { pid });
+        ui.close();
+    }
+    let on = p.efficiency;
+    if ui.button(if on { "Turn off efficiency mode" } else { "Efficiency mode" }).clicked() {
+        out.actions.push(Action::Efficiency { pid, on: !on });
+        ui.close();
+    }
+    ui.separator();
+    ui.menu_button("Set priority", |ui| {
+        let cur = Priority::from_nice(p.sample.nice, p.sample.policy);
+        for pr in Priority::ALL {
+            if ui.radio(cur == pr, pr.label()).clicked() {
+                out.actions.push(Action::SetPriority { pid, prio: pr });
+                ui.close();
+            }
+        }
+    });
+    if ui.button("Set affinity").clicked() {
+        let n = snap.cpu.per_core.len().max(1);
+        let mut mask = crate::parse::proc::affinity_from_list(&p.sample.mem.cpus_allowed_list, n);
+        if !mask.iter().any(|b| *b) {
+            mask = vec![true; n];
+        }
+        out.dialogs.push(super::dialogs::Dialog::Affinity { pid, name: name.clone(), mask });
+        ui.close();
+    }
+    if p.sample.state == 'T' {
+        if ui.button("Resume process").clicked() {
+            out.actions.push(Action::Resume { pid });
+            ui.close();
+        }
+    } else if ui.button("Suspend process").clicked() {
+        out.actions.push(Action::Suspend { pid });
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Create memory dump file").clicked() {
+        out.actions.push(Action::Dump { pid, name: name.clone() });
+        ui.close();
+    }
+    if let Some(exe) = p.sample.info.exe.clone() {
+        if ui.button("Open file location").clicked() {
+            out.actions.push(Action::OpenLocation(exe));
+            ui.close();
+        }
+    }
+    if ui.button("Search online").clicked() {
+        out.actions.push(Action::SearchOnline(format!("{name} linux process")));
+        ui.close();
+    }
+    if ui.button("Properties").clicked() {
+        out.dialogs.push(super::dialogs::properties(snap, pid));
+        ui.close();
+    }
+    if let Some(unit) = p.sample.info.cgroup_unit.clone().filter(|u| u.ends_with(".service")) {
+        if ui.button("Go to service(s)").clicked() {
+            let user = p.sample.info.cgroup_path.as_deref().map(|c| c.contains("/user@")).unwrap_or(false);
+            out.select_service = Some((unit, user));
+            ui.close();
+        }
+    }
+}
+
+pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut Settings, q: &str, selected: &mut Option<i32>, out: &mut PageOut) {
+    let mut rows: Vec<&ProcessInfo> = snap
+        .processes
+        .iter()
+        .filter(|p| {
+            q.is_empty()
+                || p.sample.info.name.to_lowercase().contains(q)
+                || p.pid().to_string() == q
+                || p.sample.info.cmdline.join(" ").to_lowercase().contains(q)
+                || snap.user_name(p.sample.uid).to_lowercase() == q
+        })
+        .collect();
+    let col_def = COLUMNS.iter().find(|c| c.id == st.sort.col).copied().unwrap_or(COLUMNS[0]);
+    rows.sort_by(|a, b| {
+        let o = if col_def.numeric {
+            value(col_def.id, a, snap).1.partial_cmp(&value(col_def.id, b, snap).1).unwrap_or(std::cmp::Ordering::Equal)
+        } else {
+            value(col_def.id, a, snap).0.to_lowercase().cmp(&value(col_def.id, b, snap).0.to_lowercase())
+        };
+        st.sort.apply(o).then(a.pid().cmp(&b.pid()))
+    });
+    let cols = table::visible(COLUMNS, &settings.details_columns);
+    let mut tb = TableBuilder::new(ui).id_salt("details").striped(true).resizable(true).sense(egui::Sense::click()).cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+    if st.scroll_to_selected {
+        st.scroll_to_selected = false;
+        if let Some(i) = rows.iter().position(|p| Some(p.pid()) == *selected) {
+            tb = tb.scroll_to_row(i, Some(egui::Align::Center));
+        }
+    }
+    for (i, c) in cols.iter().enumerate() {
+        tb = tb.column(if i == cols.len() - 1 { Column::remainder().at_least(c.width * 0.6) } else { Column::initial(c.width).at_least(36.0).clip(true) });
+    }
+    let mut ids = settings.details_columns.clone();
+    tb.header(26.0, |mut h| {
+        for c in &cols {
+            h.col(|ui| {
+                table::header_cell(ui, c, &mut st.sort, None, COLUMNS, &mut ids);
+            });
+        }
+    })
+    .body(|body| {
+        body.rows(22.0, rows.len(), |mut row| {
+            let p = rows[row.index()];
+            row.set_selected(*selected == Some(p.pid()));
+            for c in &cols {
+                row.col(|ui| {
+                    if c.id == "name" {
+                        theme::initial_badge(ui, &p.sample.info.name, 14.0);
+                    }
+                    if c.id == "cpu" {
+                        table::heat_bg(ui, p.cpu_pct / 50.0);
+                    }
+                    let (t, _) = value(c.id, p, snap);
+                    if c.id == "status" && p.efficiency {
+                        table::cell_text(ui, false, RichText::new(format!("🍃 {t}")).color(theme::ACCENT));
+                    } else {
+                        table::cell_text(ui, c.numeric, t);
+                    }
+                });
+            }
+            let r = row.response();
+            if r.clicked() || r.secondary_clicked() {
+                *selected = Some(p.pid());
+            }
+            if r.double_clicked() {
+                out.dialogs.push(super::dialogs::properties(snap, p.pid()));
+            }
+            r.context_menu(|ui| process_menu(ui, p, snap, settings, out));
+        });
+    });
+    if ids != settings.details_columns {
+        settings.details_columns = ids;
+        out.settings_changed = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn statuses() {
+        assert_eq!(super::status_text('T'), "Suspended");
+        assert_eq!(super::status_text('R'), "Running");
+    }
+}

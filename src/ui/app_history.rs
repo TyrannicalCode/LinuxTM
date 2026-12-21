@@ -1,0 +1,102 @@
+//! App history page.
+
+use super::table::{self, col, ColumnDef, SortState};
+use super::{theme, PageOut};
+use crate::app_history::AppHistory;
+use crate::util;
+use egui::RichText;
+use egui_extras::{Column, TableBuilder};
+use std::time::Duration;
+
+const COLUMNS: &[ColumnDef] = &[
+    col("name", "Name", 260.0, false),
+    col("cpu", "CPU time", 110.0, true),
+    col("disk", "Disk I/O", 110.0, true),
+    col("network", "Network", 90.0, true),
+    col("launches", "Launches", 90.0, true),
+    col("last", "Last used", 140.0, false),
+];
+
+pub struct State {
+    sort: SortState,
+    cols: Vec<String>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State { sort: SortState::new("cpu", true), cols: COLUMNS.iter().map(|c| c.id.to_string()).collect() }
+    }
+}
+
+pub fn toolbar(ui: &mut egui::Ui, h: &mut AppHistory, out: &mut PageOut) {
+    if ui.button("🗑 Delete usage history").clicked() {
+        h.reset();
+        let _ = h.save(&crate::app_history::default_path());
+        out.toast = Some("Usage history deleted".into());
+    }
+}
+
+pub fn show(ui: &mut egui::Ui, st: &mut State, h: &AppHistory, q: &str) {
+    ui.label(
+        RichText::new(format!(
+            "Resource usage since {} for the current user account. LinuxTM records usage while it is running.",
+            util::fmt_unix_local(h.since)
+        ))
+        .small()
+        .color(super::muted(ui)),
+    );
+    let mut rows: Vec<(&String, &crate::app_history::AppUsage)> = h.apps.iter().filter(|(n, _)| q.is_empty() || n.to_lowercase().contains(q)).collect();
+    let sort = st.sort;
+    rows.sort_by(|a, b| {
+        let o = match sort.col {
+            "cpu" => a.1.cpu_time_ms.cmp(&b.1.cpu_time_ms),
+            "disk" => a.1.disk_bytes.cmp(&b.1.disk_bytes),
+            "launches" => a.1.launches.cmp(&b.1.launches),
+            "last" => a.1.last_seen.cmp(&b.1.last_seen),
+            _ => a.0.to_lowercase().cmp(&b.0.to_lowercase()),
+        };
+        sort.apply(o)
+    });
+    if rows.is_empty() {
+        ui.add_space(30.0);
+        ui.vertical_centered(|ui| ui.label(RichText::new("No app usage recorded yet. Usage appears here as you use apps.").color(super::muted(ui))));
+        return;
+    }
+    let max_cpu = rows.iter().map(|r| r.1.cpu_time_ms).max().unwrap_or(1).max(1) as f32;
+    let cols = table::visible(COLUMNS, &st.cols);
+    let mut tb = TableBuilder::new(ui).id_salt("apphist").striped(false).resizable(true).cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+    for (i, c) in cols.iter().enumerate() {
+        tb = tb.column(if i == cols.len() - 1 { Column::remainder() } else { Column::initial(c.width).clip(true) });
+    }
+    let mut ids = st.cols.clone();
+    tb.header(26.0, |mut hr| {
+        for c in &cols {
+            hr.col(|ui| {
+                table::header_cell(ui, c, &mut st.sort, None, COLUMNS, &mut ids);
+            });
+        }
+    })
+    .body(|body| {
+        body.rows(24.0, rows.len(), |mut row| {
+            let (name, u) = rows[row.index()];
+            for c in &cols {
+                row.col(|ui| match c.id {
+                    "name" => {
+                        theme::initial_badge(ui, name, 16.0);
+                        ui.add(egui::Label::new(name.as_str()).truncate());
+                    }
+                    "cpu" => {
+                        table::heat_bg(ui, u.cpu_time_ms as f32 / max_cpu);
+                        table::cell_text(ui, true, util::fmt_hms(Duration::from_millis(u.cpu_time_ms)));
+                    }
+                    "disk" => table::cell_text(ui, true, util::fmt_bytes(u.disk_bytes)),
+                    "network" => table::cell_text(ui, true, RichText::new("—").color(super::muted(ui))),
+                    "launches" => table::cell_text(ui, true, u.launches.to_string()),
+                    "last" => table::cell_text(ui, false, util::fmt_unix_local(u.last_seen)),
+                    _ => {}
+                });
+            }
+        });
+    });
+    st.cols = ids;
+}

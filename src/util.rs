@@ -77,10 +77,6 @@ pub fn fmt_hms(d: Duration) -> String {
     format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
 }
 
-pub fn fmt_pct(p: f32) -> String {
-    format!("{p:.1}%")
-}
-
 fn xdg(var: &str, fallback: &str) -> PathBuf {
     match std::env::var_os(var) {
         Some(v) if !v.is_empty() => PathBuf::from(v),
@@ -175,6 +171,5 @@ mod tests {
     fn durations() {
         assert_eq!(fmt_duration(Duration::from_secs(90061)), "1:01:01:01");
         assert_eq!(fmt_hms(Duration::from_secs(3725)), "1:02:05");
-        assert_eq!(fmt_pct(3.14), "3.1%");
     }
 }

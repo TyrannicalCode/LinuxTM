@@ -296,10 +296,8 @@ pub fn affinity_from_list(list: &str, n: usize) -> Vec<bool> {
             None => (part.parse().ok(), part.parse().ok()),
         };
         if let (Some(a), Some(b)) = (a, b) {
-            for i in a..=b.min(n.saturating_sub(1)) {
-                if i < n {
-                    v[i] = true;
-                }
+            if n > 0 && a < n {
+                v[a..=b.min(n - 1)].iter_mut().for_each(|x| *x = true);
             }
         }
     }

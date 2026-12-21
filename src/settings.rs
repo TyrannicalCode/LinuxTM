@@ -150,9 +150,7 @@ mod tests {
 
     #[test]
     fn settings_roundtrip() {
-        let mut s = Settings::default();
-        s.compact = true;
-        s.update_speed = UpdateSpeed::Low;
+        let s = Settings { compact: true, update_speed: UpdateSpeed::Low, ..Default::default() };
         let j = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&j).unwrap(), s);
     }

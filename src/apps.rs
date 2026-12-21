@@ -95,6 +95,7 @@ impl X11 {
 }
 
 /// Window list without a persistent connection; empty when there is no X display.
+#[cfg(test)]
 pub fn x11_window_pids() -> anyhow::Result<HashMap<i32, Vec<String>>> {
     Ok(X11::connect().map(|x| x.window_pids()).unwrap_or_default())
 }

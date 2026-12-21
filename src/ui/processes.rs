@@ -1,0 +1,669 @@
+//! Processes page: apps / background / system groups with expandable rows and heat-shaded metrics.
+
+use super::table::{self, col, ColumnDef, SortState};
+use super::{theme, PageOut};
+use crate::actions::Action;
+use crate::apps::ProcKind;
+use crate::collect::process::ProcessInfo;
+use crate::collect::Snapshot;
+use crate::settings::{Page, Settings};
+use crate::util;
+use egui::RichText;
+use egui_extras::{Column, TableBuilder};
+use std::collections::{HashMap, HashSet};
+
+pub const COLUMNS: &[ColumnDef] = &[
+    col("name", "Name", 300.0, false),
+    col("type", "Type", 90.0, false),
+    col("status", "Status", 120.0, false),
+    col("pid", "PID", 70.0, true),
+    col("procname", "Process name", 130.0, false),
+    col("cmdline", "Command line", 260.0, false),
+    col("cpu", "CPU", 70.0, true),
+    col("memory", "Memory", 90.0, true),
+    col("disk", "Disk", 80.0, true),
+    col("network", "Network", 80.0, true),
+    col("gpu", "GPU", 60.0, true),
+    col("power", "Power usage", 100.0, false),
+    col("powertrend", "Power usage trend", 120.0, false),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RowKind {
+    Group(ProcKind, usize),
+    Parent,
+    Child,
+    Window,
+    Single,
+}
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub kind: RowKind,
+    pub key: String,
+    pub name: String,
+    pub pid: Option<i32>,
+    pub starttime: u64,
+    pub pids: Vec<i32>,
+    pub cpu: f32,
+    pub mem: u64,
+    pub disk: f64,
+    pub gpu: Option<f32>,
+    pub status: String,
+    pub proc_kind: ProcKind,
+    pub has_window: bool,
+    pub expanded: bool,
+}
+
+pub struct State {
+    pub sort: SortState,
+    pub expanded: HashSet<String>,
+    pub collapsed_groups: HashSet<ProcKind>,
+    pub selected_is_group: bool,
+    pub selected_key: Option<String>,
+    trend: HashMap<String, f32>,
+    trend_seq: u64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            sort: SortState::new("name", false),
+            expanded: HashSet::new(),
+            collapsed_groups: HashSet::new(),
+            selected_is_group: false,
+            selected_key: None,
+            trend: HashMap::new(),
+            trend_seq: 0,
+        }
+    }
+}
+
+fn matches(snap: &Snapshot, p: &ProcessInfo, q: &str) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    let s = &p.sample;
+    s.info.name.to_lowercase().contains(q)
+        || snap.display.get(&s.pid).map(|d| d.to_lowercase().contains(q)).unwrap_or(false)
+        || s.pid.to_string() == q
+        || s.info.cmdline.join(" ").to_lowercase().contains(q)
+}
+
+fn status_of(ps: &[&ProcessInfo]) -> String {
+    if ps.is_empty() {
+        return String::new();
+    }
+    if ps.iter().all(|p| p.sample.state == 'T' || p.sample.state == 't') {
+        "⏸ Suspended".into()
+    } else if ps.iter().all(|p| p.sample.state == 'Z') {
+        "Not responding (zombie)".into()
+    } else if ps.iter().any(|p| p.efficiency) {
+        "🍃 Efficiency mode".into()
+    } else {
+        String::new()
+    }
+}
+
+/// pid → app name for every process that is an app window owner or a descendant of one.
+pub fn app_members(snap: &Snapshot) -> HashMap<i32, String> {
+    let parent: HashMap<i32, i32> = snap.processes.iter().map(|p| (p.pid(), p.sample.ppid)).collect();
+    let mut out = HashMap::new();
+    for p in &snap.processes {
+        // Walk up to find the nearest App ancestor (including self).
+        let mut cur = p.pid();
+        for _ in 0..64 {
+            if snap.kind(cur) == ProcKind::App {
+                out.insert(p.pid(), snap.name_of(cur));
+                break;
+            }
+            match parent.get(&cur) {
+                Some(&pp) if pp > 1 => cur = pp,
+                _ => break,
+            }
+        }
+    }
+    out
+}
+
+pub fn app_owner_fn(snap: &Snapshot) -> impl Fn(i32) -> Option<String> {
+    let m = app_members(snap);
+    move |pid| m.get(&pid).cloned()
+}
+
+fn cmp_rows(a: &Row, b: &Row, sort: &SortState, snap: &Snapshot) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let o = match sort.col {
+        "cpu" | "power" | "powertrend" => a.cpu.partial_cmp(&b.cpu).unwrap_or(Ordering::Equal),
+        "memory" => a.mem.cmp(&b.mem),
+        "disk" => a.disk.partial_cmp(&b.disk).unwrap_or(Ordering::Equal),
+        "gpu" => a.gpu.unwrap_or(-1.0).partial_cmp(&b.gpu.unwrap_or(-1.0)).unwrap_or(Ordering::Equal),
+        "pid" => a.pid.cmp(&b.pid),
+        "status" => a.status.cmp(&b.status),
+        "procname" | "cmdline" => {
+            let n = |r: &Row| r.pid.and_then(|p| snap.proc(p)).map(|p| p.sample.info.name.to_lowercase()).unwrap_or_default();
+            n(a).cmp(&n(b))
+        }
+        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+    };
+    sort.apply(o).then_with(|| a.name.cmp(&b.name))
+}
+
+/// Build the visible rows for the current snapshot.
+pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> Vec<Row> {
+    let members = app_members(snap);
+    // groups: (kind, name) → pids
+    let mut groups: HashMap<(ProcKind, String), Vec<&ProcessInfo>> = HashMap::new();
+    for p in &snap.processes {
+        if !matches(snap, p, q) && !members.get(&p.pid()).map(|n| n.to_lowercase().contains(q)).unwrap_or(false) {
+            continue;
+        }
+        let (kind, name) = if let Some(app) = members.get(&p.pid()) {
+            (ProcKind::App, app.clone())
+        } else if p.sample.info.kernel_thread {
+            (ProcKind::System, "Linux kernel".to_string())
+        } else {
+            (snap.kind(p.pid()), snap.name_of(p.pid()))
+        };
+        groups.entry((kind, name)).or_default().push(p);
+    }
+    let mut parents: Vec<Row> = Vec::new();
+    for ((kind, name), mut ps) in groups {
+        ps.sort_by_key(|p| p.sample.starttime);
+        let key = format!("{kind:?}:{name}");
+        let root = ps.iter().find(|p| snap.windows.contains_key(&p.pid())).or(ps.first()).copied();
+        let has_window = ps.iter().any(|p| snap.windows.contains_key(&p.pid()));
+        let gpus: Vec<f32> = ps.iter().filter_map(|p| p.gpu_pct).collect();
+        parents.push(Row {
+            kind: if ps.len() > 1 || has_window { RowKind::Parent } else { RowKind::Single },
+            expanded: st.expanded.contains(&key),
+            name: if ps.len() > 1 { format!("{name} ({})", ps.len()) } else { name.clone() },
+            key,
+            pid: root.map(|p| p.pid()),
+            starttime: root.map(|p| p.sample.starttime).unwrap_or(0),
+            pids: ps.iter().map(|p| p.pid()).collect(),
+            cpu: ps.iter().map(|p| p.cpu_pct).sum::<f32>().min(100.0),
+            mem: ps.iter().map(|p| p.private_bytes).sum(),
+            disk: ps.iter().map(|p| p.disk_bps()).sum(),
+            gpu: (!gpus.is_empty()).then(|| gpus.iter().sum::<f32>().min(100.0)),
+            status: status_of(&ps),
+            proc_kind: kind,
+            has_window,
+        });
+    }
+    parents.sort_by(|a, b| cmp_rows(a, b, &st.sort, snap));
+    let kinds: &[ProcKind] = if group_by_type { &[ProcKind::App, ProcKind::Background, ProcKind::System] } else { &[ProcKind::App] };
+    let mut out = Vec::new();
+    for &k in kinds {
+        let these: Vec<&Row> = parents.iter().filter(|r| !group_by_type || r.proc_kind == k).collect();
+        if group_by_type {
+            if these.is_empty() {
+                continue;
+            }
+            out.push(Row {
+                kind: RowKind::Group(k, these.len()),
+                key: format!("group:{k:?}"),
+                name: format!("{} ({})", k.group_title(), these.len()),
+                pid: None,
+                starttime: 0,
+                pids: vec![],
+                cpu: 0.0,
+                mem: 0,
+                disk: 0.0,
+                gpu: None,
+                status: String::new(),
+                proc_kind: k,
+                has_window: false,
+                expanded: !st.collapsed_groups.contains(&k),
+            });
+            if st.collapsed_groups.contains(&k) {
+                continue;
+            }
+        }
+        for r in these {
+            out.push(r.clone());
+            if r.kind == RowKind::Parent && r.expanded {
+                if let Some(pid) = r.pid {
+                    for t in snap.windows.get(&pid).into_iter().flatten().filter(|t| !t.is_empty()) {
+                        out.push(Row { kind: RowKind::Window, name: t.clone(), pids: vec![], key: format!("{}:w:{t}", r.key), ..r.clone() });
+                    }
+                }
+                let mut kids: Vec<Row> = r
+                    .pids
+                    .iter()
+                    .filter_map(|pid| snap.proc(*pid))
+                    .map(|p| Row {
+                        kind: RowKind::Child,
+                        key: format!("{}:{}", r.key, p.pid()),
+                        name: if p.sample.info.kernel_thread { p.sample.info.name.clone() } else { snap.name_of(p.pid()) },
+                        pid: Some(p.pid()),
+                        starttime: p.sample.starttime,
+                        pids: vec![p.pid()],
+                        cpu: p.cpu_pct,
+                        mem: p.private_bytes,
+                        disk: p.disk_bps(),
+                        gpu: p.gpu_pct,
+                        status: status_of(&[p]),
+                        proc_kind: r.proc_kind,
+                        has_window: snap.windows.contains_key(&p.pid()),
+                        expanded: false,
+                    })
+                    .collect();
+                kids.sort_by(|a, b| cmp_rows(a, b, &st.sort, snap));
+                out.extend(kids);
+            }
+        }
+        if !group_by_type {
+            break;
+        }
+    }
+    out
+}
+
+pub fn power_label(cpu: f32, gpu: f32) -> &'static str {
+    let v = cpu + gpu * 0.5;
+    if v < 0.5 {
+        "Very low"
+    } else if v < 3.0 {
+        "Low"
+    } else if v < 10.0 {
+        "Moderate"
+    } else if v < 30.0 {
+        "High"
+    } else {
+        "Very high"
+    }
+}
+
+fn power_heat(cpu: f32, gpu: f32) -> f32 {
+    ((cpu + gpu * 0.5) / 30.0).clamp(0.0, 1.0)
+}
+
+pub fn toolbar(ui: &mut egui::Ui, st: &mut State, settings: &mut Settings, out: &mut PageOut) {
+    if ui.button("⊞ Expand all").clicked() {
+        st.collapsed_groups.clear();
+        st.expanded.insert("__all__".into());
+    }
+    if ui.button("⊟ Collapse all").clicked() {
+        st.expanded.clear();
+    }
+    if ui.checkbox(&mut settings.group_by_type, "Group by type").changed() {
+        out.settings_changed = true;
+    }
+}
+
+fn row_menu(ui: &mut egui::Ui, r: &Row, st: &mut State, snap: &Snapshot, settings: &mut Settings, out: &mut PageOut) {
+    let Some(pid) = r.pid else { return };
+    let p = snap.proc(pid);
+    if r.kind == RowKind::Parent && ui.button(if r.expanded { "Collapse" } else { "Expand" }).clicked() {
+        toggle(st, &r.key);
+        ui.close();
+    }
+    if r.has_window && ui.button("Switch to").clicked() {
+        out.actions.push(Action::Raise { pid });
+        ui.close();
+    }
+    let group = r.kind == RowKind::Parent;
+    if ui.button("End task").clicked() {
+        let a = if group { Action::EndTree { pid, starttime: r.starttime } } else { Action::EndTask { pid, starttime: r.starttime } };
+        out.end_task(settings, &r.name, a);
+        ui.close();
+    }
+    if ui.button("End process tree").clicked() {
+        out.end_task(settings, &r.name, Action::EndTree { pid, starttime: r.starttime });
+        ui.close();
+    }
+    if let Some(p) = p {
+        let on = p.efficiency;
+        if ui.button(if on { "Turn off efficiency mode" } else { "Efficiency mode" }).clicked() {
+            for &q in &r.pids {
+                out.actions.push(Action::Efficiency { pid: q, on: !on });
+            }
+            ui.close();
+        }
+        if p.sample.state == 'T' {
+            if ui.button("Resume").clicked() {
+                out.actions.push(Action::Resume { pid });
+                ui.close();
+            }
+        } else if ui.button("Suspend").clicked() {
+            out.actions.push(Action::Suspend { pid });
+            ui.close();
+        }
+    }
+    ui.menu_button("Resource values", |ui| {
+        ui.menu_button("Memory", |ui| {
+            if ui.radio_value(&mut settings.values_as_percent, false, "Values").clicked() || ui.radio_value(&mut settings.values_as_percent, true, "Percents").clicked() {
+                out.settings_changed = true;
+                ui.close();
+            }
+        });
+    });
+    ui.separator();
+    if ui.button("Create memory dump file").clicked() {
+        out.actions.push(Action::Dump { pid, name: snap.proc(pid).map(|p| p.sample.info.name.clone()).unwrap_or_default() });
+        ui.close();
+    }
+    if ui.button("Go to details").clicked() {
+        out.goto = Some((Page::Details, Some(pid)));
+        ui.close();
+    }
+    if let Some(exe) = p.and_then(|p| p.sample.info.exe.clone()) {
+        if ui.button("Open file location").clicked() {
+            out.actions.push(Action::OpenLocation(exe));
+            ui.close();
+        }
+    }
+    if ui.button("Search online").clicked() {
+        let n = p.map(|p| p.sample.info.name.clone()).unwrap_or_else(|| r.name.clone());
+        out.actions.push(Action::SearchOnline(format!("{n} linux process")));
+        ui.close();
+    }
+    if ui.button("Properties").clicked() {
+        out.dialogs.push(super::dialogs::properties(snap, pid));
+        ui.close();
+    }
+}
+
+fn toggle(st: &mut State, key: &str) {
+    if !st.expanded.remove(key) {
+        st.expanded.insert(key.to_string());
+    }
+}
+
+pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut Settings, q: &str, selected: &mut Option<i32>, out: &mut PageOut) {
+    // Expand all request
+    if st.expanded.remove("__all__") {
+        let rows = build_rows(snap, st, settings.group_by_type, q);
+        for r in rows.iter().filter(|r| r.kind == RowKind::Parent) {
+            st.expanded.insert(r.key.clone());
+        }
+    }
+    let rows = build_rows(snap, st, settings.group_by_type, q);
+    if !snap.have_windows && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        ui.label(
+            RichText::new("Wayland session: apps are detected from their desktop entries, because Wayland does not let other programs list windows.")
+                .small()
+                .color(super::muted(ui)),
+        );
+    }
+    // Power trend (EMA over ~2 minutes) per row key, updated once per snapshot.
+    if st.trend_seq != snap.seq {
+        st.trend_seq = snap.seq;
+        let alpha = (snap.interval.as_secs_f32() / 120.0).clamp(0.005, 1.0);
+        for r in &rows {
+            let v = r.cpu + r.gpu.unwrap_or(0.0) * 0.5;
+            let e = st.trend.entry(r.key.clone()).or_insert(v);
+            *e += (v - *e) * alpha;
+        }
+    }
+    let cols = table::visible(COLUMNS, &settings.processes_columns);
+    let dark = ui.visuals().dark_mode;
+    let mem_total = snap.mem.info.total.max(1) as f32;
+    let net_total: f32 = snap.nets.iter().map(|n| n.send.last() + n.recv.last()).sum();
+    let net_cap: f32 = snap.nets.iter().filter_map(|n| n.link_mbps).map(|m| m as f32 * 125_000.0).sum();
+    let totals: HashMap<&str, String> = [
+        ("cpu", format!("{:.0}%", snap.cpu.total.last())),
+        ("memory", format!("{:.0}%", snap.mem.used.last())),
+        ("disk", format!("{:.0}%", snap.disks.iter().map(|d| d.active.last()).fold(0.0, f32::max))),
+        ("network", if net_cap > 0.0 { format!("{:.0}%", net_total / net_cap * 100.0) } else { "—".into() }),
+        ("gpu", if snap.gpus.is_empty() { "—".into() } else { format!("{:.0}%", snap.gpus.iter().map(|g| g.util.last()).fold(0.0, f32::max)) }),
+    ]
+    .into_iter()
+    .collect();
+
+    let mut tb = TableBuilder::new(ui).id_salt("processes").striped(false).resizable(true).sense(egui::Sense::click()).cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+    for (i, c) in cols.iter().enumerate() {
+        tb = tb.column(if i == cols.len() - 1 { Column::remainder().at_least(c.width * 0.6) } else { Column::initial(c.width).at_least(40.0).clip(true) });
+    }
+    let mut changed_cols = false;
+    let mut col_ids = settings.processes_columns.clone();
+    tb.header(40.0, |mut h| {
+        for c in &cols {
+            h.col(|ui| {
+                changed_cols |= table::header_cell(ui, c, &mut st.sort, totals.get(c.id).cloned(), COLUMNS, &mut col_ids);
+            });
+        }
+    })
+    .body(|body| {
+        body.rows(26.0, rows.len(), |mut row| {
+            let r = &rows[row.index()];
+            let is_sel = match (&r.kind, &st.selected_key) {
+                (RowKind::Group(..), _) => false,
+                (_, Some(k)) => *k == r.key,
+                _ => false,
+            };
+            row.set_selected(is_sel);
+            for c in &cols {
+                row.col(|ui| cell(ui, c, r, snap, settings, st, dark, mem_total));
+            }
+            let resp = row.response();
+            if resp.clicked() || resp.secondary_clicked() {
+                match r.kind {
+                    RowKind::Group(k, _) => {
+                        if !st.collapsed_groups.remove(&k) {
+                            st.collapsed_groups.insert(k);
+                        }
+                    }
+                    _ => {
+                        *selected = r.pid;
+                        st.selected_key = Some(r.key.clone());
+                        st.selected_is_group = r.kind == RowKind::Parent;
+                    }
+                }
+            }
+            if resp.double_clicked() {
+                if r.kind == RowKind::Parent {
+                    toggle(st, &r.key);
+                }
+                if r.has_window {
+                    if let Some(pid) = r.pid {
+                        out.actions.push(Action::Raise { pid });
+                    }
+                }
+            }
+            if !matches!(r.kind, RowKind::Group(..)) {
+                resp.context_menu(|ui| row_menu(ui, r, st, snap, settings, out));
+            }
+        });
+    });
+    if changed_cols || col_ids != settings.processes_columns {
+        settings.processes_columns = col_ids;
+        out.settings_changed = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cell(ui: &mut egui::Ui, c: &ColumnDef, r: &Row, snap: &Snapshot, settings: &Settings, st: &mut State, dark: bool, mem_total: f32) {
+    if let RowKind::Group(..) = r.kind {
+        if c.id == "name" {
+            let arrow = if r.expanded { "⏷" } else { "⏵" };
+            ui.label(RichText::new(format!("{arrow} {}", r.name)).strong().color(theme::ACCENT));
+        }
+        return;
+    }
+    let p = r.pid.and_then(|pid| snap.proc(pid));
+    match c.id {
+        "name" => {
+            let indent = match r.kind {
+                RowKind::Child => 34.0,
+                RowKind::Window => 34.0,
+                _ => 4.0,
+            };
+            ui.add_space(indent);
+            if r.kind == RowKind::Parent {
+                let arrow = if r.expanded { "⏷" } else { "⏵" };
+                if ui.add(egui::Button::new(arrow).frame(false).small()).clicked() {
+                    toggle(st, &r.key);
+                }
+            } else if r.kind == RowKind::Single {
+                ui.add_space(18.0);
+            }
+            if r.kind == RowKind::Window {
+                ui.label(RichText::new("🗔").color(theme::ACCENT));
+            } else {
+                theme::initial_badge(ui, &r.name, 16.0);
+            }
+            ui.add(egui::Label::new(&r.name).truncate());
+        }
+        _ if r.kind == RowKind::Window => {}
+        "type" => table::cell_text(ui, false, if r.has_window || r.proc_kind == ProcKind::App { "App" } else { "Process" }),
+        "status" => {
+            let col = if r.status.contains("Efficiency") { theme::ACCENT } else { ui.visuals().text_color() };
+            table::cell_text(ui, false, RichText::new(&r.status).color(col));
+        }
+        "pid" => table::cell_text(ui, true, if r.kind == RowKind::Parent { String::new() } else { r.pid.map(|p| p.to_string()).unwrap_or_default() }),
+        "procname" => table::cell_text(ui, false, p.map(|p| p.sample.info.name.clone()).unwrap_or_default()),
+        "cmdline" => table::cell_text(ui, false, p.map(|p| p.sample.info.cmdline.join(" ")).unwrap_or_default()),
+        "cpu" => {
+            table::heat_bg(ui, r.cpu / 50.0);
+            table::cell_text(ui, true, format!("{:.1}%", r.cpu));
+        }
+        "memory" => {
+            table::heat_bg(ui, r.mem as f32 / mem_total * 4.0);
+            let t = if settings.values_as_percent { format!("{:.1}%", r.mem as f32 / mem_total * 100.0) } else { util::fmt_bytes(r.mem) };
+            table::cell_text(ui, true, t);
+        }
+        "disk" => {
+            table::heat_bg(ui, (r.disk / (100.0 * 1024.0 * 1024.0)) as f32);
+            table::cell_text(ui, true, util::fmt_rate(r.disk));
+        }
+        "network" => {
+            table::cell_text(ui, true, RichText::new("—").color(super::muted(ui)));
+            ui.response().on_hover_text("Linux does not expose per-process network throughput to unprivileged apps.");
+        }
+        "gpu" => match r.gpu {
+            Some(g) => {
+                table::heat_bg(ui, g / 100.0);
+                table::cell_text(ui, true, format!("{g:.0}%"));
+            }
+            None => table::cell_text(ui, true, RichText::new("—").color(super::muted(ui))),
+        },
+        "power" => {
+            let g = r.gpu.unwrap_or(0.0);
+            table::heat_bg(ui, power_heat(r.cpu, g));
+            table::cell_text(ui, false, power_label(r.cpu, g));
+        }
+        "powertrend" => {
+            let v = st.trend.get(&r.key).copied().unwrap_or(0.0);
+            table::heat_bg(ui, (v / 30.0).clamp(0.0, 1.0));
+            table::cell_text(ui, false, power_label(v, 0.0));
+        }
+        _ => {}
+    }
+    let _ = dark;
+}
+
+/// The list shown in compact ("fewer details") mode.
+pub fn compact_list(ui: &mut egui::Ui, snap: &Snapshot, selected: &mut Option<i32>, out: &mut PageOut) {
+    let mut apps: Vec<(String, i32)> = snap.processes.iter().filter(|p| snap.kind(p.pid()) == ProcKind::App).map(|p| (snap.name_of(p.pid()), p.pid())).collect();
+    apps.sort();
+    apps.dedup_by(|a, b| a.0 == b.0);
+    ui.label(RichText::new("LinuxTM").strong().color(theme::ACCENT));
+    ui.add_space(4.0);
+    if apps.is_empty() {
+        ui.label(RichText::new("No apps with windows are running.").color(super::muted(ui)));
+    }
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for (name, pid) in apps {
+            ui.horizontal(|ui| {
+                theme::initial_badge(ui, &name, 18.0);
+                let r = ui.selectable_label(*selected == Some(pid), &name);
+                if r.clicked() {
+                    *selected = Some(pid);
+                }
+                if r.double_clicked() {
+                    out.actions.push(Action::Raise { pid });
+                }
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collect::process::{ProcSample, StaticInfo};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn p(pid: i32, ppid: i32, name: &str, cpu: f32) -> ProcessInfo {
+        ProcessInfo {
+            sample: ProcSample {
+                pid,
+                ppid,
+                starttime: pid as u64,
+                info: Arc::new(StaticInfo { name: name.into(), cmdline: vec![name.into()], ..Default::default() }),
+                state: 'S',
+                uid: 1000,
+                euid: 1000,
+                cpu_ticks: 0,
+                nice: 0,
+                policy: 0,
+                threads: 1,
+                session: 0,
+                fds: None,
+                mem: Default::default(),
+                io: None,
+                gpu_ns: None,
+                page_faults: 0,
+            },
+            cpu_pct: cpu,
+            disk_read_bps: 0.0,
+            disk_write_bps: 0.0,
+            gpu_pct: None,
+            cpu_time: Duration::ZERO,
+            private_bytes: 10,
+            efficiency: false,
+        }
+    }
+
+    fn snap() -> Snapshot {
+        let mut s = Snapshot { processes: vec![p(10, 1, "firefox", 2.0), p(11, 10, "Isolated Web Co", 3.0), p(20, 1, "syncthing", 1.0)], seq: 1, ..Default::default() };
+        s.kinds.insert(10, ProcKind::App);
+        s.kinds.insert(11, ProcKind::Background);
+        s.kinds.insert(20, ProcKind::Background);
+        s.windows.insert(10, vec!["Mozilla Firefox".into()]);
+        s
+    }
+
+    #[test]
+    fn groups_apps_with_children() {
+        let s = snap();
+        let st = State::default();
+        let rows = build_rows(&s, &st, true, "");
+        assert_eq!(rows[0].kind, RowKind::Group(ProcKind::App, 1));
+        assert_eq!(rows[1].name, "firefox (2)");
+        assert_eq!(rows[1].cpu, 5.0);
+        assert_eq!(rows[1].pid, Some(10));
+        assert_eq!(rows[2].kind, RowKind::Group(ProcKind::Background, 1));
+        assert_eq!(rows[3].pid, Some(20));
+        assert_eq!(rows.len(), 4);
+    }
+
+    #[test]
+    fn search_filters() {
+        let s = snap();
+        let rows = build_rows(&s, &State::default(), true, "fire");
+        assert!(rows.iter().all(|r| r.pid != Some(20)));
+        assert!(rows.iter().any(|r| r.pid == Some(10)));
+    }
+
+    #[test]
+    fn expanded_shows_children_and_windows() {
+        let s = snap();
+        let mut st = State::default();
+        st.expanded.insert("App:firefox".into());
+        let rows = build_rows(&s, &st, true, "");
+        assert_eq!(rows[2].kind, RowKind::Window);
+        assert_eq!(rows[2].name, "Mozilla Firefox");
+        assert!(rows.iter().any(|r| r.kind == RowKind::Child && r.pid == Some(11)));
+    }
+
+    #[test]
+    fn power_bands() {
+        assert_eq!(power_label(0.1, 0.0), "Very low");
+        assert_eq!(power_label(5.0, 0.0), "Moderate");
+        assert_eq!(power_label(50.0, 0.0), "Very high");
+    }
+}

@@ -15,7 +15,6 @@ pub enum StartupSource {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Impact {
-    None,
     Low,
     Medium,
     High,
@@ -25,7 +24,6 @@ pub enum Impact {
 impl Impact {
     pub fn label(self) -> &'static str {
         match self {
-            Impact::None => "None",
             Impact::Low => "Low",
             Impact::Medium => "Medium",
             Impact::High => "High",
@@ -156,7 +154,7 @@ pub fn load_autostart(user_dir: &Path, system_dirs: &[PathBuf], current_desktop:
             file,
         });
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 
@@ -187,6 +185,11 @@ pub fn load_startup() -> (Vec<StartupItem>, Option<Duration>) {
                 .nth(1)
                 .map(|s| s.split(" ;").next().unwrap_or("").trim().to_string())
                 .unwrap_or_default();
+            // Disabled units shipped by the OS are not "startup apps"; only show disabled ones the user owns.
+            let user_owned = fragment.as_ref().map(|f| f.starts_with(crate::util::home())).unwrap_or(false);
+            if state == "disabled" && !user_owned {
+                continue;
+            }
             let impact = blame.get(&unit).map(|d| Impact::from_duration(*d)).unwrap_or(Impact::NotMeasured);
             let publisher = fragment.as_ref().and_then(|f| publisher_of(&f.to_string_lossy()));
             items.push(StartupItem {
@@ -250,7 +253,7 @@ mod tests {
         let user = tmp.path().join("user");
         std::fs::create_dir_all(&sys).unwrap();
         std::fs::write(sys.join("foo.desktop"), "[Desktop Entry]\nName=Foo\nExec=foo\n").unwrap();
-        let items = load_autostart(&user, &[sys.clone()], "X-Cinnamon", false);
+        let items = load_autostart(&user, std::slice::from_ref(&sys), "X-Cinnamon", false);
         assert_eq!(items.len(), 1);
         assert!(items[0].enabled);
         let StartupSource::Autostart { id, system_path, user_path } = &items[0].source else { panic!() };
@@ -258,7 +261,7 @@ mod tests {
         let t = std::fs::read_to_string(user.join("foo.desktop")).unwrap();
         assert!(t.contains("Hidden=true"));
         assert!(t.contains("X-GNOME-Autostart-enabled=false"));
-        let items = load_autostart(&user, &[sys.clone()], "X-Cinnamon", false);
+        let items = load_autostart(&user, std::slice::from_ref(&sys), "X-Cinnamon", false);
         assert!(!items[0].enabled);
         let StartupSource::Autostart { id, system_path, user_path } = &items[0].source else { panic!() };
         set_autostart_enabled(&user, id, system_path.as_deref(), user_path.as_deref(), true).unwrap();

@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Default)]
 pub struct StaticInfo {
     pub name: String,
-    pub comm: String,
     pub cmdline: Vec<String>,
     pub exe: Option<PathBuf>,
     pub cgroup_unit: Option<String>,
@@ -44,6 +43,7 @@ impl ProcSample {
     pub fn key(&self) -> (i32, u64) {
         (self.pid, self.starttime)
     }
+    #[cfg(test)]
     pub fn name(&self) -> &str {
         &self.info.name
     }
@@ -133,7 +133,6 @@ fn load_static(dir: &Path, comm: &str, ppid: i32, pid: i32) -> StaticInfo {
     let arch = exe.as_deref().map(elf_arch).unwrap_or("");
     StaticInfo {
         name,
-        comm: comm.to_string(),
         cmdline,
         exe,
         cgroup_unit: pp::parse_cgroup_unit(&cg),

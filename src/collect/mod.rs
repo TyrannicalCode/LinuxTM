@@ -258,9 +258,6 @@ impl Collector {
         }
     }
 
-    pub fn activate_window(&self, pid: i32) -> bool {
-        self.x11.as_ref().map(|x| x.activate(pid)).unwrap_or(false)
-    }
 }
 
 #[derive(Clone)]
