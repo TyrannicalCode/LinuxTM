@@ -319,7 +319,7 @@ impl LinuxTmApp {
     }
 
     fn header(&mut self, ui: &mut egui::Ui, snap: &Snapshot, out: &mut PageOut) {
-        egui::Panel::top("header").frame(egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 12, top: 10, bottom: 6 })).show(ui, |ui| {
+        egui::Panel::top("header").frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(egui::Margin { left: 16, right: 12, top: 10, bottom: 6 })).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(self.page.title()).size(20.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -389,7 +389,7 @@ impl LinuxTmApp {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        egui::Panel::bottom("status").frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 4))).show(ui, |ui| {
+        egui::Panel::bottom("status").frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(egui::Margin::symmetric(14, 4))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let small = |s: String| RichText::new(s).small();
                 ui.label(small(format!("Processes: {}", snap.cpu.processes)));
@@ -413,7 +413,7 @@ impl LinuxTmApp {
     }
 
     fn compact(&mut self, ui: &mut egui::Ui, snap: &Snapshot, out: &mut PageOut) {
-        egui::Panel::bottom("compact-bottom").frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| {
+        egui::Panel::bottom("compact-bottom").frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.link("⌄ More details").clicked() {
                     self.settings.compact = false;
@@ -471,7 +471,7 @@ impl eframe::App for LinuxTmApp {
             self.nav(ui);
             self.header(ui, &snap, &mut out);
             self.status_bar(ui, &snap);
-            egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 8, top: 4, bottom: 4 })).show(ui, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(egui::Margin { left: 12, right: 8, top: 4, bottom: 4 })).show(ui, |ui| {
                 if snap.seq == 0 {
                     ui.centered_and_justified(|ui| ui.spinner());
                     return;
@@ -495,6 +495,10 @@ impl eframe::App for LinuxTmApp {
         out.actions.extend(more.actions);
         out.dialogs.extend(more.dialogs);
         self.apply_out(&ctx, out);
+    }
+
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

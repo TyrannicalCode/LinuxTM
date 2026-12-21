@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=LinuxTM
+GenericName=Task Manager
+Comment=See and manage running apps, processes, performance, startup apps, users and services
+Exec=linuxtm
+Icon=linuxtm
+Terminal=false
+Categories=System;Monitor;GTK;
+Keywords=task;manager;process;monitor;cpu;memory;kill;services;
+StartupWMClass=linuxtm
