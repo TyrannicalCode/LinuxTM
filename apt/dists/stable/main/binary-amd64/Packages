@@ -38,3 +38,23 @@ Description: Task manager for Linux.
  startup apps, users and services, with per-process disk, network and GPU usage.
 License: MIT
 
+Package: linuxtm
+Architecture: amd64
+Version: 0.5.1-1
+Priority: optional
+Section: utils
+Maintainer: LinuxTM <linuxtm@noreply.invalid>
+Installed-Size: 18685
+Depends: libc6 (>= 2.35), libgcc-s1, libcap2-bin, libx11-6, libxcursor1, libx11-xcb1, libxcb1, libxrender1, libxi6, libxkbcommon-x11-0, libgl1, libegl1
+Recommends: libwayland-client0, libwayland-cursor0, libwayland-egl1
+Filename: pool/main/l/linuxtm/linuxtm_0.5.1-1_amd64.deb
+Size: 6778818
+MD5sum: 96dcc761b73eeb40ed30cd37f11675e4
+SHA1: 391200ad39f22fce9491edbc54e3be5ce3f607fa
+SHA256: 4d3b06cc206ac7cbc2a808746b492bc55e17a95dff9cf5821697ad363aad2353
+SHA512: c4751112759e6aa76162fa7967bdb1fd4c3ad0bd67be9c2c05d4836426e62dc9159ec338f9fe3effe5fda79332f25cb1fd03238e52d5045e3f4d46da3cb0d660
+Description: Task manager for Linux.
+ See and manage running apps, processes, performance, app history,
+ startup apps, users and services, with per-process disk, network and GPU usage.
+License: MIT
+
