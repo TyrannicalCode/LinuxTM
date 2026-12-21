@@ -59,11 +59,15 @@ impl NvmlSource {
                 *last = (*last).max(s.timestamp);
                 samples.push((s.pid, s.timestamp, s.sm_util, s.enc_util, s.dec_util));
             }
+            // A process with both a graphics and a compute context is listed twice with the same memory.
+            let mut dev_mem: HashMap<u32, u64> = HashMap::new();
             for p in d.running_graphics_processes().unwrap_or_default().into_iter().chain(d.running_compute_processes().unwrap_or_default()) {
                 if let UsedGpuMemory::Used(b) = p.used_gpu_memory {
-                    mem.push((p.pid, b));
+                    let e = dev_mem.entry(p.pid).or_default();
+                    *e = (*e).max(b);
                 }
             }
+            mem.extend(dev_mem);
         }
         gpu::merge_nv_processes(&gpu::latest_per_pid(&samples), &mem)
     }

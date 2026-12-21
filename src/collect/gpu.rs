@@ -287,7 +287,12 @@ impl GpuState {
     pub fn update(&mut self, d: &GpuDevice, nv: &[NvidiaRow], fdinfo_util: Option<f32>) {
         let dev = &d.device_dir;
         let mut util = None;
-        if let Some(r) = nv.iter().find(|r| r.bus_id.ends_with(&self.pci_slot.to_lowercase()) || nv.len() == 1) {
+        let slot = self.pci_slot.to_lowercase();
+        // A lone NVIDIA row whose bus id does not match still belongs to the lone NVIDIA GPU, never to another vendor's.
+        let row = || nv.iter().find(|r| r.bus_id.ends_with(&slot) || (d.vendor == GpuVendor::Nvidia && nv.len() == 1));
+        if runtime_suspended(dev) {
+            util = Some(0.0);
+        } else if let Some(r) = row() {
             util = Some(r.util);
             self.mem_used = r.mem_used;
             self.mem_total = r.mem_total;
@@ -296,8 +301,6 @@ impl GpuState {
             if self.name.ends_with("GPU") || self.name.is_empty() {
                 self.name = r.name.clone();
             }
-        } else if runtime_suspended(dev) {
-            util = Some(0.0);
         } else {
             if let Ok(v) = rd(dev.join("gpu_busy_percent")).parse::<f32>() {
                 util = Some(v);
@@ -390,6 +393,24 @@ mod tests {
         );
         assert_eq!(parse_vulkan_version("Devices:\n\tapiVersion         = 1.3.280\n").as_deref(), Some("1.3.280"));
         assert_eq!(parse_vulkan_version("\tapiVersion  = 4206847 (1.3.255)\n").as_deref(), Some("1.3.255"));
+    }
+
+    #[test]
+    fn nvidia_row_only_for_awake_nvidia_gpu() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = |vendor, slot: &str| GpuDevice { device_dir: dir.path().join(slot), vendor, name: "x".into(), driver: "none".into(), pci_slot: slot.into() };
+        let row = NvidiaRow { name: "n".into(), util: 77.0, mem_used: 1, mem_total: 2, temp: None, driver: String::new(), bus_id: "00000000:99:00.0".into() };
+        let (intel, nvidia) = (dev(GpuVendor::Intel, "0000:00:02.0"), dev(GpuVendor::Nvidia, "0000:01:00.0"));
+        let mut g = GpuState::new(0, &intel);
+        g.update(&intel, std::slice::from_ref(&row), None);
+        assert_eq!(g.util.last(), 0.0, "an NVIDIA row never fills another vendor's GPU");
+        let mut g = GpuState::new(1, &nvidia);
+        g.update(&nvidia, std::slice::from_ref(&row), None);
+        assert_eq!(g.util.last(), 77.0, "a lone row belongs to the lone NVIDIA GPU");
+        std::fs::create_dir_all(nvidia.device_dir.join("power")).unwrap();
+        std::fs::write(nvidia.device_dir.join("power/runtime_status"), "suspended\n").unwrap();
+        g.update(&nvidia, std::slice::from_ref(&row), None);
+        assert_eq!(g.util.last(), 0.0, "a sleeping GPU shows 0%");
     }
 
     #[test]

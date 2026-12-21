@@ -317,7 +317,7 @@ pub fn engine_rates(prev: &[(String, u64)], cur: &[(String, u64)], secs: f64) ->
 struct PrevSample {
     cpu_ticks: u64,
     io: Option<PidIo>,
-    gpu_engines: Vec<(String, u64)>,
+    gpu_engines: Option<Vec<(String, u64)>>,
     run_ns: Option<u64>,
     vm_rss: u64,
     page_faults: u64,
@@ -331,6 +331,9 @@ pub struct ProcessTracker {
     pub cache: HashMap<(i32, u64), Arc<StaticInfo>>,
     /// Fds whose fdinfo parsed as DRM, per process; re-found by a full fd scan now and then.
     drm_fds: HashMap<(i32, u64), Vec<String>>,
+    /// The last pass read DRM fdinfo. After a pass without (window hidden), every process is scanned again,
+    /// so GPU users that started meanwhile show at once.
+    drm_last: bool,
     tick: u64,
     /// Read buffer and path reused across a whole pass.
     buf: String,
@@ -342,6 +345,7 @@ impl ProcessTracker {
         let (mut dir, mut buf) = (std::mem::take(&mut self.path), std::mem::take(&mut self.buf));
         let out = list_pids(root).into_iter().filter_map(|pid| self.read_pid(root, pid, opts, &mut dir, &mut buf)).collect();
         (self.path, self.buf) = (dir, buf);
+        self.drm_last = opts.drm;
         self.tick += 1;
         out
     }
@@ -372,7 +376,7 @@ impl ProcessTracker {
         let gpu = if kernel || !opts.drm {
             None
         } else {
-            let first_sight = !self.drm_fds.contains_key(&key) && !self.prev.contains_key(&key);
+            let first_sight = !self.drm_last || (!self.drm_fds.contains_key(&key) && !self.prev.contains_key(&key));
             let (list, gpu) = if needs_full_drm_scan(first_sight, pid, self.tick) {
                 scan_drm(dir, buf)
             } else {
@@ -430,8 +434,8 @@ impl ProcessTracker {
                         ),
                         _ => (0.0, 0.0),
                     };
-                    if let (false, Some(b)) = (p.gpu_engines.is_empty(), &s.gpu) {
-                        extra.engines = engine_rates(&p.gpu_engines, &b.engines, secs);
+                    if let (Some(a), Some(b)) = (&p.gpu_engines, &s.gpu) {
+                        extra.engines = engine_rates(a, &b.engines, secs);
                     }
                     if let (Some(a), Some(b)) = (p.run_ns, s.run_ns) {
                         extra.cycle = Some((b.saturating_sub(a) as f64 / (secs * 1e9 * ncpu.max(1) as f64) * 100.0).clamp(0.0, 100.0) as f32);
@@ -459,7 +463,7 @@ impl ProcessTracker {
                 PrevSample {
                     cpu_ticks: s.cpu_ticks,
                     io: s.io,
-                    gpu_engines: s.gpu.as_ref().map(|g| g.engines.clone()).unwrap_or_default(),
+                    gpu_engines: s.gpu.as_ref().map(|g| g.engines.clone()),
                     run_ns: s.run_ns,
                     vm_rss: s.mem.vm_rss,
                     page_faults: s.page_faults,
@@ -669,6 +673,29 @@ mod fd_tests {
         std::fs::remove_file(d.join("fdinfo/5")).unwrap();
         assert!(gpu(&t.sample_all(root.path(), opts)).is_none(), "closed fd shows no GPU use");
         assert!(!t.drm_fds.contains_key(&(42, 777)));
+    }
+
+    #[test]
+    fn drm_rescanned_after_pass_without_drm() {
+        let root = tempfile::tempdir().unwrap();
+        let d = root.path().join("42");
+        std::fs::create_dir_all(d.join("fd")).unwrap();
+        std::fs::create_dir_all(d.join("fdinfo")).unwrap();
+        std::fs::write(d.join("stat"), "42 (fake) S 1 42 42 0 -1 0 0 0 0 0 5 5 0 0 20 0 1 0 777 0 0\n").unwrap();
+        std::fs::write(d.join("status"), "").unwrap();
+        std::fs::write(d.join("io"), "").unwrap();
+        let mut t = ProcessTracker::default();
+        let on = SampleOpts { cycles: false, drm: true };
+        let s = t.sample_all(root.path(), on);
+        t.update(s, Instant::now(), 1);
+        // Window hidden: no DRM reads; the process starts using the GPU meanwhile.
+        let s = t.sample_all(root.path(), SampleOpts { cycles: false, drm: false });
+        t.update(s, Instant::now(), 1);
+        std::os::unix::fs::symlink("/dev/dri/renderD128", d.join("fd/5")).unwrap();
+        std::fs::write(d.join("fdinfo/5"), "drm-driver:\tamdgpu\ndrm-client-id:\t42\ndrm-engine-gfx:\t1000 ns\n").unwrap();
+        assert!(!needs_full_drm_scan(false, 42, t.tick));
+        let s = t.sample_all(root.path(), on);
+        assert!(s.iter().find(|s| s.pid == 42).unwrap().gpu.is_some(), "visible again: all fds are scanned once");
     }
 }
 
