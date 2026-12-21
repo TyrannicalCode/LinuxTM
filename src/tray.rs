@@ -86,7 +86,27 @@ impl ksni::Tray for Meter {
 pub struct TrayHandle {
     handle: ksni::blocking::Handle<Meter>,
     pub rx: Receiver<TrayCmd>,
-    shown: (i32, i32, bool),
+    on_top: bool,
+}
+
+/// Feeds the meter from the collector thread, so it keeps moving while the window does not redraw.
+pub struct TrayMeter {
+    handle: ksni::blocking::Handle<Meter>,
+    shown: (i32, i32),
+}
+
+impl TrayMeter {
+    /// Push new values; only talks to the tray service when the rounded values changed.
+    pub fn set(&mut self, cpu: f32, mem: f32) {
+        let key = (cpu.round() as i32, mem.round() as i32);
+        if key != self.shown {
+            self.shown = key;
+            self.handle.update(|t| {
+                t.cpu = cpu;
+                t.mem = mem;
+            });
+        }
+    }
 }
 
 impl TrayHandle {
@@ -94,19 +114,18 @@ impl TrayHandle {
     pub fn spawn(ctx: &egui::Context, on_top: bool) -> Option<TrayHandle> {
         let (tx, rx) = channel();
         let handle = Meter { cpu: 0.0, mem: 0.0, on_top, tx, ctx: ctx.clone() }.spawn().ok()?;
-        Some(TrayHandle { handle, rx, shown: (-1, -1, on_top) })
+        Some(TrayHandle { handle, rx, on_top })
     }
 
-    /// Push new values; only talks to the tray service when something visible changed.
-    pub fn set(&mut self, cpu: f32, mem: f32, on_top: bool) {
-        let key = (cpu.round() as i32, mem.round() as i32, on_top);
-        if key != self.shown {
-            self.shown = key;
-            self.handle.update(|t| {
-                t.cpu = cpu;
-                t.mem = mem;
-                t.on_top = on_top;
-            });
+    pub fn meter(&self) -> TrayMeter {
+        TrayMeter { handle: self.handle.clone(), shown: (-1, -1) }
+    }
+
+    /// Show the "Always on top" check; only talks to the tray service when it changed.
+    pub fn set_on_top(&mut self, on: bool) {
+        if on != self.on_top {
+            self.on_top = on;
+            self.handle.update(|t| t.on_top = on);
         }
     }
 }

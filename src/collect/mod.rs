@@ -107,10 +107,26 @@ impl Snapshot {
 pub struct CollectorFlags {
     /// The window is minimized or otherwise not visible.
     pub hidden: AtomicBool,
+    /// The shown page draws nothing from the snapshot (Startup, Services, Settings).
+    pub static_page: AtomicBool,
+    /// Other windows cover the window, or it is on another workspace.
+    pub covered: AtomicBool,
     /// A page shows the Cycles column (needs schedstat).
     pub want_cycles: AtomicBool,
     /// A GPU panel was shown: OpenGL/Vulkan versions are wanted (two process spawns, once).
     pub want_gpu_versions: AtomicBool,
+}
+
+impl CollectorFlags {
+    /// Nothing on screen needs per-second updates: light ticks, and repaints only after full passes.
+    pub fn quiet(&self) -> bool {
+        self.hidden.load(Ordering::Relaxed) || self.static_page.load(Ordering::Relaxed) || self.covered.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether a tick should wake the UI: always when not quiet, else only after a full pass (App history).
+pub fn wants_repaint(quiet: bool, full_pass: bool) -> bool {
+    !quiet || full_pass
 }
 
 pub enum CollectorCmd {
@@ -167,8 +183,8 @@ fn slow_loop(slow: Arc<Mutex<SlowData>>, want_nv: bool, flags: Arc<CollectorFlag
     let have = |c: &str| crate::util::which(c).is_some();
     let (nmcli, gdbus) = (have("nmcli"), have("gdbus"));
     let wifi = nmcli && have_wireless();
-    let mut nvml = if want_nv { nvml::open() } else { None };
-    let smi = want_nv && nvml.is_none() && have("nvidia-smi");
+    // NVML is opened once an NVIDIA GPU is awake (opening it resumes a sleeping one); nvidia-smi is the fallback.
+    let (mut nvml, mut nv_tried, mut smi) = (None, !want_nv, false);
     let awake = |bus: &str| !nv_devs.iter().any(|(slot, dir)| bus.ends_with(slot.as_str()) && gpu::runtime_suspended(dir));
     let all_asleep = || !nv_devs.is_empty() && nv_devs.iter().all(|(_, dir)| gpu::runtime_suspended(dir));
     let due = |last: Option<Instant>, secs: u64| last.is_none_or(|t| t.elapsed() >= Duration::from_secs(secs));
@@ -177,25 +193,30 @@ fn slow_loop(slow: Arc<Mutex<SlowData>>, want_nv: bool, flags: Arc<CollectorFlag
     // Values not due this round keep what was read before.
     let mut d = SlowData::default();
     loop {
-        let hidden = flags.hidden.load(Ordering::Relaxed);
+        let quiet = flags.quiet();
+        if !nv_tried && !all_asleep() {
+            nv_tried = true;
+            nvml = nvml::open();
+            smi = nvml.is_none() && have("nvidia-smi");
+        }
         if let Some(src) = nvml.as_mut() {
             if due(t_nv, 1) {
                 t_nv = Some(Instant::now());
                 d.nvidia = src.rows(awake);
-                d.nv_pmon = if hidden { None } else { Some(src.processes(awake)) };
+                d.nv_pmon = if quiet { None } else { Some(src.processes(awake)) };
             }
-        } else if smi && !hidden && due(t_nv, 2) {
+        } else if smi && !quiet && due(t_nv, 2) {
             t_nv = Some(Instant::now());
             (d.nvidia, d.nv_pmon) = if all_asleep() { (vec![], None) } else { nvidia_smi(true) };
         }
-        if hidden {
+        if quiet {
             d.nv_pmon = None;
         }
-        if wifi && !hidden && due(t_wifi, 10) {
+        if wifi && !quiet && due(t_wifi, 10) {
             t_wifi = Some(Instant::now());
             d.net.wifi = crate::util::run_capture("nmcli", &["-t", "-f", "active,ssid,signal", "dev", "wifi"]).and_then(|s| net::parse_nmcli_wifi(&s));
         }
-        if nmcli && !hidden && due(t_show, 30) {
+        if nmcli && !quiet && due(t_show, 30) {
             t_show = Some(Instant::now());
             d.net.domains = crate::util::run_capture("nmcli", &["-t", "-f", "GENERAL.DEVICE,IP4.DOMAIN", "dev", "show"]).map(|s| net::parse_nmcli_domains(&s)).unwrap_or_default();
         }
@@ -203,7 +224,7 @@ fn slow_loop(slow: Arc<Mutex<SlowData>>, want_nv: bool, flags: Arc<CollectorFlag
             t_resolv = Some(Instant::now());
             d.net.resolv_domain = net::parse_resolv_domain(&read("/etc/resolv.conf"));
         }
-        // Also while hidden: App history splits traffic by it.
+        // Also while quiet: App history splits traffic by it.
         if gdbus && due(t_metered, 30) {
             t_metered = Some(Instant::now());
             d.metered = crate::util::run_capture(
@@ -395,6 +416,13 @@ impl Collector {
         pd.have_windows = have_windows;
     }
 
+    /// Look whether other windows cover ours (only while it is otherwise visible); unknown means not covered.
+    fn check_covered(&self) {
+        let covered = !self.flags.hidden.load(Ordering::Relaxed)
+            && self.x11.as_ref().and_then(|x| x.hidden_by_others(std::process::id() as i32)).unwrap_or(false);
+        self.flags.covered.store(covered, Ordering::Relaxed);
+    }
+
     /// Full pass: system-wide and per-process data.
     pub fn sample_once(&mut self) -> Snapshot {
         self.sample(true)
@@ -448,8 +476,7 @@ impl Collector {
             .unwrap_or_default();
         // Processes
         if full {
-            let hidden = self.flags.hidden.load(Ordering::Relaxed);
-            let opts = process::SampleOpts { cycles: self.flags.want_cycles.load(Ordering::Relaxed), drm: !hidden && !self.gpu_devs.is_empty() };
+            let opts = process::SampleOpts { cycles: self.flags.want_cycles.load(Ordering::Relaxed), drm: !self.flags.quiet() && !self.gpu_devs.is_empty() };
             let mut samples = self.procs.sample_all(Path::new("/proc"), opts);
             let (net_helper, netstats) = read_netstats(Path::new(NETSTATS_PATH));
             if net_helper == NetHelper::Running {
@@ -540,14 +567,18 @@ impl Collector {
 
 }
 
+/// Called on the collector thread with every snapshot (the tray meter).
+pub type SampleHook = Box<dyn FnMut(&Snapshot) + Send>;
+
 #[derive(Clone)]
 pub struct CollectorHandle {
     latest: Arc<Mutex<Arc<Snapshot>>>,
     ctl: Sender<CollectorCmd>,
     flags: Arc<CollectorFlags>,
+    on_sample: Arc<Mutex<Option<SampleHook>>>,
 }
 
-/// While hidden, full per-process passes run only this often; light ticks fill the gaps.
+/// While quiet, full per-process passes run only this often; light ticks fill the gaps.
 const HIDDEN_FULL_EVERY: Duration = Duration::from_secs(5);
 
 impl CollectorHandle {
@@ -555,7 +586,8 @@ impl CollectorHandle {
         let latest = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
         let flags = Arc::new(CollectorFlags::default());
         let (tx, rx): (Sender<CollectorCmd>, Receiver<CollectorCmd>) = channel();
-        let (l2, f2) = (latest.clone(), flags.clone());
+        let on_sample: Arc<Mutex<Option<SampleHook>>> = Arc::default();
+        let (l2, f2, h2) = (latest.clone(), flags.clone(), on_sample.clone());
         std::thread::Builder::new()
             .name("linuxtm-collector".into())
             .spawn(move || {
@@ -569,15 +601,24 @@ impl CollectorHandle {
                 let mut last_full = Instant::now();
                 loop {
                     c.interval = speed.interval().unwrap_or(Duration::from_secs(1));
-                    let s = if f2.hidden.load(Ordering::Relaxed) && last_full.elapsed() < HIDDEN_FULL_EVERY {
-                        c.sample_light()
-                    } else {
+                    c.check_covered();
+                    let quiet = f2.quiet();
+                    let full = !quiet || last_full.elapsed() >= HIDDEN_FULL_EVERY;
+                    let s = if full {
                         last_full = Instant::now();
                         c.sample_once()
+                    } else {
+                        c.sample_light()
                     };
-                    *l2.lock().unwrap() = Arc::new(s);
-                    // A zero delay makes egui paint twice per request; any non-zero delay paints once.
-                    ctx.request_repaint_after(Duration::from_millis(1));
+                    let s = Arc::new(s);
+                    *l2.lock().unwrap() = s.clone();
+                    if let Some(hook) = h2.lock().ok().as_mut().and_then(|g| g.as_mut()) {
+                        hook(&s);
+                    }
+                    if wants_repaint(quiet, full) {
+                        // A zero delay makes egui paint twice per request; any non-zero delay paints once.
+                        ctx.request_repaint_after(Duration::from_millis(1));
+                    }
                     let cmd = match speed.interval() {
                         Some(iv) => match rx.recv_timeout(iv) {
                             Ok(c) => Some(c),
@@ -596,14 +637,14 @@ impl CollectorHandle {
                 }
             })
             .expect("spawn collector");
-        CollectorHandle { latest, ctl: tx, flags }
+        CollectorHandle { latest, ctl: tx, flags, on_sample }
     }
 
     /// A handle with no collector thread, and the receiving end of its commands.
     #[cfg(test)]
     pub fn test_handle() -> (CollectorHandle, Receiver<CollectorCmd>) {
         let (tx, rx) = channel();
-        (CollectorHandle { latest: Default::default(), ctl: tx, flags: Default::default() }, rx)
+        (CollectorHandle { latest: Default::default(), ctl: tx, flags: Default::default(), on_sample: Default::default() }, rx)
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
@@ -615,11 +656,20 @@ impl CollectorHandle {
     pub fn refresh_now(&self) {
         let _ = self.ctl.send(CollectorCmd::RefreshNow);
     }
-    /// Tell the collector whether the window is visible. Becoming visible refreshes at once,
-    /// so the process list is not up to 5 s old.
-    pub fn set_hidden(&self, hidden: bool) {
-        if self.flags.hidden.swap(hidden, Ordering::Relaxed) && !hidden {
+    /// Tell the collector whether the window is visible and whether a static page is shown.
+    /// Leaving quiet mode refreshes at once, so the process list is not up to 5 s old.
+    pub fn set_view(&self, hidden: bool, static_page: bool) {
+        let was = self.flags.quiet();
+        self.flags.hidden.store(hidden, Ordering::Relaxed);
+        self.flags.static_page.store(static_page, Ordering::Relaxed);
+        if was && !self.flags.quiet() {
             self.refresh_now();
+        }
+    }
+    /// Run `hook` after every sample, light or full, on the collector thread.
+    pub fn set_on_sample(&self, hook: Option<SampleHook>) {
+        if let Ok(mut g) = self.on_sample.lock() {
+            *g = hook;
         }
     }
     pub fn set_want_cycles(&self, on: bool) {
@@ -651,16 +701,53 @@ mod tests {
     }
 
     #[test]
-    fn visible_again_requests_refresh() {
+    fn view_change_requests_refresh() {
         let (h, rx) = CollectorHandle::test_handle();
-        h.set_hidden(true);
-        h.set_hidden(true);
-        h.set_hidden(false);
-        h.set_hidden(false);
+        h.set_view(true, false);
+        h.set_view(true, false);
+        h.set_view(false, true);
+        assert_eq!(rx.try_iter().count(), 0);
+        h.set_view(false, false);
+        h.set_view(false, false);
         let cmds: Vec<_> = rx.try_iter().collect();
         assert_eq!(cmds.len(), 1);
         assert!(matches!(cmds[0], CollectorCmd::RefreshNow));
-        assert!(!h.flags().hidden.load(Ordering::Relaxed));
+        assert!(!h.flags().quiet());
+    }
+
+    #[test]
+    fn quiet_combines_flags() {
+        let f = CollectorFlags::default();
+        assert!(!f.quiet());
+        for flag in [&f.hidden, &f.static_page, &f.covered] {
+            flag.store(true, Ordering::Relaxed);
+            assert!(f.quiet());
+            flag.store(false, Ordering::Relaxed);
+        }
+        assert!(!f.quiet());
+    }
+
+    #[test]
+    fn repaint_only_after_full_pass_when_quiet() {
+        assert!(wants_repaint(false, false));
+        assert!(wants_repaint(true, true));
+        assert!(!wants_repaint(true, false));
+    }
+
+    #[test]
+    fn on_sample_hook_runs_each_tick() {
+        use std::sync::atomic::AtomicUsize;
+        let h = CollectorHandle::spawn(egui::Context::default(), UpdateSpeed::Normal);
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = n.clone();
+        h.set_on_sample(Some(Box::new(move |_: &Snapshot| {
+            n2.fetch_add(1, Ordering::Relaxed);
+        })));
+        let t = Instant::now();
+        while n.load(Ordering::Relaxed) < 2 && t.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(n.load(Ordering::Relaxed) >= 2);
     }
 
     #[test]

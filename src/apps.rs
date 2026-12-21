@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, Window};
+use x11rb::protocol::xproto::{
+    AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, GetGeometryReply, GetPropertyReply, TranslateCoordinatesReply, Window,
+};
 use x11rb::rust_connection::RustConnection;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -26,29 +28,110 @@ impl ProcKind {
     }
 }
 
+/// A rectangle in root-window coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// No part of `target` is left visible by the rectangles `above` it.
+pub fn fully_covered(target: Rect, above: &[Rect]) -> bool {
+    if target.w <= 0 || target.h <= 0 {
+        return false;
+    }
+    // Visible pieces of the target; each covering rect splits a piece into up to 4 remainders.
+    let mut left = vec![target];
+    for c in above {
+        let mut next = Vec::with_capacity(left.len());
+        for p in left {
+            let (x0, y0, x1, y1) = (p.x.max(c.x), p.y.max(c.y), (p.x + p.w).min(c.x + c.w), (p.y + p.h).min(c.y + c.h));
+            if x0 >= x1 || y0 >= y1 {
+                next.push(p);
+                continue;
+            }
+            if p.y < y0 {
+                next.push(Rect { x: p.x, y: p.y, w: p.w, h: y0 - p.y });
+            }
+            if y1 < p.y + p.h {
+                next.push(Rect { x: p.x, y: y1, w: p.w, h: p.y + p.h - y1 });
+            }
+            if p.x < x0 {
+                next.push(Rect { x: p.x, y: y0, w: x0 - p.x, h: y1 - y0 });
+            }
+            if x1 < p.x + p.w {
+                next.push(Rect { x: x1, y: y0, w: p.x + p.w - x1, h: y1 - y0 });
+            }
+        }
+        left = next;
+        if left.is_empty() {
+            return true;
+        }
+        if left.len() > 4096 {
+            return false; // pathological stacking; never go quiet by mistake
+        }
+    }
+    false
+}
+
 /// A live connection to the X server, reused across samples.
 pub struct X11 {
     conn: RustConnection,
     root: Window,
-    atoms: [u32; 5], // client_list, wm_pid, net_wm_name, utf8, active_window
+    atoms: [u32; 13],
 }
+
+// Indices into `X11::atoms`, in the order of `ATOM_NAMES`.
+const CLIENT_LIST: usize = 0;
+const WM_PID: usize = 1;
+const WM_NAME: usize = 2;
+const UTF8: usize = 3;
+const ACTIVE_WINDOW: usize = 4;
+const STACKING: usize = 5;
+const CURRENT_DESKTOP: usize = 6;
+const WM_DESKTOP: usize = 7;
+const WM_STATE: usize = 8;
+const STATE_HIDDEN: usize = 9;
+const OPACITY: usize = 10;
+const FRAME_EXTENTS: usize = 11;
+const GTK_FRAME_EXTENTS: usize = 12;
+const ATOM_NAMES: [&str; 13] = [
+    "_NET_CLIENT_LIST",
+    "_NET_WM_PID",
+    "_NET_WM_NAME",
+    "UTF8_STRING",
+    "_NET_ACTIVE_WINDOW",
+    "_NET_CLIENT_LIST_STACKING",
+    "_NET_CURRENT_DESKTOP",
+    "_NET_WM_DESKTOP",
+    "_NET_WM_STATE",
+    "_NET_WM_STATE_HIDDEN",
+    "_NET_WM_WINDOW_OPACITY",
+    "_NET_FRAME_EXTENTS",
+    "_GTK_FRAME_EXTENTS",
+];
+
+/// `_NET_WM_DESKTOP` value of a window shown on every desktop.
+const ALL_DESKTOPS: u32 = 0xFFFF_FFFF;
 
 impl X11 {
     pub fn connect() -> Option<X11> {
         std::env::var_os("DISPLAY")?;
         let (conn, screen) = x11rb::connect(None).ok()?;
         let root = conn.setup().roots.get(screen)?.root;
-        let names = ["_NET_CLIENT_LIST", "_NET_WM_PID", "_NET_WM_NAME", "UTF8_STRING", "_NET_ACTIVE_WINDOW"];
-        let mut atoms = [0u32; 5];
-        for (i, n) in names.iter().enumerate() {
-            atoms[i] = conn.intern_atom(false, n.as_bytes()).ok()?.reply().ok()?.atom;
+        let cookies: Vec<_> = ATOM_NAMES.iter().map(|n| conn.intern_atom(false, n.as_bytes()).ok()).collect();
+        let mut atoms = [0u32; 13];
+        for (a, c) in atoms.iter_mut().zip(cookies) {
+            *a = c?.reply().ok()?.atom;
         }
         Some(X11 { conn, root, atoms })
     }
 
     fn clients(&self) -> Vec<Window> {
         self.conn
-            .get_property(false, self.root, self.atoms[0], AtomEnum::WINDOW, 0, 4096)
+            .get_property(false, self.root, self.atoms[CLIENT_LIST], AtomEnum::WINDOW, 0, 4096)
             .ok()
             .and_then(|c| c.reply().ok())
             .and_then(|r| r.value32().map(|v| v.collect()))
@@ -56,7 +139,7 @@ impl X11 {
     }
 
     fn pid_of(&self, w: Window) -> Option<i32> {
-        let r = self.conn.get_property(false, w, self.atoms[1], AtomEnum::CARDINAL, 0, 1).ok()?.reply().ok()?;
+        let r = self.conn.get_property(false, w, self.atoms[WM_PID], AtomEnum::CARDINAL, 0, 1).ok()?.reply().ok()?;
         let v = r.value32()?.next().map(|v| v as i32);
         v
     }
@@ -66,7 +149,7 @@ impl X11 {
             let r = self.conn.get_property(false, w, atom, ty, 0, 1024).ok()?.reply().ok()?;
             (!r.value.is_empty()).then(|| String::from_utf8_lossy(&r.value).into_owned())
         };
-        get(self.atoms[2], self.atoms[3])
+        get(self.atoms[WM_NAME], self.atoms[UTF8])
             .or_else(|| get(AtomEnum::WM_NAME.into(), AtomEnum::STRING.into()))
             .unwrap_or_default()
     }
@@ -87,7 +170,7 @@ impl X11 {
         let Some(w) = self.clients().into_iter().find(|w| self.pid_of(*w) == Some(pid)) else {
             return false;
         };
-        let ev = ClientMessageEvent::new(32, w, self.atoms[4], [2u32, 0, 0, 0, 0]);
+        let ev = ClientMessageEvent::new(32, w, self.atoms[ACTIVE_WINDOW], [2u32, 0, 0, 0, 0]);
         let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
         let ok = self.conn.send_event(false, self.root, mask, ev).is_ok();
         let _ = self.conn.flush();
@@ -96,6 +179,73 @@ impl X11 {
 }
 
 impl X11 {
+    /// 32-bit values of a window property; None when it is not set or on any X error.
+    fn prop32(&self, c: Option<x11rb::cookie::Cookie<'_, RustConnection, GetPropertyReply>>) -> Option<Vec<u32>> {
+        let v: Vec<u32> = c?.reply().ok()?.value32()?.collect();
+        (!v.is_empty()).then_some(v)
+    }
+
+    fn get32(&self, w: Window, atom: usize, n: u32) -> Option<x11rb::cookie::Cookie<'_, RustConnection, GetPropertyReply>> {
+        self.conn.get_property(false, w, self.atoms[atom], AtomEnum::ANY, 0, n).ok()
+    }
+
+    /// Client area of `w` in root coordinates.
+    fn client_rect(
+        &self,
+        geo: Option<x11rb::cookie::Cookie<'_, RustConnection, GetGeometryReply>>,
+        pos: Option<x11rb::cookie::Cookie<'_, RustConnection, TranslateCoordinatesReply>>,
+    ) -> Option<Rect> {
+        let (g, p) = (geo?.reply().ok()?, pos?.reply().ok()?);
+        Some(Rect { x: p.dst_x.into(), y: p.dst_y.into(), w: g.width.into(), h: g.height.into() })
+    }
+
+    /// Whether the window of `pid` is fully covered by other windows or on another desktop.
+    /// None when it is not found (Wayland, no EWMH window manager) or on an X error.
+    /// Compositing X servers never report a window as obscured, so this looks at the stacking order.
+    pub fn hidden_by_others(&self, pid: i32) -> Option<bool> {
+        let stack = self.get32(self.root, STACKING, 4096);
+        let cur = self.get32(self.root, CURRENT_DESKTOP, 1);
+        let stack = self.prop32(stack)?;
+        let cur = self.prop32(cur).map(|v| v[0]);
+        let first = |w: Window, a: usize| self.get32(w, a, 1);
+        let pd: Vec<_> = stack.iter().map(|&w| (first(w, WM_PID), first(w, WM_DESKTOP))).collect();
+        let pd: Vec<_> = pd.into_iter().map(|(p, d)| (self.prop32(p).map(|v| v[0] as i32), self.prop32(d).map(|v| v[0]))).collect();
+        let ours = pd.iter().rposition(|(p, _)| *p == Some(pid))?;
+        let elsewhere = |d: Option<u32>| matches!((d, cur), (Some(d), Some(c)) if d != ALL_DESKTOPS && d != c);
+        if elsewhere(pd[ours].1) {
+            return Some(true);
+        }
+        let rect_req = |w: Window| (self.conn.get_geometry(w).ok(), self.conn.translate_coordinates(w, self.root, 0, 0).ok());
+        let (g, p) = rect_req(stack[ours]);
+        // Send every request for the windows above before reading any reply.
+        let reqs: Vec<_> = stack[ours + 1..]
+            .iter()
+            .zip(&pd[ours + 1..])
+            .filter(|(_, (_, d))| !elsewhere(*d))
+            .map(|(&w, _)| (rect_req(w), self.get32(w, WM_STATE, 64), self.get32(w, OPACITY, 1), self.get32(w, FRAME_EXTENTS, 4), self.get32(w, GTK_FRAME_EXTENTS, 4)))
+            .collect();
+        let target = self.client_rect(g, p)?;
+        let mut above = Vec::with_capacity(reqs.len());
+        for ((g, p), state, opacity, frame, gtk) in reqs {
+            let rect = self.client_rect(g, p);
+            let hidden = self.prop32(state).is_some_and(|v| v.contains(&self.atoms[STATE_HIDDEN]));
+            let translucent = self.prop32(opacity).is_some_and(|v| v[0] < 0xFFFF_FFFF);
+            let (frame, gtk) = (self.prop32(frame), self.prop32(gtk));
+            let Some(mut r) = rect.filter(|_| !hidden && !translucent) else { continue };
+            // The WM frame is opaque; a client-side decoration's shadow is not.
+            if let Some([l, rt, t, b]) = frame.as_deref().and_then(|v| <[u32; 4]>::try_from(v).ok()) {
+                let (l, rt, t, b) = (l as i32, rt as i32, t as i32, b as i32);
+                r = Rect { x: r.x - l, y: r.y - t, w: r.w + l + rt, h: r.h + t + b };
+            }
+            if let Some([l, rt, t, b]) = gtk.as_deref().and_then(|v| <[u32; 4]>::try_from(v).ok()) {
+                let (l, rt, t, b) = (l as i32, rt as i32, t as i32, b as i32);
+                r = Rect { x: r.x + l, y: r.y + t, w: r.w - l - rt, h: r.h - t - b };
+            }
+            above.push(r);
+        }
+        Some(fully_covered(target, &above))
+    }
+
     /// Add or remove `_NET_WM_STATE_SKIP_TASKBAR` on every top-level window owned by `pid`.
     pub fn set_skip_taskbar(&self, pid: i32, on: bool) -> bool {
         let atom = |n: &str| self.conn.intern_atom(false, n.as_bytes()).ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
@@ -327,5 +477,20 @@ mod tests {
         assert_eq!(c.classify(&proc_(11, 1, 1000, "firefox", false), &HashMap::new(), false, 1000), ProcKind::App);
         assert_eq!(c.classify(&proc_(12, 1, 0, "cron", false), &w, true, 1000), ProcKind::System);
         assert_eq!(c.display_name(&proc_(10, 1, 1000, "firefox", false)), "Firefox Web Browser");
+    }
+
+    #[test]
+    fn fully_covered_cases() {
+        let r = |x, y, w, h| Rect { x, y, w, h };
+        let t = r(100, 100, 200, 100);
+        assert!(fully_covered(t, &[r(0, 0, 1000, 1000)]));
+        assert!(fully_covered(t, &[r(100, 100, 100, 100), r(200, 100, 100, 100)]));
+        assert!(fully_covered(t, &[r(100, 100, 100, 50), r(200, 100, 100, 50), r(100, 150, 100, 50), r(200, 150, 100, 50)]));
+        assert!(!fully_covered(t, &[r(100, 100, 199, 100)]));
+        assert!(!fully_covered(t, &[r(100, 100, 100, 100), r(201, 100, 100, 100)]));
+        assert!(!fully_covered(t, &[]));
+        assert!(!fully_covered(r(100, 100, 0, 100), &[r(0, 0, 1000, 1000)]));
+        assert!(!fully_covered(t, &[r(300, 100, 100, 100)]));
+        assert!(!fully_covered(t, &[r(0, 0, 100, 1000), r(300, 0, 100, 1000)]));
     }
 }

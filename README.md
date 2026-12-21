@@ -226,6 +226,8 @@ through `pkexec`.
 - **Wayland** does not let programs list other windows, so on Wayland apps are recognised by their
   `.desktop` entries and "Switch to" may not work. X11 has full support.
 - **App history** only counts time while LinuxTM is running.
+- **Quiet redraws:** LinuxTM redraws only when something on screen changes: static pages, and
+  windows that are covered, minimized or on another workspace, update every 5 s.
 - **NPU** usage is shown for Intel NPUs (`intel_vpu`); other NPUs are listed without a graph.
 - **Cycle** (Details) is each process's share of scheduler run time, since Linux has no per-process
   cycle counter without `perf`.
