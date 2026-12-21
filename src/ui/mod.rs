@@ -55,10 +55,21 @@ impl<T: Send + 'static> Loader<T> {
                 if let Ok(mut g) = slot.lock() {
                     *g = Some(v);
                 }
-                ctx.request_repaint();
+                ctx.request_repaint_after(Duration::from_millis(1));
             });
+        } else if !self.loading && self.value.is_some() {
+            // Come back when the value goes stale: quiet pages get no collector frames.
+            let age = self.last.map(|t| t.elapsed()).unwrap_or_default();
+            ctx.request_repaint_after(max_age.saturating_sub(age).max(Duration::from_millis(1)));
         }
     }
+}
+
+/// The shown view draws nothing from the per-second snapshot, so the collector may go quiet.
+/// `perf_summary` only matters on the Performance page, which is never static.
+pub fn is_static_view(page: Page, compact: bool, perf_summary: bool, dialogs_open: bool) -> bool {
+    let _ = perf_summary;
+    !compact && !dialogs_open && matches!(page, Page::Startup | Page::Services | Page::Settings)
 }
 
 /// What a page can ask the window to do.
@@ -535,6 +546,10 @@ impl LinuxTmApp {
 }
 
 impl LinuxTmApp {
+    fn static_view(&self) -> bool {
+        is_static_view(self.page, self.settings.compact, self.perf.summary, !self.dialogs.is_empty())
+    }
+
     /// Tray icon: run menu commands, and hide from the taskbar when minimized.
     fn tray_tick(&mut self, ctx: &egui::Context) {
         let Some(tray) = &mut self.tray else { return };
@@ -609,12 +624,14 @@ impl eframe::App for LinuxTmApp {
             let _ = self.history.save(&crate::app_history::default_path());
             self.history_saved = Instant::now();
         }
-        self.collector.set_view(ctx.input(|i| i.viewport().visible() == Some(false)), false);
+        let hidden = ctx.input(|i| i.viewport().visible() == Some(false));
+        self.collector.set_view(hidden, self.static_view());
         self.collector.set_want_cycles(self.page == Page::Details && self.settings.details_columns.iter().any(|c| c == "cycle"));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let was_static = self.static_view();
         let live = self.collector.snapshot();
         // Holding Ctrl by itself pauses the display (like the classic task manager).
         let ctrl_alone = ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.keys_down.is_empty() && !i.pointer.any_down());
@@ -668,6 +685,10 @@ impl eframe::App for LinuxTmApp {
         out.dialogs.extend(more.dialogs);
         out.settings_changed |= more.settings_changed;
         self.apply_out(&ctx, out);
+        if self.static_view() != was_static {
+            // One more pass so `logic` tells the collector at once.
+            ctx.request_repaint_after(Duration::from_millis(1));
+        }
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
@@ -719,4 +740,40 @@ pub fn publisher_of(p: &crate::collect::process::ProcessInfo) -> Option<String> 
 
 pub fn package_of(p: &crate::collect::process::ProcessInfo) -> Option<String> {
     crate::packages::for_process(p.sample.info.exe.as_deref(), p.sample.info.cgroup_unit.as_deref()).map(|i| i.package)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_views() {
+        for p in Page::ALL {
+            let want = matches!(p, Page::Startup | Page::Services | Page::Settings);
+            assert_eq!(is_static_view(p, false, false, false), want, "{p:?}");
+            assert_eq!(is_static_view(p, false, true, false), want, "{p:?}");
+            assert!(!is_static_view(p, true, false, false), "{p:?} compact");
+            assert!(!is_static_view(p, false, false, true), "{p:?} dialog");
+        }
+    }
+
+    #[test]
+    fn loader_schedules_next_reload() {
+        let ctx = egui::Context::default();
+        let mut l = Loader::<u32>::default();
+        l.ensure(&ctx, Duration::from_secs(5), false, || 1);
+        let t = Instant::now();
+        while l.slot.lock().unwrap().is_none() && t.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Serve the repaints asked for so far.
+        for _ in 0..2 {
+            let _ = ctx.run_logic(&egui::RawInput::default(), |_| {});
+        }
+        assert!(!ctx.has_requested_repaint());
+        l.ensure(&ctx, Duration::from_secs(5), false, || 2);
+        assert_eq!(l.value, Some(1));
+        assert!(!l.loading);
+        assert!(ctx.has_requested_repaint());
+    }
 }
