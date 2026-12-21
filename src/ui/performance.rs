@@ -25,7 +25,7 @@ pub struct State {
 }
 
 pub fn toolbar(ui: &mut Ui, st: &mut State, _out: &mut PageOut) {
-    if ui.button("🗗 Graph summary view").on_hover_text("Small always-on-top window with every device").clicked() {
+    if ui.button("🗗 Graph summary view").on_hover_text("Show only the graphs (double-click a graph; Esc to return)").clicked() {
         st.summary = !st.summary;
     }
 }
@@ -40,7 +40,7 @@ fn devices(snap: &Snapshot) -> Vec<Device> {
 
 fn title(snap: &Snapshot, d: Device) -> (String, String, Color32) {
     match d {
-        Device::Cpu => ("CPU".into(), format!("{:.0}%  {:.2} GHz", snap.cpu.total.last(), snap.cpu.speed_mhz / 1000.0), theme::ACCENT),
+        Device::Cpu => ("CPU".into(), format!("{:.0}%  {:.2} GHz", snap.cpu.total.last(), snap.cpu.speed_mhz / 1000.0), theme::CPU),
         Device::Memory => (
             "Memory".into(),
             format!("{}/{} ({:.0}%)", short_gb(snap.mem.in_use()), short_gb(snap.mem.info.total), snap.mem.used.last()),
@@ -72,7 +72,7 @@ fn short_gb(b: u64) -> String {
 
 fn spark(ui: &mut Ui, snap: &Snapshot, d: Device, size: egui::Vec2) -> egui::Response {
     match d {
-        Device::Cpu => sparkline(ui, &snap.cpu.total, 100.0, theme::ACCENT, size),
+        Device::Cpu => sparkline(ui, &snap.cpu.total, 100.0, theme::CPU, size),
         Device::Memory => sparkline(ui, &snap.mem.used, 100.0, theme::MEMORY, size),
         Device::Disk(i) => sparkline(ui, &snap.disks[i].active, 100.0, theme::DISK, size),
         Device::Net(i) => {
@@ -213,6 +213,9 @@ pub fn stats_text(snap: &Snapshot, d: Device) -> String {
 }
 
 fn graph_menu(r: &egui::Response, st: &mut State, snap: &Snapshot) {
+    if r.double_clicked() {
+        st.summary = !st.summary;
+    }
     r.context_menu(|ui| {
         if st.device == Device::Cpu {
             ui.menu_button("Change graph to", |ui| {
@@ -273,7 +276,7 @@ fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings) {
                                 for k in 0..cols {
                                     let i = r * cols + k;
                                     if i < n {
-                                        let mut g = Graph::new(egui::vec2(cw, ch), 100.0, theme::ACCENT).line(&snap.cpu.per_core[i], theme::ACCENT, true);
+                                        let mut g = Graph::new(egui::vec2(cw, ch), 100.0, theme::CPU).line(&snap.cpu.per_core[i], theme::CPU, true);
                                         if settings.show_kernel_times {
                                             g = g.line(&snap.cpu.per_core_kernel[i], theme::KERNEL, true);
                                         }
@@ -288,7 +291,7 @@ fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings) {
                     .interact(egui::Sense::click());
                 graph_menu(&resp, st, snap);
             } else {
-                let mut g = Graph::new(egui::vec2(w, h), 100.0, theme::ACCENT).line(&snap.cpu.total, theme::ACCENT, true);
+                let mut g = Graph::new(egui::vec2(w, h), 100.0, theme::CPU).line(&snap.cpu.total, theme::CPU, true);
                 if settings.show_kernel_times {
                     g = g.line(&snap.cpu.kernel, theme::KERNEL, true);
                 }
@@ -517,26 +520,36 @@ pub fn show(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings, _
     egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 8, top: 4, bottom: 4 })).show(ui, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| detail(ui, st, snap, settings));
     });
-    if st.summary {
-        let ctx = ui.ctx().clone();
-        let snap_c = snap.clone();
-        let mut close = false;
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("linuxtm-summary"),
-            egui::ViewportBuilder::default().with_title("LinuxTM — summary").with_inner_size([270.0, 460.0]).with_always_on_top(),
-            |ui, _class| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| device_list(ui, st, &snap_c, true));
-                });
-                if ui.ctx().input(|i| i.viewport().close_requested()) {
-                    close = true;
+}
+
+/// Graph summary view: only the device list and the selected graph, no navigation or header.
+/// Double-click a graph or press Esc to go back.
+pub fn summary(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings) {
+    egui::Panel::left("perf-summary-list").resizable(false).exact_size(230.0).frame(egui::Frame::new()).show(ui, |ui| {
+        egui::ScrollArea::vertical().show(ui, |ui| device_list(ui, st, snap, true));
+    });
+    egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 4, top: 4, bottom: 4 })).show(ui, |ui| {
+        let size = ui.available_size();
+        let r = match st.device {
+            Device::Cpu => {
+                let mut g = Graph::new(size, 100.0, theme::CPU).line(&snap.cpu.total, theme::CPU, true);
+                if settings.show_kernel_times {
+                    g = g.line(&snap.cpu.kernel, theme::KERNEL, true);
                 }
-            },
-        );
-        if close {
-            st.summary = false;
-        }
-    }
+                g.show(ui)
+            }
+            Device::Memory => Graph::new(size, 100.0, theme::MEMORY).line(&snap.mem.used, theme::MEMORY, true).show(ui),
+            Device::Disk(i) => Graph::new(size, 100.0, theme::DISK).line(&snap.disks[i].active, theme::DISK, true).show(ui),
+            Device::Net(i) => {
+                let n = &snap.nets[i];
+                let m = nice_scale(n.send.max().max(n.recv.max()));
+                Graph::new(size, m, theme::NET).line(&n.recv, theme::NET, true).dashed(&n.send, theme::NET).show(ui)
+            }
+            Device::Gpu(i) => Graph::new(size, 100.0, theme::GPU).line(&snap.gpus[i].util, theme::GPU, true).show(ui),
+        };
+        graph_menu(&r, st, snap);
+        r.on_hover_text("Double-click or press Esc to return");
+    });
 }
 
 #[cfg(test)]

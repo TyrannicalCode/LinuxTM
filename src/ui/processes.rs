@@ -280,22 +280,32 @@ fn power_heat(cpu: f32, gpu: f32) -> f32 {
 }
 
 pub fn toolbar(ui: &mut egui::Ui, st: &mut State, settings: &mut Settings, out: &mut PageOut) {
-    if ui.button("⊞ Expand all").clicked() {
-        st.collapsed_groups.clear();
-        st.expanded.insert("__all__".into());
-    }
-    if ui.button("⊟ Collapse all").clicked() {
-        st.expanded.clear();
-    }
-    if ui.checkbox(&mut settings.group_by_type, "Group by type").changed() {
-        out.settings_changed = true;
-    }
+    ui.menu_button("👁 View ⏷", |ui| {
+        if ui.checkbox(&mut settings.group_by_type, "Group by type").changed() {
+            out.settings_changed = true;
+        }
+        if ui.button("Expand all").clicked() {
+            st.collapsed_groups.clear();
+            st.expanded.insert("__all__".into());
+            ui.close();
+        }
+        if ui.button("Collapse all").clicked() {
+            st.expanded.clear();
+            ui.close();
+        }
+        ui.separator();
+        ui.label(RichText::new("Memory values").small());
+        if ui.radio_value(&mut settings.values_as_percent, false, "Values").clicked() || ui.radio_value(&mut settings.values_as_percent, true, "Percents").clicked() {
+            out.settings_changed = true;
+        }
+    });
 }
 
 fn row_menu(ui: &mut egui::Ui, r: &Row, st: &mut State, snap: &Snapshot, settings: &mut Settings, out: &mut PageOut) {
     let Some(pid) = r.pid else { return };
     let p = snap.proc(pid);
-    if r.kind == RowKind::Parent && ui.button(if r.expanded { "Collapse" } else { "Expand" }).clicked() {
+    let group = r.kind == RowKind::Parent;
+    if group && ui.button(if r.expanded { "Collapse" } else { "Expand" }).clicked() {
         toggle(st, &r.key);
         ui.close();
     }
@@ -303,19 +313,21 @@ fn row_menu(ui: &mut egui::Ui, r: &Row, st: &mut State, snap: &Snapshot, setting
         out.actions.push(Action::Raise { pid });
         ui.close();
     }
-    let group = r.kind == RowKind::Parent;
     if ui.button("End task").clicked() {
-        let a = if group { Action::EndTree { pid, starttime: r.starttime } } else { Action::EndTask { pid, starttime: r.starttime } };
-        out.end_task(settings, &r.name, a);
+        out.actions.push(if group { Action::EndTree { pid, starttime: r.starttime } } else { Action::EndTask { pid, starttime: r.starttime } });
         ui.close();
     }
-    if ui.button("End process tree").clicked() {
-        out.end_task(settings, &r.name, Action::EndTree { pid, starttime: r.starttime });
-        ui.close();
-    }
+    ui.menu_button("Resource values", |ui| {
+        ui.menu_button("Memory", |ui| {
+            if ui.radio_value(&mut settings.values_as_percent, false, "Values").clicked() || ui.radio_value(&mut settings.values_as_percent, true, "Percents").clicked() {
+                out.settings_changed = true;
+                ui.close();
+            }
+        });
+    });
     if let Some(p) = p {
         let on = p.efficiency;
-        if ui.button(if on { "Turn off efficiency mode" } else { "Efficiency mode" }).clicked() {
+        if ui.add(egui::Button::new("Efficiency mode").selected(on)).clicked() {
             for &q in &r.pids {
                 out.actions.push(Action::Efficiency { pid: q, on: !on });
             }
@@ -331,19 +343,12 @@ fn row_menu(ui: &mut egui::Ui, r: &Row, st: &mut State, snap: &Snapshot, setting
             ui.close();
         }
     }
-    ui.menu_button("Resource values", |ui| {
-        ui.menu_button("Memory", |ui| {
-            if ui.radio_value(&mut settings.values_as_percent, false, "Values").clicked() || ui.radio_value(&mut settings.values_as_percent, true, "Percents").clicked() {
-                out.settings_changed = true;
-                ui.close();
-            }
-        });
-    });
     ui.separator();
     if ui.button("Create memory dump file").clicked() {
-        out.actions.push(Action::Dump { pid, name: snap.proc(pid).map(|p| p.sample.info.name.clone()).unwrap_or_default() });
+        out.actions.push(Action::Dump { pid, name: p.map(|p| p.sample.info.name.clone()).unwrap_or_default() });
         ui.close();
     }
+    ui.separator();
     if ui.button("Go to details").clicked() {
         out.goto = Some((Page::Details, Some(pid)));
         ui.close();
@@ -412,7 +417,53 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
     .into_iter()
     .collect();
 
+    // Keyboard: ↑/↓ move, → expand, ← collapse, Enter switches to the app (or expands a group).
+    let mut scroll_to: Option<usize> = None;
+    if super::keys_free(ui.ctx()) {
+        let (up, down, left, right, enter) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::Enter),
+            )
+        });
+        let selectable: Vec<usize> = (0..rows.len()).filter(|&i| !matches!(rows[i].kind, RowKind::Group(..))).collect();
+        let cur = selectable.iter().position(|&i| st.selected_key.as_ref() == Some(&rows[i].key));
+        let next = if down {
+            Some(cur.map(|c| (c + 1).min(selectable.len().saturating_sub(1))).unwrap_or(0))
+        } else if up {
+            Some(cur.map(|c| c.saturating_sub(1)).unwrap_or(0))
+        } else {
+            None
+        };
+        if let Some(n) = next.and_then(|n| selectable.get(n)) {
+            let r = &rows[*n];
+            st.selected_key = Some(r.key.clone());
+            st.selected_is_group = r.kind == RowKind::Parent;
+            *selected = r.pid;
+            scroll_to = Some(*n);
+        }
+        if let Some(r) = cur.and_then(|c| selectable.get(c)).map(|&i| &rows[i]) {
+            if r.kind == RowKind::Parent && ((right && !r.expanded) || (left && r.expanded)) {
+                toggle(st, &r.key);
+            }
+            if enter {
+                if r.has_window {
+                    if let Some(pid) = r.pid {
+                        out.actions.push(Action::Raise { pid });
+                    }
+                } else if r.kind == RowKind::Parent {
+                    toggle(st, &r.key);
+                }
+            }
+        }
+    }
     let mut tb = TableBuilder::new(ui).id_salt("processes").striped(false).resizable(true).sense(egui::Sense::click()).cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+    if let Some(i) = scroll_to {
+        tb = tb.scroll_to_row(i, None);
+    }
     for (i, c) in cols.iter().enumerate() {
         tb = tb.column(if i == cols.len() - 1 { Column::remainder().at_least(c.width * 0.6) } else { Column::initial(c.width).at_least(40.0).clip(true) });
     }
@@ -478,7 +529,7 @@ fn cell(ui: &mut egui::Ui, c: &ColumnDef, r: &Row, snap: &Snapshot, settings: &S
     if let RowKind::Group(..) = r.kind {
         if c.id == "name" {
             let arrow = if r.expanded { "⏷" } else { "⏵" };
-            ui.label(RichText::new(format!("{arrow} {}", r.name)).strong().color(theme::ACCENT));
+            ui.label(RichText::new(format!("{arrow}  {}", r.name)).strong().size(13.5));
         }
         return;
     }
@@ -502,14 +553,14 @@ fn cell(ui: &mut egui::Ui, c: &ColumnDef, r: &Row, snap: &Snapshot, settings: &S
             if r.kind == RowKind::Window {
                 ui.label(RichText::new("🗔").color(theme::ACCENT));
             } else {
-                theme::initial_badge(ui, &r.name, 16.0);
+                theme::app_icon(ui, r.pid.and_then(|p| snap.icons.get(&p)).map(|x| x.as_path()), &r.name, 16.0);
             }
             ui.add(egui::Label::new(&r.name).truncate());
         }
         _ if r.kind == RowKind::Window => {}
         "type" => table::cell_text(ui, false, if r.has_window || r.proc_kind == ProcKind::App { "App" } else { "Process" }),
         "status" => {
-            let col = if r.status.contains("Efficiency") { theme::ACCENT } else { ui.visuals().text_color() };
+            let col = if r.status.contains("Efficiency") { theme::LEAF } else { ui.visuals().text_color() };
             table::cell_text(ui, false, RichText::new(&r.status).color(col));
         }
         "pid" => table::cell_text(ui, true, if r.kind == RowKind::Parent { String::new() } else { r.pid.map(|p| p.to_string()).unwrap_or_default() }),
@@ -567,7 +618,7 @@ pub fn compact_list(ui: &mut egui::Ui, snap: &Snapshot, selected: &mut Option<i3
     egui::ScrollArea::vertical().show(ui, |ui| {
         for (name, pid) in apps {
             ui.horizontal(|ui| {
-                theme::initial_badge(ui, &name, 18.0);
+                theme::app_icon(ui, snap.icons.get(&pid).map(|x| x.as_path()), &name, 18.0);
                 let r = ui.selectable_label(*selected == Some(pid), &name);
                 if r.clicked() {
                     *selected = Some(pid);

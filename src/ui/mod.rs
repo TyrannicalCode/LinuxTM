@@ -107,6 +107,7 @@ pub struct LinuxTmApp {
     history_saved: Instant,
     raise_rx: Option<Receiver<()>>,
     applied_on_top: Option<bool>,
+    cmd_width: f32,
     pub processes: processes::State,
     pub perf: performance::State,
     pub details: details::State,
@@ -118,6 +119,7 @@ pub struct LinuxTmApp {
 
 impl LinuxTmApp {
     pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, start: Option<Page>, raise_rx: Option<Receiver<()>>) -> Self {
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, settings.theme);
         let collector = CollectorHandle::spawn(cc.egui_ctx.clone(), settings.update_speed);
         let worker = Worker::spawn(cc.egui_ctx.clone());
@@ -134,6 +136,7 @@ impl LinuxTmApp {
             history_saved: Instant::now(),
             raise_rx,
             applied_on_top: None,
+            cmd_width: 0.0,
             processes: Default::default(),
             perf: Default::default(),
             details: Default::default(),
@@ -222,13 +225,17 @@ impl LinuxTmApp {
 
     fn shortcuts(&mut self, ctx: &egui::Context, snap: &Snapshot, out: &mut PageOut) {
         let typing = ctx.memory(|m| m.focused().is_some());
-        let (ctrl_f, ctrl_n, del, f5, esc) = ctx.input_mut(|i| {
+        let modal = !self.dialogs.is_empty();
+        let (ctrl_f, ctrl_n, del, f5, esc, alt_e, tab_next, tab_prev) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::F),
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::N),
                 !typing && i.key_pressed(egui::Key::Delete),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::F5),
                 i.key_pressed(egui::Key::Escape),
+                i.consume_key(egui::Modifiers::ALT, egui::Key::E),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Tab),
+                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Tab),
             )
         });
         if ctrl_f {
@@ -243,43 +250,92 @@ impl LinuxTmApp {
             self.startup.force_reload = true;
             self.users.force_reload = true;
         }
-        if esc && self.dialogs.is_empty() && !self.search.is_empty() {
-            self.search.clear();
+        if esc && !modal {
+            if self.perf.summary {
+                self.perf.summary = false;
+            } else if !self.search.is_empty() {
+                self.search.clear();
+            }
         }
-        if del && self.dialogs.is_empty() {
+        if (del || alt_e) && !modal {
             self.end_selected(snap, out);
+        }
+        if (tab_next || tab_prev) && !modal {
+            let pages: Vec<Page> = Page::ALL.into_iter().filter(|p| *p != Page::Settings).collect();
+            let i = pages.iter().position(|p| *p == self.page).unwrap_or(0);
+            let n = pages.len();
+            self.page = pages[if tab_prev { (i + n - 1) % n } else { (i + 1) % n }];
         }
     }
 
+    /// End the selected process. Like the classic task manager, End task on the Processes page acts at
+    /// once; on Details and Users it asks first (when "Ask before ending" is on).
     fn end_selected(&mut self, snap: &Snapshot, out: &mut PageOut) {
         let Some(pid) = self.selected else { return };
         let Some(p) = snap.proc(pid) else { return };
-        let tree = self.page == Page::Processes && self.processes.selected_is_group;
-        let a = if tree {
-            Action::EndTree { pid, starttime: p.sample.starttime }
+        if self.page == Page::Processes {
+            let a = if self.processes.selected_is_group {
+                Action::EndTree { pid, starttime: p.sample.starttime }
+            } else {
+                Action::EndTask { pid, starttime: p.sample.starttime }
+            };
+            out.actions.push(a);
         } else {
-            Action::EndTask { pid, starttime: p.sample.starttime }
-        };
-        out.end_task(&self.settings, &snap.name_of(pid), a);
+            out.end_task(&self.settings, &snap.name_of(pid), Action::EndTask { pid, starttime: p.sample.starttime });
+        }
+    }
+
+    fn title_strip(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
+        egui::Panel::top("titlestrip")
+            .exact_size(44.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(theme::nav_fill(dark)).inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 6 }))
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add(egui::Image::new(egui::include_image!("../../assets/linuxtm.svg")).fit_to_exact_size(egui::vec2(18.0, 18.0)));
+                    ui.label(RichText::new("LinuxTM").size(13.0));
+                    let searchable = !matches!(self.page, Page::Performance | Page::Settings);
+                    let w = (ui.available_width() * 0.5).clamp(240.0, 520.0);
+                    let left_pad = ((ui.max_rect().width() - w) / 2.0 - ui.min_rect().width()).max(8.0);
+                    ui.add_space(left_pad);
+                    ui.add_enabled_ui(searchable, |ui| {
+                        let hint = match self.page {
+                            Page::Services => "Type a service name to search",
+                            Page::Startup => "Type a name or publisher to search",
+                            Page::Users => "Type a user name to search",
+                            Page::AppHistory => "Type an app name to search",
+                            _ => "Type a name, publisher, or PID to search",
+                        };
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.search)
+                                .id(egui::Id::unique("linuxtm-search"))
+                                .hint_text(format!("🔍  {hint}"))
+                                .desired_width(w)
+                                .margin(egui::Margin::symmetric(10, 5)),
+                        );
+                    });
+                });
+            });
     }
 
     fn nav(&mut self, ui: &mut egui::Ui) {
         let dark = ui.visuals().dark_mode;
-        let width = if self.nav_collapsed { 52.0 } else { 196.0 };
+        let width = if self.nav_collapsed { 56.0 } else { 220.0 };
         egui::Panel::left("nav")
             .resizable(false)
+            .show_separator_line(false)
             .exact_size(width)
-            .frame(egui::Frame::new().fill(theme::nav_fill(dark)).inner_margin(egui::Margin::symmetric(6, 10)))
+            .frame(egui::Frame::new().fill(theme::nav_fill(dark)).inner_margin(egui::Margin { left: 6, right: 6, top: 4, bottom: 8 }))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new("☰").size(18.0)).frame(false)).on_hover_text("Collapse navigation").clicked() {
-                        self.nav_collapsed = !self.nav_collapsed;
-                    }
-                    if !self.nav_collapsed {
-                        ui.label(RichText::new("LinuxTM").strong().size(17.0).color(theme::ACCENT));
-                    }
-                });
-                ui.add_space(12.0);
+                if ui
+                    .add(egui::Button::new(RichText::new("☰").size(17.0)).frame(false).min_size(egui::vec2(40.0, 34.0)))
+                    .on_hover_text(if self.nav_collapsed { "Open navigation" } else { "Close navigation" })
+                    .clicked()
+                {
+                    self.nav_collapsed = !self.nav_collapsed;
+                }
+                ui.add_space(6.0);
                 for p in Page::ALL {
                     if p == Page::Settings {
                         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -303,14 +359,26 @@ impl LinuxTmApp {
             Page::Services => "🔧",
             Page::Settings => "⚙",
         };
+        let dark = ui.visuals().dark_mode;
         let sel = self.page == p;
-        let text = if self.nav_collapsed { RichText::new(icon).size(17.0) } else { RichText::new(format!("{icon}   {}", p.title())).size(14.0) };
         let w = ui.available_width();
-        let btn = egui::Button::selectable(sel, text).min_size(egui::vec2(w, 34.0));
-        let r = ui.add(btn);
+        let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 36.0), egui::Sense::click());
+        let bg = if sel {
+            if dark { Color32::from_rgb(0x2D, 0x2D, 0x2D) } else { Color32::from_rgb(0xE6, 0xE6, 0xE6) }
+        } else if r.hovered() {
+            if dark { Color32::from_rgb(0x26, 0x26, 0x26) } else { Color32::from_rgb(0xEC, 0xEC, 0xEC) }
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, 4, bg);
         if sel {
-            let rr = r.rect;
-            ui.painter().rect_filled(egui::Rect::from_min_size(rr.left_top() + egui::vec2(0.0, 8.0), egui::vec2(3.0, rr.height() - 16.0)), 2, theme::ACCENT);
+            let pill = egui::Rect::from_center_size(egui::pos2(rect.left() + 2.0, rect.center().y), egui::vec2(3.0, 16.0));
+            ui.painter().rect_filled(pill, 2, theme::accent(dark));
+        }
+        let text_col = ui.visuals().text_color();
+        ui.painter().text(egui::pos2(rect.left() + 16.0, rect.center().y), egui::Align2::LEFT_CENTER, icon, egui::FontId::proportional(15.0), text_col);
+        if !self.nav_collapsed {
+            ui.painter().text(egui::pos2(rect.left() + 46.0, rect.center().y), egui::Align2::LEFT_CENTER, p.title(), egui::FontId::proportional(14.0), text_col);
         }
         let r = if self.nav_collapsed { r.on_hover_text(p.title()) } else { r };
         if r.clicked() {
@@ -319,103 +387,96 @@ impl LinuxTmApp {
     }
 
     fn header(&mut self, ui: &mut egui::Ui, snap: &Snapshot, out: &mut PageOut) {
-        egui::Panel::top("header").frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(egui::Margin { left: 16, right: 12, top: 10, bottom: 6 })).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(self.page.title()).size(20.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let searchable = !matches!(self.page, Page::Performance | Page::Settings);
-                    ui.add_enabled_ui(searchable, |ui| {
-                        let hint = match self.page {
-                            Page::Services => "Search services",
-                            Page::Startup => "Search startup apps",
-                            Page::Users => "Search users",
-                            Page::AppHistory => "Search apps",
-                            _ => "Type a name, publisher or PID to search",
-                        };
-                        ui.add(egui::TextEdit::singleline(&mut self.search).id(egui::Id::unique("linuxtm-search")).hint_text(format!("🔍 {hint}")).desired_width(320.0));
-                    });
-                });
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui.button("▶ Run new task").on_hover_text("Ctrl+N").clicked() {
-                    out.dialogs.push(Dialog::RunTask { cmd: String::new(), admin: false });
-                }
-                let proc_page = matches!(self.page, Page::Processes | Page::Details | Page::Users);
-                if proc_page {
-                    let sel = self.selected.and_then(|pid| snap.proc(pid));
-                    if ui.add_enabled(sel.is_some(), egui::Button::new("✖ End task")).on_hover_text("Delete").clicked() {
-                        self.end_selected(snap, out);
-                    }
-                    if let Some(p) = sel {
-                        let on = p.efficiency;
-                        if ui.add(egui::Button::selectable(on, "🍃 Efficiency mode")).on_hover_text("Lowest CPU priority (nice 19, idle scheduling)").clicked() {
-                            out.actions.push(Action::Efficiency { pid: p.pid(), on: !on });
-                        }
-                    } else {
-                        ui.add_enabled(false, egui::Button::new("🍃 Efficiency mode"));
-                    }
-                }
-                if self.page != Page::Settings {
-                    ui.separator();
-                }
-                match self.page {
-                    Page::Processes => processes::toolbar(ui, &mut self.processes, &mut self.settings, out),
-                    Page::Performance => performance::toolbar(ui, &mut self.perf, out),
-                    Page::Services => services::toolbar(ui, &mut self.services, out),
-                    Page::Startup => startup::toolbar(ui, &mut self.startup, out),
-                    Page::AppHistory => app_history::toolbar(ui, &mut self.history, out),
-                    Page::Details => details::toolbar(ui, &mut self.details, &mut self.settings, out),
-                    Page::Users => users::toolbar(ui, &mut self.users, out),
-                    Page::Settings => {}
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.menu_button("View ⏷", |ui| {
-                        if ui.button("Refresh now   F5").clicked() {
-                            self.collector.refresh_now();
-                            ui.close();
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("Real-time update speed").small());
-                        for s in UpdateSpeed::ALL {
-                            if ui.radio_value(&mut self.settings.update_speed, s, s.label()).clicked() {
-                                out.settings_changed = true;
+        egui::Panel::top("header")
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(egui::Margin { left: 20, right: 14, top: 12, bottom: 8 }))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(self.page.title()).size(19.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Right-to-left: overflow menu first, then page actions, then the common commands.
+                        ui.menu_button(RichText::new("•••").size(11.0), |ui| self.overflow_menu(ui, out));
+                        let proc_page = matches!(self.page, Page::Processes | Page::Details | Page::Users);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add_space((ui.available_width() - self.cmd_width).max(0.0));
+                            let start = ui.cursor().left();
+                            if self.page != Page::Settings && ui.button("➕ Run new task").on_hover_text("Ctrl+N").clicked() {
+                                out.dialogs.push(Dialog::RunTask { cmd: String::new(), admin: false });
                             }
-                        }
+                            if proc_page {
+                                let sel = self.selected.and_then(|pid| snap.proc(pid));
+                                if ui.add_enabled(sel.is_some(), egui::Button::new("✖ End task")).on_hover_text("Delete or Alt+E").clicked() {
+                                    self.end_selected(snap, out);
+                                }
+                                let on = sel.map(|p| p.efficiency).unwrap_or(false);
+                                let label = RichText::new("🍃 Efficiency mode").color(if on { theme::LEAF } else { ui.visuals().text_color() });
+                                if ui
+                                    .add_enabled(sel.is_some(), egui::Button::selectable(on, label))
+                                    .on_hover_text("Lower this process's priority so it uses less power (nice 19, idle scheduling)")
+                                    .clicked()
+                                {
+                                    if let Some(p) = sel {
+                                        out.actions.push(Action::Efficiency { pid: p.pid(), on: !on });
+                                    }
+                                }
+                            }
+                            match self.page {
+                                Page::Processes => processes::toolbar(ui, &mut self.processes, &mut self.settings, out),
+                                Page::Performance => performance::toolbar(ui, &mut self.perf, out),
+                                Page::Services => services::toolbar(ui, &mut self.services, out),
+                                Page::Startup => startup::toolbar(ui, &mut self.startup, out),
+                                Page::AppHistory => app_history::toolbar(ui, &mut self.history, out),
+                                Page::Details => details::toolbar(ui, &mut self.details, &mut self.settings, out),
+                                Page::Users => users::toolbar(ui, &mut self.users, out),
+                                Page::Settings => {}
+                            }
+                            self.cmd_width = ui.cursor().left() - start;
+                        });
                     });
                 });
             });
-        });
     }
 
-    fn status_bar(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        egui::Panel::bottom("status").frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(egui::Margin::symmetric(14, 4))).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let small = |s: String| RichText::new(s).small();
-                ui.label(small(format!("Processes: {}", snap.cpu.processes)));
-                ui.separator();
-                ui.label(small(format!("CPU usage: {:.0}%", snap.cpu.total.last())));
-                ui.separator();
-                ui.label(small(format!("Physical memory: {:.0}%", snap.mem.used.last())));
-                if self.settings.update_speed == UpdateSpeed::Paused {
-                    ui.separator();
-                    ui.label(small("Updates paused".into()).color(theme::SECONDARY));
+    fn overflow_menu(&mut self, ui: &mut egui::Ui, out: &mut PageOut) {
+        if ui.button("Refresh now        F5").clicked() {
+            self.collector.refresh_now();
+            ui.close();
+        }
+        ui.menu_button("Real-time update speed", |ui| {
+            for s in UpdateSpeed::ALL {
+                if ui.radio_value(&mut self.settings.update_speed, s, s.label()).clicked() {
+                    out.settings_changed = true;
+                    ui.close();
                 }
-                self.toasts.retain(|t| t.1.elapsed() < Duration::from_secs(4));
-                if let Some((t, _, _)) = self.toasts.last() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("✔ {t}")).small().color(theme::ACCENT));
-                    });
-                    ui.ctx().request_repaint_after(Duration::from_millis(500));
-                }
+            }
+        });
+        ui.separator();
+        if ui.checkbox(&mut self.settings.always_on_top, "Always on top").changed() {
+            out.settings_changed = true;
+        }
+        if ui.button("Fewer details").clicked() {
+            self.settings.compact = true;
+            out.settings_changed = true;
+            ui.close();
+        }
+    }
+
+    fn toasts(&mut self, ctx: &egui::Context) {
+        self.toasts.retain(|t| t.1.elapsed() < Duration::from_secs(4));
+        let Some((t, _, _)) = self.toasts.last() else { return };
+        let t = t.clone();
+        egui::Area::new(egui::Id::unique("linuxtm-toast")).anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0)).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.label(RichText::new(format!("✔ {t}")));
             });
         });
+        ctx.request_repaint_after(Duration::from_millis(500));
     }
 
     fn compact(&mut self, ui: &mut egui::Ui, snap: &Snapshot, out: &mut PageOut) {
         egui::Panel::bottom("compact-bottom").frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.link("⌄ More details").clicked() {
+                if ui.link("⏷ More details").clicked() {
                     self.settings.compact = false;
                     out.settings_changed = true;
                 }
@@ -423,13 +484,13 @@ impl LinuxTmApp {
                     let sel = self.selected.and_then(|p| snap.proc(p));
                     if ui.add_enabled(sel.is_some(), egui::Button::new("End task")).clicked() {
                         if let Some(p) = sel {
-                            out.end_task(&self.settings, &snap.name_of(p.pid()), Action::EndTree { pid: p.pid(), starttime: p.sample.starttime });
+                            out.actions.push(Action::EndTree { pid: p.pid(), starttime: p.sample.starttime });
                         }
                     }
                 });
             });
         });
-        egui::CentralPanel::default_margins().show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(12)).show(ui, |ui| {
             processes::compact_list(ui, snap, &mut self.selected, out);
         });
     }
@@ -463,15 +524,22 @@ impl eframe::App for LinuxTmApp {
         }
 
         let mut out = PageOut::default();
+        let modal = !self.dialogs.is_empty();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("linuxtm-modal"), modal));
         self.shortcuts(&ctx, &snap, &mut out);
 
         if self.settings.compact {
             self.compact(ui, &snap, &mut out);
         } else {
+            if self.page == Page::Performance && self.perf.summary {
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(8)).show(ui, |ui| {
+                    performance::summary(ui, &mut self.perf, &snap, &self.settings);
+                });
+            } else {
+            self.title_strip(ui);
             self.nav(ui);
             self.header(ui, &snap, &mut out);
-            self.status_bar(ui, &snap);
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(egui::Margin { left: 12, right: 8, top: 4, bottom: 4 })).show(ui, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(egui::Margin { left: 16, right: 10, top: 0, bottom: 6 })).show(ui, |ui| {
                 if snap.seq == 0 {
                     ui.centered_and_justified(|ui| ui.spinner());
                     return;
@@ -488,7 +556,9 @@ impl eframe::App for LinuxTmApp {
                     Page::Settings => settings_page::show(ui, &mut self.settings, &mut out),
                 }
             });
+            }
         }
+        self.toasts(&ctx);
 
         let mut more = PageOut::default();
         dialogs::show(&ctx, &mut self.dialogs, &snap, &mut more);
@@ -505,6 +575,11 @@ impl eframe::App for LinuxTmApp {
         let _ = self.history.save(&crate::app_history::default_path());
         self.save_settings();
     }
+}
+
+/// True while a dialog is open, so pages ignore keys meant for the dialog.
+pub fn keys_free(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.focused().is_none()) && !ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("linuxtm-modal")).unwrap_or(false))
 }
 
 pub fn muted(ui: &egui::Ui) -> Color32 {

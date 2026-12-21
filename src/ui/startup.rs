@@ -114,7 +114,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, q: &str, out: &mut PageOut) {
             for c in &cols {
                 row.col(|ui| match c.id {
                     "name" => {
-                        theme::initial_badge(ui, &it.name, 16.0);
+                        theme::app_icon(ui, it.icon.as_deref(), &it.name, 16.0);
                         ui.add(egui::Label::new(&it.name).truncate());
                     }
                     "publisher" => table::cell_text(ui, false, it.publisher.clone().unwrap_or_default()),

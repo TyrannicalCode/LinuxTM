@@ -1,16 +1,29 @@
-//! LinuxTM palette and visuals. Original colours: teal accent, violet kernel time, orange secondary.
+//! Visual style modelled on the layout of a modern desktop task manager: light/dark themes,
+//! blue accent, per-device graph colours and a yellow→orange heat map. Colours are LinuxTM's own values.
 
 use crate::settings::Theme;
 use egui::{Color32, CornerRadius, Stroke};
+use std::path::Path;
 
-pub const ACCENT: Color32 = Color32::from_rgb(0x2B, 0xB3, 0xA3);
-pub const KERNEL: Color32 = Color32::from_rgb(0x7A, 0x5C, 0xFA);
-pub const SECONDARY: Color32 = Color32::from_rgb(0xF2, 0x8C, 0x28);
-pub const MEMORY: Color32 = Color32::from_rgb(0xC0, 0x5C, 0xE0);
-pub const DISK: Color32 = Color32::from_rgb(0x4C, 0xAF, 0x50);
-pub const NET: Color32 = Color32::from_rgb(0xE0, 0x6C, 0x75);
-pub const GPU: Color32 = Color32::from_rgb(0x3D, 0x8B, 0xFD);
-pub const WARN: Color32 = Color32::from_rgb(0xE5, 0x48, 0x4D);
+pub const ACCENT: Color32 = Color32::from_rgb(0x1A, 0x6F, 0xC9);
+pub const ACCENT_DARK: Color32 = Color32::from_rgb(0x62, 0xB6, 0xF0);
+pub const CPU: Color32 = Color32::from_rgb(0x1C, 0x82, 0xC4);
+pub const KERNEL: Color32 = Color32::from_rgb(0x0C, 0x4F, 0x80);
+pub const MEMORY: Color32 = Color32::from_rgb(0x92, 0x2C, 0xB2);
+pub const DISK: Color32 = Color32::from_rgb(0x56, 0xA0, 0x1E);
+pub const NET: Color32 = Color32::from_rgb(0xB0, 0x60, 0x14);
+pub const GPU: Color32 = Color32::from_rgb(0x1C, 0x82, 0xC4);
+pub const SECONDARY: Color32 = Color32::from_rgb(0xB0, 0x60, 0x14);
+pub const WARN: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
+pub const LEAF: Color32 = Color32::from_rgb(0x2E, 0x9E, 0x45);
+
+pub fn accent(dark: bool) -> Color32 {
+    if dark {
+        ACCENT_DARK
+    } else {
+        ACCENT
+    }
+}
 
 pub fn apply(ctx: &egui::Context, theme: Theme) {
     ctx.set_theme(match theme {
@@ -22,55 +35,71 @@ pub fn apply(ctx: &egui::Context, theme: Theme) {
         ctx.style_mut_of(t, |s| {
             let dark = t == egui::Theme::Dark;
             let v = &mut s.visuals;
-            v.selection.bg_fill = if dark { Color32::from_rgb(0x1E, 0x5F, 0x58) } else { Color32::from_rgb(0xC9, 0xEE, 0xE9) };
-            v.selection.stroke = Stroke::new(1.0, if dark { Color32::WHITE } else { Color32::from_rgb(0x0B, 0x3D, 0x37) });
-            v.hyperlink_color = ACCENT;
-            v.window_corner_radius = CornerRadius::same(10);
+            let text = if dark { Color32::from_rgb(0xF2, 0xF2, 0xF2) } else { Color32::from_rgb(0x1B, 0x1B, 0x1B) };
+            v.override_text_color = Some(text);
+            v.selection.bg_fill = if dark { Color32::from_rgb(0x2D, 0x3E, 0x52) } else { Color32::from_rgb(0xCC, 0xE4, 0xF7) };
+            v.selection.stroke = Stroke::new(1.0, text);
+            v.hyperlink_color = accent(dark);
+            v.window_corner_radius = CornerRadius::same(8);
             v.menu_corner_radius = CornerRadius::same(8);
-            v.widgets.noninteractive.corner_radius = CornerRadius::same(6);
-            v.widgets.inactive.corner_radius = CornerRadius::same(6);
-            v.widgets.hovered.corner_radius = CornerRadius::same(6);
-            v.widgets.active.corner_radius = CornerRadius::same(6);
-            v.panel_fill = if dark { Color32::from_rgb(0x1C, 0x1F, 0x24) } else { Color32::from_rgb(0xF7, 0xF8, 0xFA) };
-            v.window_fill = if dark { Color32::from_rgb(0x24, 0x28, 0x2E) } else { Color32::WHITE };
-            v.extreme_bg_color = if dark { Color32::from_rgb(0x16, 0x18, 0x1C) } else { Color32::WHITE };
-            v.faint_bg_color = if dark { Color32::from_rgb(0x22, 0x25, 0x2B) } else { Color32::from_rgb(0xF1, 0xF3, 0xF5) };
+            for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+                w.corner_radius = CornerRadius::same(4);
+            }
+            v.widgets.noninteractive.fg_stroke.color = text;
+            v.widgets.inactive.fg_stroke.color = text;
+            v.widgets.inactive.weak_bg_fill = if dark { Color32::from_rgb(0x2D, 0x2D, 0x2D) } else { Color32::from_rgb(0xFB, 0xFB, 0xFB) };
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0, if dark { Color32::from_rgb(0x3A, 0x3A, 0x3A) } else { Color32::from_rgb(0xE0, 0xE0, 0xE0) });
+            v.widgets.hovered.weak_bg_fill = if dark { Color32::from_rgb(0x38, 0x38, 0x38) } else { Color32::from_rgb(0xF0, 0xF0, 0xF0) };
+            v.panel_fill = if dark { Color32::from_rgb(0x20, 0x20, 0x20) } else { Color32::from_rgb(0xFF, 0xFF, 0xFF) };
+            v.window_fill = if dark { Color32::from_rgb(0x2B, 0x2B, 0x2B) } else { Color32::from_rgb(0xF9, 0xF9, 0xF9) };
+            v.extreme_bg_color = if dark { Color32::from_rgb(0x1A, 0x1A, 0x1A) } else { Color32::WHITE };
+            v.faint_bg_color = if dark { Color32::from_rgb(0x27, 0x27, 0x27) } else { Color32::from_rgb(0xF7, 0xF7, 0xF7) };
+            v.window_stroke = Stroke::new(1.0, if dark { Color32::from_rgb(0x40, 0x40, 0x40) } else { Color32::from_rgb(0xDD, 0xDD, 0xDD) });
             s.spacing.item_spacing = egui::vec2(8.0, 4.0);
-            s.spacing.button_padding = egui::vec2(10.0, 4.0);
+            s.spacing.button_padding = egui::vec2(10.0, 5.0);
+            s.spacing.menu_margin = egui::Margin::same(6);
         });
     }
 }
 
+/// Navigation pane / title strip background (slightly darker than content).
 pub fn nav_fill(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(0x15, 0x17, 0x1B)
+        Color32::from_rgb(0x1A, 0x1A, 0x1A)
     } else {
-        Color32::from_rgb(0xEC, 0xEF, 0xF2)
+        Color32::from_rgb(0xF3, 0xF3, 0xF3)
     }
 }
 
-/// Background for a numeric cell, stronger as the value approaches its share of capacity.
+/// Heat map: pale yellow at low use to orange at high use.
 pub fn heat(frac: f32, dark: bool) -> Color32 {
     let f = frac.clamp(0.0, 1.0);
-    if f <= 0.0 {
-        return Color32::TRANSPARENT;
-    }
-    // Light: pale teal → saturated amber at high load. Dark: deep teal → amber.
-    let lo = if dark { (0x1F, 0x4A, 0x46) } else { (0xDF, 0xF5, 0xF2) };
-    let hi = if dark { (0x8A, 0x4B, 0x12) } else { (0xFF, 0xC0, 0x7A) };
-    let t = f.powf(0.7);
+    let (lo, hi) = if dark { ((0x3A, 0x33, 0x1C), (0x9C, 0x52, 0x10)) } else { ((0xFF, 0xF4, 0xC4), (0xFF, 0xA8, 0x3E)) };
+    let t = f.powf(0.8);
     let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t) as u8;
-    let alpha = (60.0 + 195.0 * f.powf(0.5)).min(255.0) as u8;
-    Color32::from_rgba_unmultiplied(mix(lo.0, hi.0), mix(lo.1, hi.1), mix(lo.2, hi.2), alpha)
+    if f <= 0.0 && !dark {
+        return Color32::from_rgb(lo.0, lo.1, lo.2);
+    }
+    Color32::from_rgb(mix(lo.0, hi.0), mix(lo.1, hi.1), mix(lo.2, hi.2))
 }
 
-/// Small rounded badge with the first letter of a name, used in place of app icons.
+/// The icon for an app or process: its theme icon when known, else a letter badge.
+pub fn app_icon(ui: &mut egui::Ui, icon: Option<&Path>, name: &str, size: f32) {
+    if let Some(p) = icon {
+        let uri = format!("file://{}", p.display());
+        ui.add(egui::Image::new(uri).fit_to_exact_size(egui::vec2(size, size)));
+        return;
+    }
+    initial_badge(ui, name, size);
+}
+
+/// Small rounded badge with the first letter of a name.
 pub fn initial_badge(ui: &mut egui::Ui, name: &str, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     let h = name.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
     let hue = (h % 360) as f32 / 360.0;
-    let col: Color32 = egui::ecolor::Hsva::new(hue, 0.45, 0.75, 1.0).into();
-    ui.painter().rect_filled(rect, CornerRadius::same(4), col);
+    let col: Color32 = egui::ecolor::Hsva::new(hue, 0.45, 0.72, 1.0).into();
+    ui.painter().rect_filled(rect, CornerRadius::same(3), col);
     let ch = name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_uppercase().to_string();
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, ch, egui::FontId::proportional(size * 0.62), Color32::WHITE);
 }
@@ -80,8 +109,9 @@ mod tests {
     use super::*;
     #[test]
     fn heat_ramp() {
-        assert_eq!(heat(0.0, false).a(), 0);
-        assert!(heat(1.0, false).a() >= 200);
-        assert!(heat(1.0, true).a() >= 200);
+        let lo = heat(0.0, false);
+        let hi = heat(1.0, false);
+        assert_eq!((lo.r(), lo.g(), lo.b()), (0xFF, 0xF4, 0xC4));
+        assert!(hi.g() < lo.g() && hi.b() < lo.b());
     }
 }

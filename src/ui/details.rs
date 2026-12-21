@@ -135,24 +135,24 @@ pub fn process_menu(ui: &mut egui::Ui, p: &ProcessInfo, snap: &Snapshot, setting
     let pid = p.pid();
     let st = p.sample.starttime;
     let name = p.sample.info.name.clone();
-    if ui.button("End task").clicked() {
+    let item = |ui: &mut egui::Ui, label: &str| {
+        let c = ui.button(label).clicked();
+        if c {
+            ui.close();
+        }
+        c
+    };
+    if item(ui, "End task") {
         out.end_task(settings, &name, Action::EndTask { pid, starttime: st });
-        ui.close();
     }
-    if ui.button("End process tree").clicked() {
+    if item(ui, "End process tree") {
         out.end_task(settings, &name, Action::EndTree { pid, starttime: st });
-        ui.close();
-    }
-    if ui.button("Kill (force end now)").on_hover_text("Sends SIGKILL; the process cannot clean up").clicked() {
-        out.end_task(settings, &name, Action::Kill { pid });
-        ui.close();
-    }
-    let on = p.efficiency;
-    if ui.button(if on { "Turn off efficiency mode" } else { "Efficiency mode" }).clicked() {
-        out.actions.push(Action::Efficiency { pid, on: !on });
-        ui.close();
     }
     ui.separator();
+    if ui.add(egui::Button::new("Efficiency mode").selected(p.efficiency)).clicked() {
+        out.actions.push(Action::Efficiency { pid, on: !p.efficiency });
+        ui.close();
+    }
     ui.menu_button("Set priority", |ui| {
         let cur = Priority::from_nice(p.sample.nice, p.sample.policy);
         for pr in Priority::ALL {
@@ -162,50 +162,70 @@ pub fn process_menu(ui: &mut egui::Ui, p: &ProcessInfo, snap: &Snapshot, setting
             }
         }
     });
-    if ui.button("Set affinity").clicked() {
+    if item(ui, "Set affinity") {
         let n = snap.cpu.per_core.len().max(1);
         let mut mask = crate::parse::proc::affinity_from_list(&p.sample.mem.cpus_allowed_list, n);
         if !mask.iter().any(|b| *b) {
             mask = vec![true; n];
         }
         out.dialogs.push(super::dialogs::Dialog::Affinity { pid, name: name.clone(), mask });
-        ui.close();
-    }
-    if p.sample.state == 'T' {
-        if ui.button("Resume process").clicked() {
-            out.actions.push(Action::Resume { pid });
-            ui.close();
-        }
-    } else if ui.button("Suspend process").clicked() {
-        out.actions.push(Action::Suspend { pid });
-        ui.close();
     }
     ui.separator();
-    if ui.button("Create memory dump file").clicked() {
-        out.actions.push(Action::Dump { pid, name: name.clone() });
-        ui.close();
+    if item(ui, "Analyze wait chain") {
+        out.dialogs.push(wait_chain(snap, pid));
     }
+    if p.sample.state == 'T' {
+        if item(ui, "Resume process") {
+            out.actions.push(Action::Resume { pid });
+        }
+    } else if item(ui, "Suspend process") {
+        out.actions.push(Action::Suspend { pid });
+    }
+    if item(ui, "Kill (force end now)") {
+        out.end_task(settings, &name, Action::Kill { pid });
+    }
+    if item(ui, "Create memory dump file") {
+        out.actions.push(Action::Dump { pid, name: name.clone() });
+    }
+    ui.separator();
     if let Some(exe) = p.sample.info.exe.clone() {
-        if ui.button("Open file location").clicked() {
+        if item(ui, "Open file location") {
             out.actions.push(Action::OpenLocation(exe));
-            ui.close();
         }
     }
-    if ui.button("Search online").clicked() {
+    if item(ui, "Search online") {
         out.actions.push(Action::SearchOnline(format!("{name} linux process")));
-        ui.close();
     }
-    if ui.button("Properties").clicked() {
+    if item(ui, "Properties") {
         out.dialogs.push(super::dialogs::properties(snap, pid));
-        ui.close();
     }
     if let Some(unit) = p.sample.info.cgroup_unit.clone().filter(|u| u.ends_with(".service")) {
-        if ui.button("Go to service(s)").clicked() {
+        if item(ui, "Go to service(s)") {
             let user = p.sample.info.cgroup_path.as_deref().map(|c| c.contains("/user@")).unwrap_or(false);
             out.select_service = Some((unit, user));
-            ui.close();
         }
     }
+}
+
+/// What each thread of a process is waiting on (kernel wait channel), like a wait-chain view.
+fn wait_chain(snap: &Snapshot, pid: i32) -> super::dialogs::Dialog {
+    let mut lines = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+        let mut tids: Vec<i32> = rd.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
+        tids.sort();
+        for tid in tids.into_iter().take(200) {
+            let base = format!("/proc/{pid}/task/{tid}");
+            let comm = std::fs::read_to_string(format!("{base}/comm")).unwrap_or_default().trim().to_string();
+            let stat = std::fs::read_to_string(format!("{base}/stat")).ok().and_then(|s| crate::parse::proc::parse_pid_stat(&s));
+            let state = stat.map(|s| status_text(s.state)).unwrap_or("?");
+            let wchan = std::fs::read_to_string(format!("{base}/wchan")).ok().filter(|w| !w.is_empty() && w != "0").unwrap_or_else(|| "—".into());
+            lines.push(format!("Thread {tid} ({comm})\t{state}, waiting in {wchan}"));
+        }
+    }
+    if lines.is_empty() {
+        lines.push("Threads\tNot readable (the process belongs to another user or has exited)".into());
+    }
+    super::dialogs::Dialog::Text { title: format!("Analyze wait chain: {}", snap.name_of(pid)), body: lines.join("\n") }
 }
 
 pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut Settings, q: &str, selected: &mut Option<i32>, out: &mut PageOut) {
@@ -230,11 +250,31 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
         st.sort.apply(o).then(a.pid().cmp(&b.pid()))
     });
     let cols = table::visible(COLUMNS, &settings.details_columns);
+    if super::keys_free(ui.ctx()) {
+        let (up, down, enter) = ui.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::Enter)));
+        let cur = rows.iter().position(|p| Some(p.pid()) == *selected);
+        let next = if down {
+            Some(cur.map(|c| (c + 1).min(rows.len().saturating_sub(1))).unwrap_or(0))
+        } else if up {
+            Some(cur.map(|c| c.saturating_sub(1)).unwrap_or(0))
+        } else {
+            None
+        };
+        if let Some(p) = next.and_then(|n| rows.get(n)) {
+            *selected = Some(p.pid());
+            st.scroll_to_selected = true;
+        }
+        if enter {
+            if let Some(pid) = *selected {
+                out.dialogs.push(super::dialogs::properties(snap, pid));
+            }
+        }
+    }
     let mut tb = TableBuilder::new(ui).id_salt("details").striped(true).resizable(true).sense(egui::Sense::click()).cell_layout(egui::Layout::left_to_right(egui::Align::Center));
     if st.scroll_to_selected {
         st.scroll_to_selected = false;
         if let Some(i) = rows.iter().position(|p| Some(p.pid()) == *selected) {
-            tb = tb.scroll_to_row(i, Some(egui::Align::Center));
+            tb = tb.scroll_to_row(i, None);
         }
     }
     for (i, c) in cols.iter().enumerate() {
@@ -255,7 +295,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
             for c in &cols {
                 row.col(|ui| {
                     if c.id == "name" {
-                        theme::initial_badge(ui, &p.sample.info.name, 14.0);
+                        theme::app_icon(ui, snap.icons.get(&p.pid()).map(|x| x.as_path()), &p.sample.info.name, 16.0);
                     }
                     if c.id == "cpu" {
                         table::heat_bg(ui, p.cpu_pct / 50.0);

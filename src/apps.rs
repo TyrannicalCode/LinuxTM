@@ -216,6 +216,20 @@ impl Classifier {
         }
     }
 
+    /// Icon file for a process: its desktop entry's icon, else a generic one for its kind.
+    pub fn icon(&self, p: &ProcSample, kind: ProcKind) -> Option<std::path::PathBuf> {
+        if let Some(i) = self.entry(p).and_then(|e| e.icon.clone()) {
+            if let Some(f) = crate::icons::resolve(&i) {
+                return Some(f);
+            }
+        }
+        if let Some(f) = crate::icons::resolve(&p.info.name.to_lowercase()) {
+            return Some(f);
+        }
+        let generic = if kind == ProcKind::System { ["preferences-system", "applications-system", "system-run"] } else { ["application-x-executable", "utilities-terminal", "system-run"] };
+        generic.iter().find_map(|g| crate::icons::resolve(g))
+    }
+
     pub fn description(&self, p: &ProcSample) -> Option<String> {
         self.entry(p).map(|e| e.comment.clone().unwrap_or_else(|| e.name.clone()))
     }

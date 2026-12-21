@@ -51,6 +51,7 @@ pub struct StartupItem {
     pub command: String,
     pub comment: Option<String>,
     pub file: Option<PathBuf>,
+    pub icon: Option<PathBuf>,
 }
 
 impl StartupItem {
@@ -151,6 +152,7 @@ pub fn load_autostart(user_dir: &Path, system_dirs: &[PathBuf], current_desktop:
             source: StartupSource::Autostart { id: id.clone(), system_path: sys, user_path: user },
             command: e.exec.clone(),
             comment: e.comment.clone(),
+            icon: e.icon.as_deref().and_then(crate::icons::resolve),
             file,
         });
     }
@@ -200,6 +202,7 @@ pub fn load_startup() -> (Vec<StartupItem>, Option<Duration>) {
                 source: StartupSource::UserUnit(unit),
                 command,
                 comment: None,
+                icon: ["system-run", "application-x-executable"].iter().find_map(|n| crate::icons::resolve(n)),
                 file: fragment,
             });
         }

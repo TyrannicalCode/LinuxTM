@@ -82,7 +82,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, h: &AppHistory, q: &str) {
             for c in &cols {
                 row.col(|ui| match c.id {
                     "name" => {
-                        theme::initial_badge(ui, name, 16.0);
+                        theme::app_icon(ui, crate::icons::resolve(&name.to_lowercase()).as_deref(), name, 16.0);
                         ui.add(egui::Label::new(name.as_str()).truncate());
                     }
                     "cpu" => {

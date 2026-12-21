@@ -112,7 +112,12 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
                         if ui.add(egui::Button::new(arrow).frame(false).small()).clicked() && !st.expanded.remove(&u.uid) {
                             st.expanded.insert(u.uid);
                         }
-                        ui.label(RichText::new("👤").color(theme::ACCENT));
+                        match ["avatar-default", "user-info", "system-users"].iter().find_map(|n| crate::icons::resolve(n)) {
+                            Some(p) => theme::app_icon(ui, Some(&p), &u.name, 18.0),
+                            None => {
+                                ui.label(RichText::new("👤").color(theme::accent(ui.visuals().dark_mode)));
+                            }
+                        }
                         ui.label(RichText::new(format!("{} ({})", u.name, u.pids.len())).strong());
                     });
                     row.col(|ui| {
@@ -176,7 +181,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
                     row.set_selected(*selected == Some(pid));
                     row.col(|ui| {
                         ui.add_space(40.0);
-                        theme::initial_badge(ui, &p.sample.info.name, 14.0);
+                        theme::app_icon(ui, snap.icons.get(&pid).map(|x| x.as_path()), &p.sample.info.name, 16.0);
                         ui.add(egui::Label::new(snap.name_of(pid)).truncate());
                     });
                     row.col(|ui| {

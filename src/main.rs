@@ -4,6 +4,7 @@ mod actions;
 mod app_history;
 mod apps;
 mod collect;
+mod icons;
 mod parse;
 mod services;
 mod settings;

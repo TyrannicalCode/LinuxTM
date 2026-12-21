@@ -30,6 +30,7 @@ pub struct Snapshot {
     pub kinds: HashMap<i32, ProcKind>,
     pub display: HashMap<i32, String>,
     pub descriptions: HashMap<i32, String>,
+    pub icons: HashMap<i32, std::path::PathBuf>,
     pub windows: HashMap<i32, Vec<String>>,
     pub have_windows: bool,
     pub cpu: CpuState,
@@ -222,9 +223,13 @@ impl Collector {
         let mut kinds = HashMap::with_capacity(processes.len());
         let mut display = HashMap::new();
         let mut descriptions = HashMap::new();
+        let mut icons = HashMap::new();
         for p in &processes {
             let k = self.classifier.classify(&p.sample, &windows, have_windows, self_uid);
             kinds.insert(p.pid(), k);
+            if let Some(i) = self.classifier.icon(&p.sample, if p.sample.info.kernel_thread { ProcKind::System } else { k }) {
+                icons.insert(p.pid(), i);
+            }
             if !p.sample.info.kernel_thread {
                 let dn = self.classifier.display_name(&p.sample);
                 if dn != p.sample.info.name {
@@ -243,6 +248,7 @@ impl Collector {
             kinds,
             display,
             descriptions,
+            icons,
             windows,
             have_windows,
             cpu: self.cpu.clone(),

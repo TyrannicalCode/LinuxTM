@@ -44,7 +44,7 @@ pub fn show(ui: &mut egui::Ui, s: &mut Settings, out: &mut PageOut) {
             ui.checkbox(&mut s.compact, "Compact mode (show only apps and End task)");
         });
         section(ui, "Other options", |ui| {
-            ui.checkbox(&mut s.confirm_end_task, "Ask before ending a process");
+            ui.checkbox(&mut s.confirm_end_task, "Ask before ending a process from Details or Users (End task on Processes acts at once)");
             ui.checkbox(&mut s.group_by_type, "Group processes by type");
             ui.checkbox(&mut s.show_kernel_times, "Show kernel times on CPU graphs");
             ui.checkbox(&mut s.values_as_percent, "Show memory as a percentage");
@@ -54,9 +54,12 @@ pub fn show(ui: &mut egui::Ui, s: &mut Settings, out: &mut PageOut) {
                 for (k, v) in [
                     ("Ctrl+F", "Search"),
                     ("Ctrl+N", "Run new task"),
-                    ("Delete", "End the selected task"),
+                    ("Delete / Alt+E", "End the selected task"),
+                    ("Ctrl+Tab", "Next page (Ctrl+Shift+Tab: previous)"),
+                    ("↑ / ↓", "Move the selection"),
+                    ("Enter", "Switch to (Processes) / Properties (Details)"),
                     ("F5", "Refresh now"),
-                    ("Esc", "Clear search"),
+                    ("Esc", "Clear search / leave graph summary view"),
                 ] {
                     ui.label(RichText::new(k).monospace());
                     ui.label(v);
@@ -70,7 +73,7 @@ pub fn show(ui: &mut egui::Ui, s: &mut Settings, out: &mut PageOut) {
             );
         });
         section(ui, "About", |ui| {
-            ui.label(RichText::new(format!("LinuxTM {}", env!("CARGO_PKG_VERSION"))).color(theme::ACCENT).strong());
+            ui.label(RichText::new(format!("LinuxTM {}", env!("CARGO_PKG_VERSION"))).color(theme::accent(ui.visuals().dark_mode)).strong());
             ui.label("A task manager for Linux, written in Rust.");
         });
     });
