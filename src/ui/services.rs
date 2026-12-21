@@ -13,7 +13,7 @@ use std::time::Duration;
 
 const COLUMNS: &[ColumnDef] = &[
     col("name", "Name", 220.0, false),
-    col("pid", "PID", 70.0, true),
+    col("pid", "PID", 70.0, true).asc(),
     col("description", "Description", 320.0, false),
     col("status", "Status", 90.0, false),
     col("startup", "Startup type", 100.0, false),
@@ -176,9 +176,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, q: &str, out: &m
     let mut ids = st.cols.clone();
     tb.header(26.0, |mut h| {
         for c in &cols {
-            h.col(|ui| {
-                table::header_cell(ui, c, &mut st.sort, None, COLUMNS, &mut ids);
-            });
+            let _ = table::header_col(&mut h, c, &mut st.sort, None, COLUMNS, &mut ids);
         }
     })
     .body(|body| {

@@ -12,7 +12,7 @@ const COLUMNS: &[ColumnDef] = &[
     col("name", "Name", 240.0, false),
     col("publisher", "Publisher", 150.0, false),
     col("status", "Status", 90.0, false),
-    col("impact", "Startup impact", 110.0, false),
+    col("impact", "Startup impact", 110.0, false).desc(),
     col("source", "Source", 130.0, false),
     col("command", "Command", 300.0, false),
 ];
@@ -101,9 +101,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, q: &str, out: &mut PageOut) {
     let mut ids = st.cols.clone();
     tb.header(26.0, |mut h| {
         for c in &cols {
-            h.col(|ui| {
-                table::header_cell(ui, c, &mut st.sort, None, COLUMNS, &mut ids);
-            });
+            let _ = table::header_col(&mut h, c, &mut st.sort, None, COLUMNS, &mut ids);
         }
     })
     .body(|body| {

@@ -8,10 +8,25 @@ pub struct ColumnDef {
     pub title: &'static str,
     pub width: f32,
     pub numeric: bool,
+    /// First click sorts highest-first (usage columns).
+    pub desc_first: bool,
 }
 
 pub const fn col(id: &'static str, title: &'static str, width: f32, numeric: bool) -> ColumnDef {
-    ColumnDef { id, title, width, numeric }
+    ColumnDef { id, title, width, numeric, desc_first: numeric }
+}
+
+impl ColumnDef {
+    /// Sort highest-first on the first click even though the column is not numeric text.
+    pub const fn desc(mut self) -> ColumnDef {
+        self.desc_first = true;
+        self
+    }
+    /// Sort lowest-first on the first click (ids such as PID).
+    pub const fn asc(mut self) -> ColumnDef {
+        self.desc_first = false;
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,7 +44,7 @@ impl SortState {
             self.desc = !self.desc;
         } else {
             self.col = c.id;
-            self.desc = c.numeric;
+            self.desc = c.desc_first;
         }
     }
     pub fn apply(&self, o: std::cmp::Ordering) -> std::cmp::Ordering {
@@ -70,20 +85,30 @@ pub fn column_menu(ui: &mut Ui, all: &[ColumnDef], ids: &mut Vec<String>) -> boo
     changed
 }
 
-/// A header cell: title with optional total above, sort arrow, click to sort, right-click to choose columns.
-pub fn header_cell(ui: &mut Ui, c: &ColumnDef, sort: &mut SortState, total: Option<String>, all: &[ColumnDef], ids: &mut Vec<String>) -> bool {
-    let mut changed = false;
+/// Header cell contents: optional total above the title, with the sort arrow.
+pub fn header_label(ui: &mut Ui, c: &ColumnDef, sort: &SortState, total: Option<String>) {
     let arrow = if sort.col == c.id { if sort.desc { " ⏷" } else { " ⏶" } } else { "" };
     let layout = if c.numeric { egui::Layout::top_down(egui::Align::Max) } else { egui::Layout::top_down(egui::Align::Min) };
-    let resp = ui
-        .with_layout(layout, |ui| {
-            if let Some(t) = total {
-                ui.label(RichText::new(t).strong().size(15.0));
-            }
-            ui.label(RichText::new(format!("{}{}", c.title, arrow)).small())
-        })
-        .response
-        .interact(egui::Sense::click());
+    ui.with_layout(layout, |ui| {
+        if let Some(t) = total {
+            ui.add(egui::Label::new(RichText::new(t).strong().size(15.0)).selectable(false));
+        }
+        let mut title = RichText::new(format!("{}{}", c.title, arrow)).small();
+        if sort.col == c.id {
+            title = title.strong();
+        }
+        ui.add(egui::Label::new(title).selectable(false));
+    });
+}
+
+/// Handle a header cell's response (the one `TableRow::col` returns, which carries the table's
+/// click sense): left click sorts, right click opens the column chooser. Returns true when the
+/// visible columns changed.
+pub fn header_response(resp: &egui::Response, c: &ColumnDef, sort: &mut SortState, all: &[ColumnDef], ids: &mut Vec<String>) -> bool {
+    let mut changed = false;
+    if resp.hovered() {
+        resp.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     if resp.clicked() {
         sort.header_clicked(c);
     }
@@ -92,6 +117,12 @@ pub fn header_cell(ui: &mut Ui, c: &ColumnDef, sort: &mut SortState, total: Opti
         changed |= column_menu(ui, all, ids);
     });
     changed
+}
+
+/// Convenience for pages with a column chooser: draw and handle one header cell.
+pub fn header_col(h: &mut egui_extras::TableRow<'_, '_>, c: &ColumnDef, sort: &mut SortState, total: Option<String>, all: &[ColumnDef], ids: &mut Vec<String>) -> bool {
+    let (_, resp) = h.col(|ui| header_label(ui, c, sort, total));
+    header_response(&resp, c, sort, all, ids)
 }
 
 /// Cell text aligned for numeric columns.
@@ -128,5 +159,11 @@ mod tests {
         s.header_clicked(&b);
         assert_eq!(s.col, "cpu");
         assert!(s.desc);
+        s.header_clicked(&b);
+        assert!(!s.desc, "second click flips to lowest first");
+        let p = col("power", "Power usage", 100.0, false).desc();
+        s.header_clicked(&p);
+        assert_eq!(s.col, "power");
+        assert!(s.desc, "usage columns start highest first");
     }
 }

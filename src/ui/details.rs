@@ -12,14 +12,14 @@ use egui_extras::{Column, TableBuilder};
 
 pub const COLUMNS: &[ColumnDef] = &[
     col("name", "Name", 200.0, false),
-    col("pid", "PID", 70.0, true),
+    col("pid", "PID", 70.0, true).asc(),
     col("status", "Status", 100.0, false),
     col("user", "User name", 100.0, false),
     col("cpu", "CPU", 60.0, true),
     col("private", "Memory (private working set)", 150.0, true),
     col("arch", "Architecture", 90.0, false),
     col("description", "Description", 220.0, false),
-    col("ppid", "Parent PID", 80.0, true),
+    col("ppid", "Parent PID", 80.0, true).asc(),
     col("cputime", "CPU time", 90.0, true),
     col("gpu", "GPU", 60.0, true),
     col("cmdline", "Command line", 300.0, false),
@@ -283,9 +283,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
     let mut ids = settings.details_columns.clone();
     tb.header(26.0, |mut h| {
         for c in &cols {
-            h.col(|ui| {
-                table::header_cell(ui, c, &mut st.sort, None, COLUMNS, &mut ids);
-            });
+            let _ = table::header_col(&mut h, c, &mut st.sort, None, COLUMNS, &mut ids);
         }
     })
     .body(|body| {

@@ -16,7 +16,7 @@ pub const COLUMNS: &[ColumnDef] = &[
     col("name", "Name", 300.0, false),
     col("type", "Type", 90.0, false),
     col("status", "Status", 120.0, false),
-    col("pid", "PID", 70.0, true),
+    col("pid", "PID", 70.0, true).asc(),
     col("procname", "Process name", 130.0, false),
     col("cmdline", "Command line", 260.0, false),
     col("cpu", "CPU", 70.0, true),
@@ -24,8 +24,8 @@ pub const COLUMNS: &[ColumnDef] = &[
     col("disk", "Disk", 80.0, true),
     col("network", "Network", 80.0, true),
     col("gpu", "GPU", 60.0, true),
-    col("power", "Power usage", 100.0, false),
-    col("powertrend", "Power usage trend", 120.0, false),
+    col("power", "Power usage", 100.0, false).desc(),
+    col("powertrend", "Power usage trend", 120.0, false).desc(),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -471,9 +471,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
     let mut col_ids = settings.processes_columns.clone();
     tb.header(40.0, |mut h| {
         for c in &cols {
-            h.col(|ui| {
-                changed_cols |= table::header_cell(ui, c, &mut st.sort, totals.get(c.id).cloned(), COLUMNS, &mut col_ids);
-            });
+            changed_cols |= table::header_col(&mut h, c, &mut st.sort, totals.get(c.id).cloned(), COLUMNS, &mut col_ids);
         }
     })
     .body(|body| {

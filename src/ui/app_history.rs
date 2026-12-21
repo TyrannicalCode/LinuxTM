@@ -71,9 +71,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, h: &AppHistory, q: &str) {
     let mut ids = st.cols.clone();
     tb.header(26.0, |mut hr| {
         for c in &cols {
-            hr.col(|ui| {
-                table::header_cell(ui, c, &mut st.sort, None, COLUMNS, &mut ids);
-            });
+            let _ = table::header_col(&mut hr, c, &mut st.sort, None, COLUMNS, &mut ids);
         }
     })
     .body(|body| {
