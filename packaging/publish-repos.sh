@@ -1,10 +1,10 @@
 #!/bin/sh
 # Add the packages in DIST to the signed apt, dnf/zypper and pacman repositories in SITE,
-# the checked-out GitHub Pages branch of the public packages repo.
+# a checkout of the gh-pages branch that GitHub Pages serves.
 #
 #   packaging/publish-repos.sh DIST SITE BASE_URL
 #
-# BASE_URL is where SITE is served, e.g. https://owner.github.io/linuxtm-packages
+# BASE_URL is where SITE is served, e.g. https://tyrannicalcode.github.io/LinuxTM
 # Signs with the default secret key in gpg (the release workflow imports it from a secret);
 # set GPG_KEY to pick another, and RELEASES_URL to link the download page.
 # Needs apt-ftparchive (apt-utils), createrepo_c, and repo-add

@@ -10,7 +10,7 @@ Linux data sources, with its own look.
 
 Each release has a `.deb` (Debian, Ubuntu, Linux Mint), `.rpm` (Fedora, openSUSE), Arch package,
 AppImage and tarball, for x86-64 with glibc 2.35 or newer. Add the signed package repository from the
-packages site to get updates with `apt upgrade`, `dnf upgrade`, `zypper update` or `pacman -Syu`.
+[packages page](https://tyrannicalcode.github.io/LinuxTM/) to get updates with `apt upgrade`, `dnf upgrade`, `zypper update` or `pacman -Syu`.
 The packages set up the same extra permissions and network helper as `./install.sh`. How releases
 are built and published: [packaging/README.md](packaging/README.md).
 

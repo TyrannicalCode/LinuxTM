@@ -32,28 +32,23 @@ The AppImage cannot set capabilities or install a service, so it runs like `./in
 2. `git tag v0.4.1 && git push origin v0.4.1`
 
 The workflow checks that the tag matches `Cargo.toml`, runs the tests, builds, installs each package
-on Debian, Ubuntu, Fedora, openSUSE and Arch, and attaches the files to a GitHub Release here. With
-the setup below it also publishes them to the public packages repo.
+on Debian, Ubuntu, Fedora, openSUSE and Arch, attaches the files to a GitHub Release, and adds them
+to the package repositories.
 
 ## Package repositories (one-time setup)
 
-This source repo is private, so the packages are published to a separate **public** repo that
-holds only built packages and serves the signed apt, dnf/zypper and pacman repositories with
-GitHub Pages. Its front page has the setup commands for each distribution.
+The signed apt, dnf/zypper and pacman repositories live on this repo's `gh-pages` branch and are
+served by GitHub Pages at `https://tyrannicalcode.github.io/LinuxTM/`, whose front page has the setup
+commands for each distribution. The repo must be public for Pages to be free and for apt to reach it.
 
-1. Create an empty public repo, for example `linuxtm-packages`.
-2. Make the signing key on your own computer: `packaging/make-signing-key.sh`. Keep a safe copy of
+1. Make the signing key on your own computer: `packaging/make-signing-key.sh`. Keep a safe copy of
    `linuxtm-signing-private.asc`; if it is lost, every user has to trust a new key.
-3. Create a fine-grained token (GitHub Settings > Developer settings > Fine-grained tokens) for the
-   packages repo only, with **Contents: Read and write** and **Pages: Read and write**.
-4. In this repo, Settings > Secrets and variables > Actions:
-   - variable `PKG_REPO` = `owner/linuxtm-packages`
-   - secret `PKG_REPO_TOKEN` = the token
-   - secret `PKG_SIGNING_KEY` = the contents of `linuxtm-signing-private.asc`
-5. Push a version tag. The first publish turns on Pages for the `gh-pages` branch; if the token
-   cannot, turn it on in the packages repo under Settings > Pages.
+2. In Settings > Secrets and variables > Actions, add the secret `PKG_SIGNING_KEY` with the contents
+   of `linuxtm-signing-private.asc`, then delete that file from the computer's working folder.
+3. Push the first version tag. It creates the `gh-pages` branch.
+4. In Settings > Pages, set the source to "Deploy from a branch", branch `gh-pages`, folder `/ (root)`.
 
-The site is then at `https://owner.github.io/linuxtm-packages/`. It keeps the newest 5 versions.
+Later tags update the repositories by themselves. They keep the newest 5 versions.
 
 ## Building locally
 

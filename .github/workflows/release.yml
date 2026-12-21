@@ -4,14 +4,12 @@
 #   1. builds the .deb, .rpm, Arch package, tarball and AppImage on Ubuntu 22.04 (glibc 2.35),
 #   2. installs each package on Debian, Ubuntu, Fedora, openSUSE and Arch to check it,
 #   3. attaches the files to a GitHub Release in this repo,
-#   4. if the PKG_REPO variable is set, adds them to the signed apt, dnf/zypper and pacman
-#      repositories on that public repo's GitHub Pages, and to a release there.
+#   4. adds them to the signed apt, dnf/zypper and pacman repositories on this repo's
+#      gh-pages branch, served by GitHub Pages with a page of setup commands.
 # Pull requests that touch packaging run steps 1, 2 and a publish dry run with a throwaway key.
 #
-# One-time setup (see packaging/README.md):
-#   variable PKG_REPO          owner/name of the public packages repo, e.g. TyrannicalCode/linuxtm-packages
-#   secret   PKG_REPO_TOKEN    fine-grained token for PKG_REPO only: Contents and Pages read/write
-#   secret   PKG_SIGNING_KEY   armored private key from packaging/make-signing-key.sh
+# One-time setup (see packaging/README.md): the secret PKG_SIGNING_KEY, the armored private key
+# from packaging/make-signing-key.sh, and Pages turned on for the gh-pages branch.
 name: Release packages
 
 on:
@@ -161,10 +159,12 @@ jobs:
             --title "LinuxTM ${{ needs.build.outputs.version }}" --generate-notes
 
   publish:
-    if: github.ref_type == 'tag' && vars.PKG_REPO != ''
+    if: github.ref_type == 'tag'
     needs: [build, test]
     runs-on: ubuntu-24.04
     concurrency: publish-packages
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -177,44 +177,24 @@ jobs:
         env:
           PKG_SIGNING_KEY: ${{ secrets.PKG_SIGNING_KEY }}
         run: |
-          [ -n "$PKG_SIGNING_KEY" ] || { echo "::error::Secret PKG_SIGNING_KEY is not set"; exit 1; }
+          [ -n "$PKG_SIGNING_KEY" ] || { echo "::error::Secret PKG_SIGNING_KEY is not set. See packaging/README.md."; exit 1; }
           printf '%s\n' "$PKG_SIGNING_KEY" | gpg --batch --import
 
-      - name: Update the package repositories
+      - name: Update the package repositories on the gh-pages branch
         env:
-          PKG_REPO: ${{ vars.PKG_REPO }}
-          TOKEN: ${{ secrets.PKG_REPO_TOKEN }}
+          TOKEN: ${{ github.token }}
         run: |
-          owner=$(echo "${PKG_REPO%%/*}" | tr 'A-Z' 'a-z')
-          base="https://$owner.github.io/${PKG_REPO#*/}"
-          url="https://x-access-token:$TOKEN@github.com/$PKG_REPO.git"
+          owner=$(echo "${GITHUB_REPOSITORY%%/*}" | tr 'A-Z' 'a-z')
+          base="https://$owner.github.io/${GITHUB_REPOSITORY#*/}"
+          url="https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.git"
           if ! git clone --quiet --depth 1 --branch gh-pages "$url" site; then
             rm -rf site && git init --quiet site && git -C site checkout --quiet --orphan gh-pages
             git -C site remote add origin "$url"
           fi
-          RELEASES_URL="https://github.com/$PKG_REPO/releases" packaging/publish-repos.sh dist site "$base"
+          RELEASES_URL="https://github.com/$GITHUB_REPOSITORY/releases" packaging/publish-repos.sh dist site "$base"
           test -s site/arch/x86_64/linuxtm.db.sig
           cd site
           git add -A
           git -c user.name=LinuxTM -c user.email=linuxtm@noreply.invalid commit --quiet -m "LinuxTM ${{ needs.build.outputs.version }}"
           git push --quiet origin gh-pages
-          echo "Packages published to $base" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Turn on GitHub Pages (first release only)
-        env:
-          GH_TOKEN: ${{ secrets.PKG_REPO_TOKEN }}
-          PKG_REPO: ${{ vars.PKG_REPO }}
-        run: |
-          gh api "repos/$PKG_REPO/pages" >/dev/null 2>&1 || \
-            gh api -X POST "repos/$PKG_REPO/pages" -f 'source[branch]=gh-pages' -f 'source[path]=/' >/dev/null || \
-            echo "::warning::Could not turn on Pages. In $PKG_REPO, open Settings > Pages and deploy from the gh-pages branch."
-
-      - name: Create the public release
-        env:
-          GH_TOKEN: ${{ secrets.PKG_REPO_TOKEN }}
-          PKG_REPO: ${{ vars.PKG_REPO }}
-        run: |
-          owner=$(echo "${PKG_REPO%%/*}" | tr 'A-Z' 'a-z')
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$PKG_REPO" --target gh-pages \
-            --title "LinuxTM ${{ needs.build.outputs.version }}" \
-            --notes "Install and update instructions: https://$owner.github.io/${PKG_REPO#*/}/"
+          echo "Packages published to $base/" >> "$GITHUB_STEP_SUMMARY"
