@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LinuxTM packages</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; color: #1d2327; }
+  h1 { color: #2BB3A3; }
+  pre { background: #f3f5f6; padding: .8rem 1rem; overflow-x: auto; border-radius: 6px; }
+  code { font-family: ui-monospace, monospace; font-size: .9em; }
+  @media (prefers-color-scheme: dark) { body { background: #16191b; color: #e3e6e8; } pre { background: #22272a; } }
+</style>
+</head>
+<body>
+<h1>LinuxTM packages</h1>
+<p>Signed package repositories for LinuxTM, a task manager for Linux. Once added, LinuxTM updates
+with the rest of your system. The packages give LinuxTM its extra permissions and start the
+<code>linuxtm-netd</code> network helper, the same as <code>./install.sh</code>.</p>
+<p>Signing key fingerprint: <code>6E4368A0B9C80930DD5A001ACE0E8B6130783852</code></p>
+
+<h2>Debian, Ubuntu, Linux Mint (apt)</h2>
+<pre><code>sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://tyrannicalcode.github.io/LinuxTM/linuxtm.gpg | sudo tee /etc/apt/keyrings/linuxtm.gpg &gt;/dev/null
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/linuxtm.gpg] https://tyrannicalcode.github.io/LinuxTM/apt stable main" | sudo tee /etc/apt/sources.list.d/linuxtm.list
+sudo apt update
+sudo apt install linuxtm</code></pre>
+<p>Updates then come with <code>sudo apt update &amp;&amp; sudo apt upgrade</code> or your Update Manager.</p>
+
+<h2>Fedora (dnf)</h2>
+<pre><code>sudo rpm --import https://tyrannicalcode.github.io/LinuxTM/linuxtm.asc
+sudo curl -fsSL -o /etc/yum.repos.d/linuxtm.repo https://tyrannicalcode.github.io/LinuxTM/rpm/linuxtm.repo
+sudo dnf install linuxtm</code></pre>
+
+<h2>openSUSE (zypper)</h2>
+<pre><code>sudo rpm --import https://tyrannicalcode.github.io/LinuxTM/linuxtm.asc
+sudo curl -fsSL -o /etc/zypp/repos.d/linuxtm.repo https://tyrannicalcode.github.io/LinuxTM/rpm/linuxtm.repo
+sudo zypper refresh
+sudo zypper install linuxtm</code></pre>
+
+<h2>Arch Linux (pacman)</h2>
+<pre><code>curl -fsSL https://tyrannicalcode.github.io/LinuxTM/linuxtm.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key 6E4368A0B9C80930DD5A001ACE0E8B6130783852
+printf '\n[linuxtm]\nServer = https://tyrannicalcode.github.io/LinuxTM/arch/$arch\n' | sudo tee -a /etc/pacman.conf
+sudo pacman -Syu linuxtm</code></pre>
+
+<h2>Other distributions</h2>
+<p>Download from the <a href="https://github.com/TyrannicalCode/LinuxTM/releases">releases page</a>:</p>
+<ul>
+  <li><b>Tarball</b> (<code>linuxtm-VERSION-x86_64-linux.tar.gz</code>): unpack and run <code>./install.sh</code>,
+      or <code>./install.sh --no-root</code> for a user-only install.</li>
+  <li><b>AppImage</b>: make it executable and run it. It needs no install, but runs without the extra
+      permissions and the per-process Network column.</li>
+</ul>
+<p><code>SHA256SUMS</code> on each release lists the checksums of its files.</p>
+</body>
+</html>

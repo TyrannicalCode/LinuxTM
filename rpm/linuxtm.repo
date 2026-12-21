@@ -1,0 +1,7 @@
+[linuxtm]
+name=LinuxTM
+baseurl=https://tyrannicalcode.github.io/LinuxTM/rpm/x86_64
+enabled=1
+gpgcheck=0
+repo_gpgcheck=1
+gpgkey=https://tyrannicalcode.github.io/LinuxTM/linuxtm.asc
