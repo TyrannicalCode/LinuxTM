@@ -1,0 +1,200 @@
+# Builds the LinuxTM packages and, on a version tag (v0.4.0), publishes them.
+#
+# Pushing a tag vX.Y.Z (matching Cargo.toml):
+#   1. builds the .deb, .rpm, Arch package, tarball and AppImage on Ubuntu 22.04 (glibc 2.35),
+#   2. installs each package on Debian, Ubuntu, Fedora, openSUSE and Arch to check it,
+#   3. attaches the files to a GitHub Release in this repo,
+#   4. adds them to the signed apt, dnf/zypper and pacman repositories on this repo's
+#      gh-pages branch, served by GitHub Pages with a page of setup commands.
+# Pull requests that touch packaging run steps 1, 2 and a publish dry run with a throwaway key.
+#
+# One-time setup (see packaging/README.md): the secret PKG_SIGNING_KEY, the armored private key
+# from packaging/make-signing-key.sh, and Pages turned on for the gh-pages branch.
+name: Release packages
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "packaging/**"
+      - ".github/workflows/release.yml"
+      - "install.sh"
+      - "assets/**"
+      - "Cargo.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NFPM_VERSION: "2.43.0"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read the version
+        id: version
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "${GITHUB_REF_NAME#v}" != "$v" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $v in Cargo.toml"; exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release --bins
+
+      - name: Install packaging tools
+        run: |
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" | sudo tar -xz -C /usr/local/bin nfpm
+          sudo curl -fsSL -o /usr/local/bin/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          sudo chmod +x /usr/local/bin/appimagetool
+
+      - name: Package
+        run: APPIMAGETOOL=/usr/local/bin/appimagetool packaging/build-release.sh "${{ steps.version.outputs.version }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "debian:12", kind: deb }
+          - { image: "ubuntu:22.04", kind: deb }
+          - { image: "ubuntu:24.04", kind: deb }
+          - { image: "fedora:latest", kind: dnf }
+          - { image: "opensuse/tumbleweed", kind: zypper }
+          - { image: "archlinux:latest", kind: pacman }
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Install the package
+        run: |
+          case "${{ matrix.kind }}" in
+            deb)    apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q ./dist/*.deb ;;
+            dnf)    dnf install -y libcap ./dist/*.rpm ;;
+            zypper) zypper --non-interactive install --allow-unsigned-rpm libcap-progs ./dist/*.rpm ;;
+            pacman) pacman -Syu --noconfirm && pacman -U --noconfirm dist/*.pkg.tar.zst ;;
+          esac
+
+      - name: Check the install
+        run: |
+          linuxtm --help
+          /usr/lib/linuxtm/linuxtm-netd --help
+          getcap /usr/bin/linuxtm | grep -q 'cap_sys_ptrace,cap_sys_nice=p'
+          test -f /usr/lib/systemd/system/linuxtm-netd.service
+          grep -q '^ExecStart=/usr/lib/linuxtm/linuxtm-netd$' /usr/lib/systemd/system/linuxtm-netd.service
+          test -f /etc/xdg/autostart/linuxtm-startup-recorder.desktop
+
+      - name: Remove the package
+        run: |
+          case "${{ matrix.kind }}" in
+            deb)    apt-get remove -y -q linuxtm ;;
+            dnf)    dnf remove -y linuxtm ;;
+            zypper) zypper --non-interactive remove linuxtm ;;
+            pacman) pacman -R --noconfirm linuxtm ;;
+          esac
+          test ! -e /usr/bin/linuxtm
+
+  publish-dry-run:
+    if: github.event_name == 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - run: sudo apt-get update -q && sudo apt-get install -y -q apt-utils createrepo-c
+      - name: Publish into an empty folder with a throwaway key
+        run: |
+          export GNUPGHOME=$(mktemp -d)
+          gpg --batch --passphrase '' --quick-generate-key "Dry run <dry@run.invalid>" rsa2048 sign never
+          mkdir site
+          packaging/publish-repos.sh dist site https://example.invalid/linuxtm-packages
+          test -s site/apt/dists/stable/InRelease
+          test -s site/rpm/x86_64/repodata/repomd.xml.asc
+          test -s site/arch/x86_64/linuxtm.db.sig
+          find site -type f | sort
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "LinuxTM ${{ needs.build.outputs.version }}" --generate-notes
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [build, test]
+    runs-on: ubuntu-24.04
+    concurrency: publish-packages
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - run: sudo apt-get update -q && sudo apt-get install -y -q apt-utils createrepo-c
+
+      - name: Import the signing key
+        env:
+          PKG_SIGNING_KEY: ${{ secrets.PKG_SIGNING_KEY }}
+        run: |
+          [ -n "$PKG_SIGNING_KEY" ] || { echo "::error::Secret PKG_SIGNING_KEY is not set. See packaging/README.md."; exit 1; }
+          printf '%s\n' "$PKG_SIGNING_KEY" | gpg --batch --import
+
+      - name: Update the package repositories on the gh-pages branch
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          owner=$(echo "${GITHUB_REPOSITORY%%/*}" | tr 'A-Z' 'a-z')
+          base="https://$owner.github.io/${GITHUB_REPOSITORY#*/}"
+          url="https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.git"
+          if ! git clone --quiet --depth 1 --branch gh-pages "$url" site; then
+            rm -rf site && git init --quiet site && git -C site checkout --quiet --orphan gh-pages
+            git -C site remote add origin "$url"
+          fi
+          RELEASES_URL="https://github.com/$GITHUB_REPOSITORY/releases" packaging/publish-repos.sh dist site "$base"
+          test -s site/arch/x86_64/linuxtm.db.sig
+          cd site
+          git add -A
+          git -c user.name=LinuxTM -c user.email=linuxtm@noreply.invalid commit --quiet -m "LinuxTM ${{ needs.build.outputs.version }}"
+          git push --quiet origin gh-pages
+          echo "Packages published to $base/" >> "$GITHUB_STEP_SUMMARY"

@@ -22,7 +22,13 @@ for a in "$@"; do
     esac
 done
 
-cargo build --release --bins
+# A release tarball ships ready-built programs in bin/; a source checkout builds them.
+if [ -x bin/linuxtm ] && [ -x bin/linuxtm-netd ]; then
+    OUT=bin
+else
+    cargo build --release --bins
+    OUT=target/release
+fi
 
 BIN="${XDG_BIN_HOME:-$HOME/.local/bin}"
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -47,7 +53,7 @@ install -m 644 assets/linuxtm.svg "$DATA/icons/hicolor/scalable/apps/linuxtm.svg
 
 if [ "$ROOT" = 0 ]; then
     mkdir -p "$BIN"
-    install -m 755 target/release/linuxtm "$BIN/linuxtm"
+    install -m 755 $OUT/linuxtm "$BIN/linuxtm"
     sed "s|^Exec=linuxtm|Exec=$BIN/linuxtm|" assets/linuxtm.desktop > "$DATA/applications/linuxtm.desktop"
     install_recorder "$BIN/linuxtm"
     command -v update-desktop-database >/dev/null && update-desktop-database "$DATA/applications" || true
@@ -62,13 +68,13 @@ command -v setcap >/dev/null || { echo "setcap not found. Install it with: sudo 
 echo "Installing system parts (you may be asked for your password)..."
 
 # The app: root-owned so nobody can swap the capable binary, caps permitted only.
-$SUDO install -o root -g root -m 0755 target/release/linuxtm /usr/local/bin/linuxtm
+$SUDO install -o root -g root -m 0755 $OUT/linuxtm /usr/local/bin/linuxtm
 $SUDO setcap cap_sys_ptrace,cap_sys_nice+p /usr/local/bin/linuxtm
 # A copy in ~/.local/bin would shadow the capable one on PATH.
 rm -f "$BIN/linuxtm"
 
 # The network helper.
-$SUDO install -o root -g root -m 0755 -D target/release/linuxtm-netd /usr/local/libexec/linuxtm-netd
+$SUDO install -o root -g root -m 0755 -D $OUT/linuxtm-netd /usr/local/libexec/linuxtm-netd
 $SUDO install -o root -g root -m 0644 -D README.md /usr/local/share/doc/linuxtm/README.md
 $SUDO install -o root -g root -m 0644 assets/linuxtm-netd.service /etc/systemd/system/linuxtm-netd.service
 if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then

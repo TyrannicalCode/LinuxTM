@@ -1,0 +1,9 @@
+# Same steps as packaging/scripts/*.sh, which the released packages run.
+post_install() { sh /usr/share/linuxtm/postinstall.sh; }
+post_upgrade() { sh /usr/share/linuxtm/postinstall.sh; }
+pre_remove()   { systemctl disable --now linuxtm-netd.service >/dev/null 2>&1 || true; }
+post_remove()  {
+    [ -L /usr/local/bin/linuxtm ] && [ "$(readlink /usr/local/bin/linuxtm)" = /usr/bin/linuxtm ] && rm -f /usr/local/bin/linuxtm
+    rm -rf /run/linuxtm
+    systemctl daemon-reload >/dev/null 2>&1 || true
+}
