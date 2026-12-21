@@ -1,0 +1,282 @@
+//! Startup apps: XDG autostart entries and enabled systemd --user units.
+
+use crate::parse::desktop::{self, exec_program, parse_desktop, set_key, tokenize};
+use crate::parse::systemd as psd;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StartupSource {
+    Autostart { id: String, system_path: Option<PathBuf>, user_path: Option<PathBuf> },
+    UserUnit(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Impact {
+    None,
+    Low,
+    Medium,
+    High,
+    NotMeasured,
+}
+
+impl Impact {
+    pub fn label(self) -> &'static str {
+        match self {
+            Impact::None => "None",
+            Impact::Low => "Low",
+            Impact::Medium => "Medium",
+            Impact::High => "High",
+            Impact::NotMeasured => "Not measured",
+        }
+    }
+    pub fn from_duration(d: Duration) -> Impact {
+        if d < Duration::from_millis(300) {
+            Impact::Low
+        } else if d < Duration::from_secs(1) {
+            Impact::Medium
+        } else {
+            Impact::High
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StartupItem {
+    pub name: String,
+    pub publisher: Option<String>,
+    pub enabled: bool,
+    pub impact: Impact,
+    pub source: StartupSource,
+    pub command: String,
+    pub comment: Option<String>,
+    pub file: Option<PathBuf>,
+}
+
+impl StartupItem {
+    pub fn source_label(&self) -> &'static str {
+        match self.source {
+            StartupSource::Autostart { .. } => "Autostart entry",
+            StartupSource::UserUnit(_) => "systemd user unit",
+        }
+    }
+}
+
+pub fn user_autostart_dir() -> PathBuf {
+    crate::util::config_home().join("autostart")
+}
+
+pub fn system_autostart_dirs() -> Vec<PathBuf> {
+    std::env::var("XDG_CONFIG_DIRS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/etc/xdg".into())
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .map(|d| PathBuf::from(d).join("autostart"))
+        .collect()
+}
+
+fn read_dir_desktop(dir: &Path) -> Vec<(String, PathBuf)> {
+    std::fs::read_dir(dir)
+        .map(|r| {
+            r.flatten()
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+                .filter(|(n, _)| n.ends_with(".desktop"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+static PUBLISHERS: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+
+/// Package that owns a program (dpkg / rpm / pacman), cached.
+pub fn publisher_of(program_path: &str) -> Option<String> {
+    if let Some(v) = PUBLISHERS.lock().ok()?.get_or_insert_with(HashMap::new).get(program_path) {
+        return v.clone();
+    }
+    let r = if crate::util::which("dpkg").is_some() {
+        crate::util::run_capture("dpkg", &["-S", program_path])
+            .and_then(|s| s.lines().next().and_then(|l| l.split_once(':')).map(|(p, _)| p.split(',').next().unwrap_or(p).trim().to_string()))
+    } else if crate::util::which("rpm").is_some() {
+        crate::util::run_capture("rpm", &["-qf", "--qf", "%{NAME}", program_path]).map(|s| s.trim().to_string())
+    } else if crate::util::which("pacman").is_some() {
+        crate::util::run_capture("pacman", &["-Qoq", program_path]).map(|s| s.trim().to_string())
+    } else {
+        None
+    };
+    let r = r.filter(|s| !s.is_empty());
+    if let Ok(mut g) = PUBLISHERS.lock() {
+        g.get_or_insert_with(HashMap::new).insert(program_path.to_string(), r.clone());
+    }
+    r
+}
+
+fn resolve_program(exec: &str) -> Option<String> {
+    let toks = tokenize(exec);
+    let first = toks.iter().find(|t| !t.contains('=') && t.as_str() != "env")?;
+    if first.starts_with('/') {
+        return Some(first.clone());
+    }
+    crate::util::which(&exec_program(exec)?).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Load autostart entries (user overrides system by file id).
+pub fn load_autostart(user_dir: &Path, system_dirs: &[PathBuf], current_desktop: &str, with_publisher: bool) -> Vec<StartupItem> {
+    let mut by_id: HashMap<String, (Option<PathBuf>, Option<PathBuf>)> = HashMap::new();
+    for d in system_dirs.iter().rev() {
+        for (id, p) in read_dir_desktop(d) {
+            by_id.entry(id).or_default().0 = Some(p);
+        }
+    }
+    for (id, p) in read_dir_desktop(user_dir) {
+        by_id.entry(id).or_default().1 = Some(p);
+    }
+    let mut out = Vec::new();
+    for (id, (sys, user)) in by_id {
+        let file = user.clone().or_else(|| sys.clone());
+        let Some(path) = file.clone() else { continue };
+        let Some(e) = std::fs::read_to_string(&path).ok().and_then(|s| parse_desktop(&id, path.clone(), &s)) else {
+            continue;
+        };
+        if !desktop::shown_in(&e, current_desktop) {
+            continue;
+        }
+        let publisher = if with_publisher { resolve_program(&e.exec).and_then(|p| publisher_of(&p)) } else { None };
+        out.push(StartupItem {
+            name: e.name.clone(),
+            publisher,
+            enabled: !e.hidden && e.gnome_autostart_enabled != Some(false),
+            impact: Impact::NotMeasured,
+            source: StartupSource::Autostart { id: id.clone(), system_path: sys, user_path: user },
+            command: e.exec.clone(),
+            comment: e.comment.clone(),
+            file,
+        });
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+/// Everything shown on the Startup page plus the "Last BIOS time".
+pub fn load_startup() -> (Vec<StartupItem>, Option<Duration>) {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let mut items = load_autostart(&user_autostart_dir(), &system_autostart_dirs(), &desktop, true);
+    let blame = crate::util::run_capture("systemd-analyze", &["--user", "blame", "--no-pager"])
+        .map(|s| psd::parse_blame(&s))
+        .unwrap_or_default();
+    if let Some(files) = crate::util::run_capture(
+        "systemctl",
+        &["--user", "list-unit-files", "--type=service", "--no-legend", "--no-pager"],
+    ) {
+        for (unit, state) in psd::parse_list_unit_files(&files) {
+            if state != "enabled" && state != "disabled" {
+                continue;
+            }
+            let desc = crate::util::run_capture("systemctl", &["--user", "show", "-p", "Description,ExecStart,FragmentPath", "--value", &unit])
+                .unwrap_or_default();
+            let mut lines = desc.lines();
+            let description = lines.next().unwrap_or("").trim().to_string();
+            let exec = lines.next().unwrap_or("").to_string();
+            let fragment = lines.next().map(|l| PathBuf::from(l.trim())).filter(|p| !p.as_os_str().is_empty());
+            // Don't list the desktop session's own plumbing (units shipped in /usr/lib that are 'static' are skipped above).
+            let command = exec
+                .split("argv[]=")
+                .nth(1)
+                .map(|s| s.split(" ;").next().unwrap_or("").trim().to_string())
+                .unwrap_or_default();
+            let impact = blame.get(&unit).map(|d| Impact::from_duration(*d)).unwrap_or(Impact::NotMeasured);
+            let publisher = fragment.as_ref().and_then(|f| publisher_of(&f.to_string_lossy()));
+            items.push(StartupItem {
+                name: if description.is_empty() { unit.clone() } else { description },
+                publisher,
+                enabled: state == "enabled",
+                impact,
+                source: StartupSource::UserUnit(unit),
+                command,
+                comment: None,
+                file: fragment,
+            });
+        }
+    }
+    let bios = crate::util::run_capture("systemd-analyze", &["--no-pager"]).and_then(|s| psd::parse_firmware_time(&s));
+    (items, bios)
+}
+
+/// Enable/disable a startup item. For autostart files, writes the user copy.
+pub fn set_enabled(source: &StartupSource, enable: bool) -> std::io::Result<()> {
+    match source {
+        StartupSource::Autostart { id, system_path, user_path } => {
+            set_autostart_enabled(&user_autostart_dir(), id, system_path.as_deref(), user_path.as_deref(), enable)
+        }
+        StartupSource::UserUnit(unit) => {
+            let verb = if enable { "enable" } else { "disable" };
+            let st = std::process::Command::new("systemctl").args(["--user", verb, unit]).status()?;
+            if st.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(format!("systemctl --user {verb} {unit} failed")))
+            }
+        }
+    }
+}
+
+pub fn set_autostart_enabled(
+    user_dir: &Path,
+    id: &str,
+    system_path: Option<&Path>,
+    user_path: Option<&Path>,
+    enable: bool,
+) -> std::io::Result<()> {
+    let target = user_dir.join(id);
+    let src = user_path.or(system_path).ok_or_else(|| std::io::Error::other("no desktop file"))?;
+    let text = std::fs::read_to_string(src)?;
+    let text = set_key(&text, "Hidden", if enable { "false" } else { "true" });
+    let text = set_key(&text, "X-GNOME-Autostart-enabled", if enable { "true" } else { "false" });
+    std::fs::create_dir_all(user_dir)?;
+    std::fs::write(target, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disable_and_enable_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sys = tmp.path().join("sys");
+        let user = tmp.path().join("user");
+        std::fs::create_dir_all(&sys).unwrap();
+        std::fs::write(sys.join("foo.desktop"), "[Desktop Entry]\nName=Foo\nExec=foo\n").unwrap();
+        let items = load_autostart(&user, &[sys.clone()], "X-Cinnamon", false);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].enabled);
+        let StartupSource::Autostart { id, system_path, user_path } = &items[0].source else { panic!() };
+        set_autostart_enabled(&user, id, system_path.as_deref(), user_path.as_deref(), false).unwrap();
+        let t = std::fs::read_to_string(user.join("foo.desktop")).unwrap();
+        assert!(t.contains("Hidden=true"));
+        assert!(t.contains("X-GNOME-Autostart-enabled=false"));
+        let items = load_autostart(&user, &[sys.clone()], "X-Cinnamon", false);
+        assert!(!items[0].enabled);
+        let StartupSource::Autostart { id, system_path, user_path } = &items[0].source else { panic!() };
+        set_autostart_enabled(&user, id, system_path.as_deref(), user_path.as_deref(), true).unwrap();
+        let items = load_autostart(&user, &[sys], "X-Cinnamon", false);
+        assert!(items[0].enabled);
+    }
+
+    #[test]
+    fn only_show_in_filters() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("g.desktop"), "[Desktop Entry]\nName=G\nExec=g\nOnlyShowIn=GNOME;\n").unwrap();
+        assert!(load_autostart(&tmp.path().join("none"), &[tmp.path().to_path_buf()], "X-Cinnamon", false).is_empty());
+    }
+
+    #[test]
+    fn impact_bands() {
+        assert_eq!(Impact::from_duration(Duration::from_millis(100)), Impact::Low);
+        assert_eq!(Impact::from_duration(Duration::from_millis(500)), Impact::Medium);
+        assert_eq!(Impact::from_duration(Duration::from_secs(2)), Impact::High);
+    }
+}
