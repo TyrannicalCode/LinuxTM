@@ -238,6 +238,7 @@ mod tests {
                 cpu_pct: 0.0,
                 disk_read_bps: 0.0,
                 disk_write_bps: 0.0,
+                disk_use: vec![],
                 gpu_pct: None,
                 gpu_engines: vec![],
                 gpu_pdev: None,

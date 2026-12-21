@@ -1,4 +1,4 @@
-//! Per-process network byte counter built on a tiny eBPF program.
+//! Per-process network byte counter built on a tiny eBPF program (disk time is in `disk`).
 //!
 //! Used only by the `linuxtm-netd` helper, which runs as root. A hash map keyed by the thread
 //! group id (the process id) holds `{ tx: u64, rx: u64 }`. Programs are attached to the
@@ -8,6 +8,7 @@
 //! The programs are about 30 instructions, so they are assembled here directly instead of
 //! needing clang and libbpf at build time.
 
+pub mod disk;
 pub mod raw;
 
 use std::collections::HashSet;
@@ -24,6 +25,7 @@ const R3: u8 = 3;
 const R4: u8 = 4;
 const R6: u8 = 6;
 const R7: u8 = 7;
+const R8: u8 = 8;
 const R10: u8 = 10;
 
 /// Encode one 8-byte instruction (little-endian layout as the kernel reads it on this host).
@@ -49,8 +51,8 @@ enum Op {
     /// conditional jump to label (reg, imm)
     J(Jmp, u8, i32, &'static str),
     Label(&'static str),
-    /// ld_imm64 of the map fd (two slots)
-    LdMap(u8),
+    /// ld_imm64 of a map fd (two slots)
+    LdMap(u8, i32),
 }
 
 struct Asm {
@@ -97,6 +99,21 @@ impl Asm {
     fn stx_w(&mut self, dst: u8, off: i16, src: u8) -> &mut Self {
         self.i(insn(0x63, dst, src, off, 0))
     }
+    /// *(u64 *)(dst + off) = src
+    fn stx_dw(&mut self, dst: u8, off: i16, src: u8) -> &mut Self {
+        self.i(insn(0x7b, dst, src, off, 0))
+    }
+    fn sub_reg(&mut self, dst: u8, src: u8) -> &mut Self {
+        self.i(insn(0x1f, dst, src, 0, 0))
+    }
+    /// Call a map helper with the key at `fp + key`.
+    fn map_call(&mut self, helper: i32, map_fd: i32, key: i16) -> &mut Self {
+        self.ld_map(R1, map_fd).mov_reg(R2, R10).add_imm(R2, key as i32).call(helper)
+    }
+    /// Set the entry with the key at `fp + key` to the value at `fp + value`.
+    fn map_update(&mut self, map_fd: i32, key: i16, value: i16, flags: i32) -> &mut Self {
+        self.mov_reg(R3, R10).add_imm(R3, value as i32).mov_imm(R4, flags).map_call(HELPER_MAP_UPDATE, map_fd, key)
+    }
     /// *(u64 *)(dst + off) = imm
     fn st_dw(&mut self, dst: u8, off: i16, imm: i32) -> &mut Self {
         self.i(insn(0x7a, dst, 0, off, imm))
@@ -119,11 +136,11 @@ impl Asm {
         self.ops.push(Op::Label(l));
         self
     }
-    fn ld_map(&mut self, dst: u8) -> &mut Self {
-        self.ops.push(Op::LdMap(dst));
+    fn ld_map(&mut self, dst: u8, map_fd: i32) -> &mut Self {
+        self.ops.push(Op::LdMap(dst, map_fd));
         self
     }
-    fn finish(&self, map_fd: i32) -> Vec<u64> {
+    fn finish(&self) -> Vec<u64> {
         // pass 1: label positions in instruction slots
         let mut pos = std::collections::HashMap::new();
         let mut n = 0i32;
@@ -132,7 +149,7 @@ impl Asm {
                 Op::Label(l) => {
                     pos.insert(*l, n);
                 }
-                Op::LdMap(_) => n += 2,
+                Op::LdMap(..) => n += 2,
                 _ => n += 1,
             }
         }
@@ -141,9 +158,9 @@ impl Asm {
             match op {
                 Op::I(x) => out.push(*x),
                 Op::Label(_) => {}
-                Op::LdMap(dst) => {
+                Op::LdMap(dst, map_fd) => {
                     // BPF_LD | BPF_DW | BPF_IMM with src = BPF_PSEUDO_MAP_FD
-                    out.push(insn(0x18, *dst, 1, 0, map_fd));
+                    out.push(insn(0x18, *dst, 1, 0, *map_fd));
                     out.push(insn(0, 0, 0, 0, 0));
                 }
                 Op::J(j, reg, imm, to) => {
@@ -165,7 +182,10 @@ impl Asm {
 
 const HELPER_MAP_LOOKUP: i32 = 1;
 const HELPER_MAP_UPDATE: i32 = 2;
+const HELPER_MAP_DELETE: i32 = 3;
+const HELPER_KTIME_GET_NS: i32 = 5;
 const HELPER_GET_PID_TGID: i32 = 14;
+const BPF_ANY: i32 = 0;
 const BPF_NOEXIST: i32 = 1;
 const MSG_PEEK: i32 = 2;
 
@@ -204,21 +224,21 @@ pub fn program(src: Source, slot: u8, map_fd: i32) -> Vec<u64> {
         .call(HELPER_GET_PID_TGID)
         .rsh_imm(R0, 32)
         .stx_w(R10, -4, R0)
-        .ld_map(R1)
+        .ld_map(R1, map_fd)
         .mov_reg(R2, R10)
         .add_imm(R2, -4)
         .call(HELPER_MAP_LOOKUP)
         .jmp(Jmp::Ne, R0, 0, "add")
         .st_dw(R10, -16, 0)
         .st_dw(R10, -24, 0)
-        .ld_map(R1)
+        .ld_map(R1, map_fd)
         .mov_reg(R2, R10)
         .add_imm(R2, -4)
         .mov_reg(R3, R10)
         .add_imm(R3, -24)
         .mov_imm(R4, BPF_NOEXIST)
         .call(HELPER_MAP_UPDATE)
-        .ld_map(R1)
+        .ld_map(R1, map_fd)
         .mov_reg(R2, R10)
         .add_imm(R2, -4)
         .call(HELPER_MAP_LOOKUP)
@@ -228,7 +248,7 @@ pub fn program(src: Source, slot: u8, map_fd: i32) -> Vec<u64> {
         .label("out")
         .mov_imm(R0, 0)
         .exit();
-    a.finish(map_fd)
+    a.finish()
 }
 
 // --- tracefs / kprobe discovery -------------------------------------------------------------
@@ -261,22 +281,21 @@ pub fn version_code(release: &str) -> u32 {
     (g(0) << 16) | (g(1) << 8) | g(2).min(255)
 }
 
-fn has_sock_events(dir: &Path) -> bool {
-    dir.join("events/sock/sock_send_length/id").exists()
-}
+const SOCK_EVENT: &str = "sock/sock_send_length";
 
-/// Find a tracefs mount that has the sock tracepoints, mounting one at `fallback` if needed.
+/// Find a tracefs mount that has the tracepoint `event`, mounting one at `fallback` if needed.
 /// The bool is true when the mount was made here (the caller detaches it when done).
-pub fn find_tracefs(fallback: &Path) -> Option<(PathBuf, bool)> {
+pub fn find_tracefs(fallback: &Path, event: &str) -> Option<(PathBuf, bool)> {
+    let has_event = |dir: &Path| dir.join("events").join(event).join("id").exists();
     for d in ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"] {
         let p = Path::new(d);
-        if has_sock_events(p) {
+        if has_event(p) {
             return Some((p.to_path_buf(), false));
         }
     }
     let _ = std::fs::create_dir_all(fallback);
     if raw::mount_tracefs(fallback).is_ok() {
-        if has_sock_events(fallback) {
+        if has_event(fallback) {
             return Some((fallback.to_path_buf(), true));
         }
         raw::umount_detach(fallback);
@@ -309,6 +328,13 @@ fn kprobe_pmu() -> Option<(u32, u32)> {
     Some((t, bit))
 }
 
+/// The `format` text and id of tracepoint `event` ("group/name").
+fn tracepoint(tfs: &Path, event: &str) -> io::Result<(String, u64)> {
+    let dir = tfs.join("events").join(event);
+    let id = std::fs::read_to_string(dir.join("id"))?.trim().parse().map_err(|_| io::Error::other("bad tracepoint id"))?;
+    Ok((std::fs::read_to_string(dir.join("format"))?, id))
+}
+
 // --- the tracker ---------------------------------------------------------------------------
 
 pub struct Tracker {
@@ -332,7 +358,7 @@ impl Tracker {
         let map = raw::map_create(raw::BPF_MAP_TYPE_HASH, 4, 16, 16384)?;
         let mut progs = Vec::new();
         let mut links = Vec::new();
-        if let Some((tfs, mounted)) = find_tracefs(tracefs_fallback) {
+        if let Some((tfs, mounted)) = find_tracefs(tracefs_fallback, SOCK_EVENT) {
             let attached = Self::attach_tracepoints(&tfs, &map, &mut progs, &mut links);
             if mounted {
                 raw::umount_detach(&tfs);
@@ -376,9 +402,7 @@ impl Tracker {
     /// Attach the two sock tracepoints. Ok(false) when the format lacks the expected fields.
     fn attach_tracepoints(tfs: &Path, map: &OwnedFd, progs: &mut Vec<OwnedFd>, links: &mut Vec<OwnedFd>) -> io::Result<bool> {
         for (ev, slot) in [("sock_send_length", 0u8), ("sock_recv_length", 1u8)] {
-            let dir = tfs.join("events/sock").join(ev);
-            let fmt = std::fs::read_to_string(dir.join("format"))?;
-            let id: u64 = std::fs::read_to_string(dir.join("id"))?.trim().parse().map_err(|_| io::Error::other("bad tracepoint id"))?;
+            let (fmt, id) = tracepoint(tfs, &format!("sock/{ev}"))?;
             let (Some(family), Some(ret), Some(flags)) = (field_offset(&fmt, "family"), field_offset(&fmt, "ret"), field_offset(&fmt, "flags")) else {
                 return Ok(false);
             };
@@ -392,27 +416,14 @@ impl Tracker {
 
     /// All counters in the map.
     pub fn read(&self) -> Vec<Counts> {
-        let fd = self.map.as_raw_fd();
-        let mut out = Vec::new();
-        let mut key = [0u8; 4];
-        let mut next = [0u8; 4];
-        let mut first = true;
-        while raw::map_next_key(fd, if first { None } else { Some(&key) }, &mut next).unwrap_or(false) {
-            first = false;
-            key = next;
-            let mut v = [0u8; 16];
-            if raw::map_lookup(fd, &key, &mut v).is_ok() {
-                out.push(Counts {
-                    tgid: u32::from_ne_bytes(key),
-                    tx: u64::from_ne_bytes(v[0..8].try_into().unwrap()),
-                    rx: u64::from_ne_bytes(v[8..16].try_into().unwrap()),
-                });
-            }
-            if out.len() > 100_000 {
-                break;
-            }
-        }
-        out
+        map_entries::<4, 16>(&self.map)
+            .into_iter()
+            .map(|(k, v)| Counts {
+                tgid: u32::from_ne_bytes(k),
+                tx: u64::from_ne_bytes(v[0..8].try_into().unwrap()),
+                rx: u64::from_ne_bytes(v[8..16].try_into().unwrap()),
+            })
+            .collect()
     }
 
     /// Drop entries of processes that no longer exist.
@@ -423,6 +434,26 @@ impl Tracker {
             }
         }
     }
+}
+
+/// All entries of a map with K-byte keys and V-byte values.
+fn map_entries<const K: usize, const V: usize>(map: &OwnedFd) -> Vec<([u8; K], [u8; V])> {
+    let fd = map.as_raw_fd();
+    let mut out = Vec::new();
+    let mut key: Option<[u8; K]> = None;
+    let mut next = [0u8; K];
+    // Deletes while walking can restart the walk, so it is bounded.
+    for _ in 0..100_000 {
+        if !raw::map_next_key(fd, key.as_ref().map(|k| k.as_slice()), &mut next).unwrap_or(false) {
+            break;
+        }
+        key = Some(next);
+        let mut v = [0u8; V];
+        if raw::map_lookup(fd, &next, &mut v).is_ok() {
+            out.push((next, v));
+        }
+    }
+    out
 }
 
 /// Render the netstats file the app reads.

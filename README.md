@@ -184,12 +184,12 @@ adds two narrow things:
 | What | How | Unlocks |
 |---|---|---|
 | File capabilities `cap_sys_ptrace,cap_sys_nice` on the `linuxtm` program, in the *permitted* set only | Nothing is active at start. LinuxTM switches them on only for its background data-collection and action threads, never for the window, and programs it starts get none | Disk usage and details of other users' processes; High and Realtime priority without a password prompt |
-| `linuxtm-netd`, a small root service | Runs under a locked-down systemd unit with no network access. It loads a tiny eBPF program on the kernel's socket send and receive tracepoints (Linux 6.4+, kprobes on older kernels) and writes per-process byte totals to `/run/linuxtm/netstats` once a second | The Network column on Processes, Users and Details, and network totals in App history |
+| `linuxtm-netd`, a small root service | Runs under a locked-down systemd unit with no network access. It loads a tiny eBPF program on the kernel's socket send and receive tracepoints (Linux 6.4+, kprobes on older kernels) and writes per-process byte totals to `/run/linuxtm/netstats` once a second. More small programs on the kernel's block and writeback tracepoints time disk requests, for `/run/linuxtm/diskstats` | The Network column on Processes, Users and Details, network totals in App history, and Disk as a percentage |
 
 **Settings → Extra permissions** shows which are active. Check the helper with
 `systemctl status linuxtm-netd`.
 
-Without them (`./install.sh --no-root` or the AppImage), the Network column shows "—", other
+Without them (`./install.sh --no-root` or the AppImage), the Network column shows "—", Disk has no percentages, other
 users' disk I/O stays hidden, and priority changes and actions on other users' processes offer
 **Retry as administrator**, which runs the matching `kill`, `renice`, `chrt` or `taskset` command
 through `pkexec`.
@@ -237,9 +237,11 @@ through `pkexec`.
 - **App history** misses programs that start and end between two readings: 10 seconds while the
   window is closed, one second while it is open (5 seconds when minimized or covered). The file is
   written once a minute, so programs that ended in the minute before you open LinuxTM can be missing too. The AppImage has no background recorder.
-- **Disk percent** (Processes, Users) splits the busiest disk's active time by each process's share
-  of the bytes read and written, since Linux does not report disk time per process. **Network
-  percent** is of the link speed, and stays in Mbps when no adapter reports one.
+- **Disk percent** (Processes, Users) is measured by the helper: how long each process's requests
+  kept each disk active. For an app that uses several disks it shows the busiest one. Writes that
+  Linux saves up and sends later count for the program that wrote the file, but on
+  encrypted disks they can show up under "Linux kernel" instead. Without the helper the column
+  stays in MB/s. **Network percent** is of the link speed, and stays in Mbps when no adapter reports one.
 - **Shared GPU memory** comes from amdgpu, or from DRM fdinfo (Intel and others). NVIDIA's driver
   does not report any, so that graph stays empty.
 - **Analyze wait chain** knows glibc mutexes; locks of other runtimes, D-Bus calls and sockets are

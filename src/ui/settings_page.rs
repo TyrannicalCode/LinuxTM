@@ -52,7 +52,7 @@ pub fn show(ui: &mut egui::Ui, s: &mut Settings, snap: &crate::collect::Snapshot
             ui.horizontal(|ui| {
                 ui.label("Show as a percentage:");
                 ui.checkbox(&mut s.values_as_percent, "Memory");
-                ui.checkbox(&mut s.disk_as_percent, "Disk");
+                ui.add_enabled(snap.disk_times, egui::Checkbox::new(&mut s.disk_as_percent, "Disk")).on_disabled_hover_text(super::DISK_TIMES_HINT);
                 ui.checkbox(&mut s.network_as_percent, "Network");
             });
             ui.checkbox(&mut s.confirm_efficiency, "Ask before turning on Efficiency mode");
@@ -122,8 +122,9 @@ fn extra_permissions(ui: &mut egui::Ui, snap: &crate::collect::Snapshot) {
         crate::collect::NetHelper::Missing => (false, "(run ./install.sh to install the linuxtm-netd helper)"),
     };
     ok(ui, net_on, "Network usage per process", net_hint);
+    ok(ui, snap.disk_times, "Disk time per process, for disk percents", if snap.disk_times { "" } else { "(run ./install.sh to install or update the helper)" });
     ui.label(
-        RichText::new("LinuxTM never runs as root. The installer gives the app two narrow abilities that are switched on only for its background threads, and a small separate service counts network bytes per process.")
+        RichText::new("LinuxTM never runs as root. The installer gives the app two narrow abilities that are switched on only for its background threads, and a small separate service counts network bytes and disk time per process.")
             .small()
             .color(super::muted(ui)),
     );

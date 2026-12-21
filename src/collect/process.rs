@@ -71,6 +71,8 @@ pub struct ProcessInfo {
     pub cpu_pct: f32,
     pub disk_read_bps: f64,
     pub disk_write_bps: f64,
+    /// Percent of the time each disk worked for this process (`Snapshot::disk_times`).
+    pub disk_use: super::diskuse::DiskUse,
     pub gpu_pct: Option<f32>,
     /// Per-engine GPU % (engine label, %), busiest first.
     pub gpu_engines: Vec<(&'static str, f32)>,
@@ -96,6 +98,9 @@ impl ProcessInfo {
     }
     pub fn disk_bps(&self) -> f64 {
         self.disk_read_bps + self.disk_write_bps
+    }
+    pub fn disk_pct(&self) -> f32 {
+        super::diskuse::busiest(std::iter::once(&self.disk_use))
     }
     pub fn net_bps(&self) -> Option<f64> {
         Some(self.net_tx_bps? + self.net_rx_bps?)
@@ -484,6 +489,7 @@ impl ProcessTracker {
                 cpu_pct: cpu,
                 disk_read_bps: rd,
                 disk_write_bps: wr,
+                disk_use: Vec::new(),
                 gpu_pct: gpu,
                 gpu_pdev: s.gpu.as_ref().and_then(|g| g.pdev.clone()),
                 gpu_dedicated: s.gpu.as_ref().map(|g| g.dedicated),

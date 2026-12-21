@@ -488,7 +488,7 @@ impl LinuxTmApp {
                                 }
                             }
                             match self.page {
-                                Page::Processes => processes::toolbar(ui, &mut self.processes, &mut self.settings, out),
+                                Page::Processes => processes::toolbar(ui, &mut self.processes, snap, &mut self.settings, out),
                                 Page::Performance => performance::toolbar(ui, &mut self.perf, out),
                                 Page::Services => services::toolbar(ui, &mut self.services, out),
                                 Page::Startup => startup::toolbar(ui, &mut self.startup, out),
@@ -735,39 +735,34 @@ pub fn muted(ui: &egui::Ui) -> Color32 {
 }
 
 /// Turns usage into cell text, as values or percents as chosen under "Resource values".
-/// Percents add up to the column's header total: memory of installed RAM, disk of active time,
-/// network of the link speed.
+/// Percents are parts of the column's header total: memory of installed RAM, disk of the
+/// active time of the disk a process uses most, network of the link speed.
 pub struct Usage {
     mem_total: f64,
-    disk_pct_per_bps: f64,
     /// Bytes per second all links can carry; 0 when no adapter reports its speed.
     pub net_cap: f64,
     mem_pct: bool,
-    disk_pct: bool,
+    /// Disk shows percents: chosen, and the helper measures disk time.
+    pub disk_pct: bool,
     net_pct: bool,
 }
 
 impl Usage {
     pub fn new(snap: &crate::collect::Snapshot, s: &Settings) -> Usage {
-        // Each process gets the share of the busiest disk's active time that its bytes have in all disk traffic.
-        let active = snap.disks.iter().map(|d| d.active.last()).fold(0.0, f32::max) as f64;
-        let device_bps: f64 = snap.disks.iter().map(|d| (d.read.last() + d.write.last()) as f64).sum();
-        let procs_bps: f64 = snap.processes.iter().map(|p| p.disk_bps()).sum();
-        let bps = device_bps.max(procs_bps);
         Usage {
             mem_total: snap.mem.info.total.max(1) as f64,
-            disk_pct_per_bps: if bps > 0.0 { active / bps } else { 0.0 },
             net_cap: snap.nets.iter().filter_map(|n| n.link_mbps).map(|m| m as f64 * 125_000.0).sum(),
             mem_pct: s.values_as_percent,
-            disk_pct: s.disk_as_percent,
+            disk_pct: s.disk_as_percent && snap.disk_times,
             net_pct: s.network_as_percent,
         }
     }
     pub fn mem(&self, bytes: u64) -> String {
         if self.mem_pct { format!("{:.1}%", bytes as f64 / self.mem_total * 100.0) } else { crate::util::fmt_bytes(bytes) }
     }
-    pub fn disk(&self, bps: f64) -> String {
-        if self.disk_pct { format!("{:.1}%", bps * self.disk_pct_per_bps) } else { crate::util::fmt_rate(bps) }
+    /// Stays in MB/s without the helper.
+    pub fn disk(&self, bps: f64, pct: f32) -> String {
+        if self.disk_pct { format!("{pct:.1}%") } else { crate::util::fmt_rate(bps) }
     }
     /// Stays in Mbps when no adapter reports a link speed.
     pub fn net(&self, bps: f64) -> String {
@@ -775,11 +770,18 @@ impl Usage {
     }
 }
 
+/// Why disk percents are not available.
+pub const DISK_TIMES_HINT: &str = "Disk percents need the linuxtm-netd helper of this version. Run ./install.sh without --no-root to install it.";
+
 /// The "Resource values" submenus: Memory, Disk and Network, each as Values or Percents.
-pub fn resource_values_menu(ui: &mut egui::Ui, s: &mut Settings, out: &mut PageOut) {
-    for (label, on) in [("Memory", &mut s.values_as_percent), ("Disk", &mut s.disk_as_percent), ("Network", &mut s.network_as_percent)] {
+pub fn resource_values_menu(ui: &mut egui::Ui, snap: &Snapshot, s: &mut Settings, out: &mut PageOut) {
+    for (label, on, can) in [("Memory", &mut s.values_as_percent, true), ("Disk", &mut s.disk_as_percent, snap.disk_times), ("Network", &mut s.network_as_percent, true)] {
         ui.menu_button(label, |ui| {
-            if ui.radio_value(on, false, "Values").clicked() || ui.radio_value(on, true, "Percents").clicked() {
+            let mut shown = *on && can;
+            let values = ui.radio_value(&mut shown, false, "Values").clicked();
+            let percents = ui.add_enabled_ui(can, |ui| ui.radio_value(&mut shown, true, "Percents").on_disabled_hover_text(DISK_TIMES_HINT).clicked()).inner;
+            if values || percents {
+                *on = shown;
                 out.settings_changed = true;
                 ui.close();
             }
@@ -838,19 +840,15 @@ mod tests {
     fn usage_as_percent() {
         let mut snap = Snapshot::default();
         snap.mem.info.total = 1000 * 1024 * 1024;
-        let mut disk = crate::collect::disk::DiskState::new("sda");
-        disk.active.push(50.0);
-        disk.read.push(3_000_000.0);
-        disk.write.push(1_000_000.0);
-        snap.disks.push(disk);
         let mut s = Settings::default();
         let u = Usage::new(&snap, &s);
-        assert_eq!((u.mem(1024 * 1024), u.disk(1_048_576.0), u.net(1_250_000.0)), ("1.0 MB".into(), "1.0 MB/s".into(), "10.0 Mbps".into()));
+        assert_eq!((u.mem(1024 * 1024), u.disk(1_048_576.0, 5.0), u.net(1_250_000.0)), ("1.0 MB".into(), "1.0 MB/s".into(), "10.0 Mbps".into()));
         (s.values_as_percent, s.disk_as_percent, s.network_as_percent) = (true, true, true);
         let mut u = Usage::new(&snap, &s);
         assert_eq!(u.mem(100 * 1024 * 1024), "10.0%");
-        assert_eq!(u.disk(4_000_000.0), "50.0%", "all traffic = the whole active time");
-        assert_eq!(u.disk(1_000_000.0), "12.5%");
+        assert_eq!(u.disk(1_048_576.0, 5.0), "1.0 MB/s", "helper not running");
+        snap.disk_times = true;
+        assert_eq!(Usage::new(&snap, &s).disk(1_048_576.0, 5.0), "5.0%");
         assert_eq!(u.net(1_250_000.0), "10.0 Mbps", "no link speed known");
         u.net_cap = 125_000_000.0;
         assert_eq!(u.net(1_250_000.0), "1.0%");

@@ -8,8 +8,8 @@
 #   * /usr/local/bin/linuxtm gets the file capabilities cap_sys_ptrace,cap_sys_nice in the
 #     *permitted* set only. LinuxTM switches them on just for its background threads, to read
 #     other users' disk usage and to set High/Realtime priority without a password prompt.
-#   * linuxtm-netd, a small root service, counts network bytes per process with eBPF and
-#     writes them to /run/linuxtm/netstats for the Network column.
+#   * linuxtm-netd, a small root service, counts network bytes and disk time per process with
+#     eBPF and writes them to /run/linuxtm for the Network column and disk percentages.
 set -e
 cd "$(dirname "$0")"
 

@@ -2,6 +2,7 @@
 
 pub mod cpu;
 pub mod disk;
+pub mod diskuse;
 pub mod gpu;
 pub mod history;
 pub mod memory;
@@ -49,6 +50,8 @@ pub struct Snapshot {
     pub self_uid: u32,
     pub interval: Duration,
     pub net_helper: NetHelper,
+    /// The helper measures disk time, so `ProcessInfo::disk_use` is known.
+    pub disk_times: bool,
     pub npus: Vec<npu::NpuState>,
     /// Memory slots/speed from the root helper; None without it.
     pub mem_hw: Option<crate::parse::hwinfo::MemHw>,
@@ -68,6 +71,7 @@ pub enum NetHelper {
 }
 
 pub const NETSTATS_PATH: &str = "/run/linuxtm/netstats";
+pub const DISKSTATS_PATH: &str = "/run/linuxtm/diskstats";
 pub const HWINFO_PATH: &str = "/run/linuxtm/hwinfo";
 
 /// Read the helper's counters if the file is fresh (updated in the last 5 seconds).
@@ -305,6 +309,7 @@ pub struct Collector {
     cpu_static: Arc<CpuStatic>,
     mem: MemState,
     disks: DiskTracker,
+    disk_use: diskuse::DiskUseTracker,
     nets: NetTracker,
     gpu_devs: Vec<GpuDevice>,
     gpus: Vec<GpuState>,
@@ -336,6 +341,7 @@ struct ProcData {
     windows: Arc<HashMap<i32, Vec<String>>>,
     have_windows: bool,
     net_helper: NetHelper,
+    disk_times: bool,
 }
 
 struct Names {
@@ -395,6 +401,7 @@ impl Collector {
             cpu_static: Arc::new(CpuStatic::load()),
             mem: MemState::default(),
             disks: DiskTracker::default(),
+            disk_use: Default::default(),
             nets: NetTracker::default(),
             gpu_devs,
             gpus,
@@ -533,6 +540,13 @@ impl Collector {
             if let Some(pm) = &pmon {
                 merge_pmon(&mut processes, pm);
             }
+            self.disk_use.update(Path::new(DISKSTATS_PATH));
+            if let Some(m) = &self.disk_use.by_pid {
+                for p in &mut processes {
+                    p.disk_use = m.get(&p.pid()).cloned().unwrap_or_default();
+                }
+            }
+            self.pd.disk_times = self.disk_use.by_pid.is_some();
             self.pd.net_helper = net_helper;
             self.pd.processes = Arc::new(processes);
         }
@@ -596,6 +610,7 @@ impl Collector {
             windows: pd.windows.clone(),
             have_windows: pd.have_windows,
             net_helper: pd.net_helper,
+            disk_times: pd.disk_times,
             cpu: self.cpu.clone(),
             cpu_static: self.cpu_static.clone(),
             mem: self.mem.clone(),
