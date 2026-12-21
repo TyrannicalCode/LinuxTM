@@ -1,5 +1,8 @@
 /target
-*.png
-!assets/*.png
 /dist
 /build
+
+# Screenshots belong in docs/screenshots; keep stray captures out.
+*.png
+!assets/*.png
+!docs/screenshots/*.png
