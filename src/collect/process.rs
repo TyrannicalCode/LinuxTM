@@ -16,6 +16,17 @@ pub struct StaticInfo {
     pub cgroup_path: Option<String>,
     pub kernel_thread: bool,
     pub arch: &'static str,
+    /// 32 or 64 (ELF class of the executable).
+    pub bits: Option<u8>,
+}
+
+/// GPU use of one process, summed over its DRM clients.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GpuSample {
+    pub pdev: Option<String>,
+    pub engines: Vec<(String, u64)>,
+    pub dedicated: u64,
+    pub shared: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -35,7 +46,9 @@ pub struct ProcSample {
     pub fds: Option<u32>,
     pub mem: PidStatus,
     pub io: Option<PidIo>,
-    pub gpu_ns: Option<u64>,
+    pub gpu: Option<GpuSample>,
+    /// Run time from /proc/<pid>/schedstat (ns).
+    pub run_ns: Option<u64>,
     pub page_faults: u64,
     /// Total (sent, received) socket bytes from linuxtm-netd; None when the helper is not running.
     pub net: Option<(u64, u64)>,
@@ -58,6 +71,16 @@ pub struct ProcessInfo {
     pub disk_read_bps: f64,
     pub disk_write_bps: f64,
     pub gpu_pct: Option<f32>,
+    /// Per-engine GPU % (engine label, %), busiest first.
+    pub gpu_engines: Vec<(&'static str, f32)>,
+    pub gpu_pdev: Option<String>,
+    pub gpu_dedicated: Option<u64>,
+    pub gpu_shared: Option<u64>,
+    /// Share of all CPU time from schedstat run time (ns precision).
+    pub cycle_pct: Option<f32>,
+    /// Change of working set (bytes) and page faults since the previous sample.
+    pub ws_delta: i64,
+    pub pf_delta: u64,
     /// Sent / received bytes per second; None when per-process network is unavailable.
     pub net_tx_bps: Option<f64>,
     pub net_rx_bps: Option<f64>,
@@ -87,21 +110,27 @@ fn read(p: &Path) -> Option<String> {
     std::fs::read_to_string(p).ok()
 }
 
-fn elf_arch(exe: &Path) -> &'static str {
+fn elf_arch(exe: &Path) -> (&'static str, Option<u8>) {
     use std::io::Read;
     let mut b = [0u8; 20];
     let ok = std::fs::File::open(exe).and_then(|mut f| f.read_exact(&mut b)).is_ok();
     if !ok || &b[..4] != b"\x7fELF" {
-        return "";
+        return ("", None);
     }
-    match u16::from_le_bytes([b[18], b[19]]) {
+    let bits = match b[4] {
+        1 => Some(32),
+        2 => Some(64),
+        _ => None,
+    };
+    let arch = match u16::from_le_bytes([b[18], b[19]]) {
         0x3e => "x64",
         0x03 => "x86",
         0xb7 => "ARM64",
         0x28 => "ARM",
         0xf3 => "RISC-V",
         _ => "other",
-    }
+    };
+    (arch, bits)
 }
 
 fn load_static(dir: &Path, comm: &str, ppid: i32, pid: i32) -> StaticInfo {
@@ -138,7 +167,7 @@ fn load_static(dir: &Path, comm: &str, ppid: i32, pid: i32) -> StaticInfo {
         }
     }
     let cg = read(&dir.join("cgroup")).unwrap_or_default();
-    let arch = exe.as_deref().map(elf_arch).unwrap_or("");
+    let (arch, bits) = exe.as_deref().map(elf_arch).unwrap_or(("", None));
     StaticInfo {
         name,
         cmdline,
@@ -147,14 +176,15 @@ fn load_static(dir: &Path, comm: &str, ppid: i32, pid: i32) -> StaticInfo {
         cgroup_path: pp::parse_cgroup_path(&cg),
         kernel_thread,
         arch,
+        bits,
     }
 }
 
-/// Count fds and sum DRM engine time from fdinfo (deduplicated by drm-client-id).
-fn fds_and_gpu(dir: &Path) -> (Option<u32>, Option<u64>) {
+/// Count fds and collect DRM engine time and GPU memory from fdinfo (deduplicated by drm-client-id).
+fn fds_and_gpu(dir: &Path) -> (Option<u32>, Option<GpuSample>) {
     let Ok(rd) = std::fs::read_dir(dir.join("fd")) else { return (None, None) };
     let mut count = 0u32;
-    let mut gpu: Option<u64> = None;
+    let mut gpu: Option<GpuSample> = None;
     let mut clients: Vec<String> = Vec::new();
     for e in rd.flatten() {
         count += 1;
@@ -162,29 +192,25 @@ fn fds_and_gpu(dir: &Path) -> (Option<u32>, Option<u64>) {
         if !target.as_os_str().as_encoded_bytes().starts_with(b"/dev/dri/") {
             continue;
         }
-        let Some(info) = read(&dir.join("fdinfo").join(e.file_name())) else { continue };
-        let mut client = None;
-        let mut ns = 0u64;
-        let mut has = false;
-        for l in info.lines() {
-            let Some((k, v)) = l.split_once(':') else { continue };
-            if k == "drm-client-id" {
-                client = Some(v.trim().to_string());
-            } else if k.starts_with("drm-engine-") && !k.starts_with("drm-engine-capacity") {
-                has = true;
-                ns += v.trim().trim_end_matches("ns").trim().parse::<u64>().unwrap_or(0);
-            }
-        }
-        if !has {
-            continue;
-        }
-        if let Some(c) = client {
-            if clients.contains(&c) {
+        let Some(info) = read(&dir.join("fdinfo").join(e.file_name())).and_then(|s| pp::parse_drm_fdinfo(&s)) else { continue };
+        if let Some(c) = &info.client_id {
+            if clients.contains(c) {
                 continue;
             }
-            clients.push(c);
+            clients.push(c.clone());
         }
-        *gpu.get_or_insert(0) += ns;
+        let g = gpu.get_or_insert_with(GpuSample::default);
+        if g.pdev.is_none() {
+            g.pdev = info.pdev.clone();
+        }
+        for (name, ns) in info.engines {
+            match g.engines.iter_mut().find(|(n, _)| *n == name) {
+                Some(x) => x.1 += ns,
+                None => g.engines.push((name, ns)),
+            }
+        }
+        g.dedicated += info.dedicated;
+        g.shared += info.shared;
     }
     (Some(count), gpu)
 }
@@ -198,7 +224,8 @@ pub fn sample_pid(root: &Path, pid: i32, cache: Option<&HashMap<(i32, u64), Arc<
         .and_then(|c| c.get(&(pid, st.starttime)).cloned())
         .unwrap_or_else(|| Arc::new(load_static(&dir, &st.comm, st.ppid, pid)));
     let io = if info.kernel_thread { None } else { read(&dir.join("io")).and_then(|s| pp::parse_pid_io(&s)) };
-    let (fds, gpu_ns) = if info.kernel_thread { (None, None) } else { fds_and_gpu(&dir) };
+    let (fds, gpu) = if info.kernel_thread { (None, None) } else { fds_and_gpu(&dir) };
+    let run_ns = if info.kernel_thread { None } else { read(&dir.join("schedstat")).and_then(|s| pp::parse_schedstat(&s)) };
     Some(ProcSample {
         pid,
         ppid: st.ppid,
@@ -213,7 +240,8 @@ pub fn sample_pid(root: &Path, pid: i32, cache: Option<&HashMap<(i32, u64), Arc<
         session: st.session,
         fds,
         io,
-        gpu_ns,
+        gpu,
+        run_ns,
         page_faults: st.minflt + st.majflt,
         net: None,
         mem: status,
@@ -229,6 +257,31 @@ pub fn cpu_pct(prev_ticks: u64, cur_ticks: u64, dt: Duration, clk_tck: u64, ncpu
     }
     let pct = (cur_ticks - prev_ticks) as f64 / (secs * clk_tck as f64 * ncpu.max(1) as f64) * 100.0;
     pct.clamp(0.0, 100.0) as f32
+}
+
+#[derive(Default)]
+struct Extra {
+    engines: Vec<(&'static str, f32)>,
+    cycle: Option<f32>,
+    ws_delta: i64,
+    pf_delta: u64,
+}
+
+/// Per-engine-label GPU % between two samples, busiest first. Engines with the same label
+/// (e.g. two video decoders) are summed and capped at 100.
+pub fn engine_rates(prev: &[(String, u64)], cur: &[(String, u64)], secs: f64) -> Vec<(&'static str, f32)> {
+    let mut out: Vec<(&'static str, f32)> = Vec::new();
+    for (name, ns) in cur {
+        let before = prev.iter().find(|(n, _)| n == name).map(|x| x.1).unwrap_or(*ns);
+        let pct = (ns.saturating_sub(before) as f64 / (secs * 1e9) * 100.0) as f32;
+        let label = super::gpu::engine_label(name);
+        match out.iter_mut().find(|(l, _)| *l == label) {
+            Some(x) => x.1 = (x.1 + pct).min(100.0),
+            None => out.push((label, pct.min(100.0))),
+        }
+    }
+    out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    out
 }
 
 #[derive(Default)]
@@ -252,7 +305,8 @@ impl ProcessTracker {
         let mut cache = HashMap::with_capacity(samples.len());
         for s in samples {
             let key = s.key();
-            let (cpu, rd, wr, gpu, ntx, nrx) = match self.prev.get(&key) {
+            let mut extra = Extra::default();
+            let (cpu, rd, wr, ntx, nrx) = match self.prev.get(&key) {
                 Some((p, t)) => {
                     let dt = now.saturating_duration_since(*t);
                     let secs = dt.as_secs_f64().max(1e-3);
@@ -263,24 +317,29 @@ impl ProcessTracker {
                         ),
                         _ => (0.0, 0.0),
                     };
-                    let gpu = match (p.gpu_ns, s.gpu_ns) {
-                        (Some(a), Some(b)) => Some(((b.saturating_sub(a)) as f64 / (secs * 1e9) * 100.0).min(100.0) as f32),
-                        (_, Some(_)) => Some(0.0),
-                        _ => None,
-                    };
+                    if let (Some(a), Some(b)) = (&p.gpu, &s.gpu) {
+                        extra.engines = engine_rates(&a.engines, &b.engines, secs);
+                    }
+                    if let (Some(a), Some(b)) = (p.run_ns, s.run_ns) {
+                        extra.cycle = Some((b.saturating_sub(a) as f64 / (secs * 1e9 * ncpu.max(1) as f64) * 100.0).clamp(0.0, 100.0) as f32);
+                    }
+                    extra.ws_delta = s.mem.vm_rss as i64 - p.mem.vm_rss as i64;
+                    extra.pf_delta = s.page_faults.saturating_sub(p.page_faults);
                     // A counter that went backwards (helper restarted) counts as no traffic.
                     let (ntx, nrx) = match (p.net, s.net) {
                         (Some(a), Some(b)) => (Some(b.0.saturating_sub(a.0) as f64 / secs), Some(b.1.saturating_sub(a.1) as f64 / secs)),
                         (_, Some(_)) => (Some(0.0), Some(0.0)),
                         _ => (None, None),
                     };
-                    (cpu_pct(p.cpu_ticks, s.cpu_ticks, dt, clk, ncpu), rd, wr, gpu, ntx, nrx)
+                    (cpu_pct(p.cpu_ticks, s.cpu_ticks, dt, clk, ncpu), rd, wr, ntx, nrx)
                 }
                 None => {
                     let z = s.net.map(|_| 0.0);
-                    (0.0, 0.0, 0.0, s.gpu_ns.map(|_| 0.0), z, z)
+                    extra.cycle = s.run_ns.map(|_| 0.0);
+                    (0.0, 0.0, 0.0, z, z)
                 }
             };
+            let gpu = s.gpu.as_ref().map(|_| extra.engines.first().map(|e| e.1).unwrap_or(0.0));
             cache.insert(key, s.info.clone());
             next.insert(key, (s.clone(), now));
             let efficiency = s.nice == 19 && s.policy == crate::sys::SCHED_IDLE;
@@ -291,6 +350,13 @@ impl ProcessTracker {
                 disk_read_bps: rd,
                 disk_write_bps: wr,
                 gpu_pct: gpu,
+                gpu_pdev: s.gpu.as_ref().and_then(|g| g.pdev.clone()),
+                gpu_dedicated: s.gpu.as_ref().map(|g| g.dedicated),
+                gpu_shared: s.gpu.as_ref().map(|g| g.shared),
+                gpu_engines: extra.engines,
+                cycle_pct: extra.cycle,
+                ws_delta: extra.ws_delta,
+                pf_delta: extra.pf_delta,
                 net_tx_bps: ntx,
                 net_rx_bps: nrx,
                 efficiency,
@@ -324,7 +390,8 @@ mod tests {
             fds: None,
             mem: Default::default(),
             io: None,
-            gpu_ns: None,
+            gpu: None,
+            run_ns: None,
             page_faults: 0,
             net: None,
         }
@@ -393,5 +460,18 @@ mod tests {
         let out = t.update(vec![s, fake(8, 1, 0)], Instant::now(), 1);
         assert!(out[0].efficiency);
         assert!(!out[1].efficiency);
+    }
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+    #[test]
+    fn engine_rates_by_label() {
+        let a = vec![("gfx".to_string(), 0), ("dec".to_string(), 0), ("dec_1".to_string(), 0)];
+        let b = vec![("gfx".to_string(), 500_000_000), ("dec".to_string(), 100_000_000), ("dec_1".to_string(), 100_000_000)];
+        let r = engine_rates(&a, &b, 1.0);
+        assert_eq!(r[0], ("3D", 50.0));
+        assert_eq!(r[1], ("Video Decode", 20.0));
     }
 }

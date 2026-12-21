@@ -18,10 +18,17 @@ pub const COLUMNS: &[ColumnDef] = &[
     col("cpu", "CPU", 60.0, true),
     col("private", "Memory (private working set)", 150.0, true),
     col("arch", "Architecture", 90.0, false),
+    col("platform", "Platform", 70.0, false),
+    col("package", "Package name", 160.0, false),
     col("description", "Description", 220.0, false),
     col("ppid", "Parent PID", 80.0, true).asc(),
     col("cputime", "CPU time", 90.0, true),
+    col("cpuutil", "CPU Utility", 80.0, true),
+    col("cycle", "Cycle", 60.0, true),
     col("gpu", "GPU", 60.0, true),
+    col("gpuengine", "GPU engine", 110.0, false),
+    col("gpudedicated", "Dedicated GPU memory", 140.0, true),
+    col("gpushared", "Shared GPU memory", 130.0, true),
     col("cmdline", "Command line", 300.0, false),
     col("path", "Image path name", 240.0, false),
     col("threads", "Threads", 70.0, true),
@@ -31,9 +38,12 @@ pub const COLUMNS: &[ColumnDef] = &[
     col("session", "Session ID", 80.0, true),
     col("ws", "Working set (memory)", 140.0, true),
     col("peakws", "Peak working set", 120.0, true),
+    col("wsdelta", "Working set delta", 120.0, true),
+    col("activepriv", "Memory (active private working set)", 200.0, true),
     col("commit", "Commit size", 100.0, true),
     col("shared", "Memory (shared)", 110.0, true),
     col("pagefaults", "Page faults", 100.0, true),
+    col("pfdelta", "PF delta", 70.0, true),
     col("ioread", "I/O reads", 90.0, true),
     col("iowrite", "I/O writes", 90.0, true),
     col("ioreadbytes", "I/O read bytes", 110.0, true),
@@ -46,6 +56,8 @@ pub const COLUMNS: &[ColumnDef] = &[
     col("unit", "systemd unit", 180.0, false),
     col("start", "Start time", 130.0, false),
     col("elevated", "Elevated", 70.0, false),
+    col("powerthrottle", "Power throttling", 110.0, false),
+    col("shstk", "Hardware-enforced stack protection", 220.0, false),
 ];
 
 pub struct State {
@@ -77,6 +89,22 @@ fn dash() -> String {
 }
 
 /// (display text, numeric sort key)
+/// The 2025 "CPU Utility" column: utilisation scaled by current / base frequency, capped at 100.
+pub fn cpu_utility(cpu_pct: f32, cur_mhz: f32, base_mhz: Option<f32>) -> f32 {
+    match base_mhz.filter(|b| *b > 0.0 && cur_mhz > 0.0) {
+        Some(b) => (cpu_pct * cur_mhz / b).min(100.0),
+        None => cpu_pct,
+    }
+}
+
+fn signed_bytes(v: i64) -> String {
+    if v < 0 {
+        format!("-{}", util::fmt_bytes(v.unsigned_abs()))
+    } else {
+        util::fmt_bytes(v as u64)
+    }
+}
+
 pub fn value(id: &str, p: &ProcessInfo, snap: &Snapshot) -> (String, f64) {
     let s = &p.sample;
     let opt = |v: Option<u64>| v.map(|x| (x.to_string(), x as f64)).unwrap_or((dash(), -1.0));
@@ -95,6 +123,28 @@ pub fn value(id: &str, p: &ProcessInfo, snap: &Snapshot) -> (String, f64) {
         "description" => (snap.descriptions.get(&s.pid).cloned().unwrap_or_else(|| if s.info.kernel_thread { "Kernel thread".into() } else { String::new() }), 0.0),
         "ppid" => (s.ppid.to_string(), s.ppid as f64),
         "cputime" => (util::fmt_hms(p.cpu_time), p.cpu_time.as_secs_f64()),
+        "cpuutil" => {
+            let v = cpu_utility(p.cpu_pct, snap.cpu.speed_mhz, snap.cpu_static.base_mhz);
+            (format!("{v:02.0}"), v as f64)
+        }
+        "cycle" => p.cycle_pct.map(|c| (format!("{c:02.0}"), c as f64)).unwrap_or((dash(), -1.0)),
+        "wsdelta" => (signed_bytes(p.ws_delta), p.ws_delta as f64),
+        "activepriv" => bytes(if matches!(s.state, 'T' | 't') { 0 } else { p.private_bytes }),
+        "pfdelta" => (p.pf_delta.to_string(), p.pf_delta as f64),
+        "platform" => (s.info.bits.map(|b| format!("{b}-bit")).unwrap_or_default(), s.info.bits.unwrap_or(0) as f64),
+        "package" => (super::package_of(p).unwrap_or_default(), 0.0),
+        "gpuengine" => (super::gpu_engine_text(snap, std::iter::once(p)).unwrap_or_default(), 0.0),
+        "gpudedicated" => p.gpu_dedicated.map(bytes).unwrap_or((dash(), -1.0)),
+        "gpushared" => p.gpu_shared.map(bytes).unwrap_or((dash(), -1.0)),
+        "powerthrottle" => ((if p.efficiency { "Enabled" } else { "Disabled" }).into(), p.efficiency as u8 as f64),
+        "shstk" => (
+            match s.mem.shstk {
+                Some(true) => "Active".into(),
+                Some(false) => "Disabled".into(),
+                None => dash(),
+            },
+            0.0,
+        ),
         "gpu" => p.gpu_pct.map(|g| (format!("{g:.0}"), g as f64)).unwrap_or((dash(), -1.0)),
         "cmdline" => (s.info.cmdline.join(" "), 0.0),
         "path" => (s.info.exe.as_ref().map(|e| e.display().to_string()).unwrap_or_default(), 0.0),
@@ -156,7 +206,7 @@ pub fn process_menu(ui: &mut egui::Ui, p: &ProcessInfo, snap: &Snapshot, setting
     }
     ui.separator();
     if ui.add(egui::Button::new("Efficiency mode").selected(p.efficiency)).clicked() {
-        out.actions.push(Action::Efficiency { pid, on: !p.efficiency });
+        out.efficiency(settings, &name, vec![pid], !p.efficiency);
         ui.close();
     }
     ui.menu_button("Set priority", |ui| {
@@ -334,5 +384,12 @@ mod tests {
     fn statuses() {
         assert_eq!(super::status_text('T'), "Suspended");
         assert_eq!(super::status_text('R'), "Running");
+    }
+    #[test]
+    fn cpu_utility_scales_by_frequency() {
+        assert_eq!(super::cpu_utility(20.0, 3000.0, Some(2000.0)), 30.0);
+        assert_eq!(super::cpu_utility(90.0, 4000.0, Some(2000.0)), 100.0);
+        assert_eq!(super::cpu_utility(20.0, 0.0, None), 20.0);
+        assert_eq!(super::signed_bytes(-2048), "-2.0 KB");
     }
 }

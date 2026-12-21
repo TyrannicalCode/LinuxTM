@@ -16,6 +16,7 @@ pub const COLUMNS: &[ColumnDef] = &[
     col("name", "Name", 300.0, false),
     col("type", "Type", 90.0, false),
     col("status", "Status", 120.0, false),
+    col("publisher", "Publisher", 150.0, false),
     col("pid", "PID", 70.0, true).asc(),
     col("procname", "Process name", 130.0, false),
     col("cmdline", "Command line", 260.0, false),
@@ -24,6 +25,7 @@ pub const COLUMNS: &[ColumnDef] = &[
     col("disk", "Disk", 80.0, true),
     col("network", "Network", 80.0, true),
     col("gpu", "GPU", 60.0, true),
+    col("gpuengine", "GPU engine", 110.0, false),
     col("power", "Power usage", 100.0, false).desc(),
     col("powertrend", "Power usage trend", 120.0, false).desc(),
 ];
@@ -142,6 +144,14 @@ fn cmp_rows(a: &Row, b: &Row, sort: &SortState, snap: &Snapshot) -> std::cmp::Or
         "gpu" => a.gpu.unwrap_or(-1.0).partial_cmp(&b.gpu.unwrap_or(-1.0)).unwrap_or(Ordering::Equal),
         "pid" => a.pid.cmp(&b.pid),
         "status" => a.status.cmp(&b.status),
+        "publisher" => {
+            let f = |r: &Row| r.pid.and_then(|p| snap.proc(p)).and_then(super::publisher_of).unwrap_or_default();
+            f(a).cmp(&f(b))
+        }
+        "gpuengine" => {
+            let f = |r: &Row| super::gpu_engine_text(snap, r.pids.iter().filter_map(|p| snap.proc(*p))).unwrap_or_default();
+            f(a).cmp(&f(b))
+        }
         "procname" | "cmdline" => {
             let n = |r: &Row| r.pid.and_then(|p| snap.proc(p)).map(|p| p.sample.info.name.to_lowercase()).unwrap_or_default();
             n(a).cmp(&n(b))
@@ -322,6 +332,12 @@ fn row_menu(ui: &mut egui::Ui, r: &Row, st: &mut State, snap: &Snapshot, setting
         out.actions.push(if group { Action::EndTree { pid, starttime: r.starttime } } else { Action::EndTask { pid, starttime: r.starttime } });
         ui.close();
     }
+    if let Some(p) = p {
+        if crate::actions::restart_argv(&p.sample.info.name).is_some() && ui.button("Restart").clicked() {
+            out.actions.push(Action::RestartShell { pid, starttime: r.starttime, name: p.sample.info.name.clone() });
+            ui.close();
+        }
+    }
     ui.menu_button("Resource values", |ui| {
         ui.menu_button("Memory", |ui| {
             if ui.radio_value(&mut settings.values_as_percent, false, "Values").clicked() || ui.radio_value(&mut settings.values_as_percent, true, "Percents").clicked() {
@@ -333,9 +349,7 @@ fn row_menu(ui: &mut egui::Ui, r: &Row, st: &mut State, snap: &Snapshot, setting
     if let Some(p) = p {
         let on = p.efficiency;
         if ui.add(egui::Button::new("Efficiency mode").selected(on)).clicked() {
-            for &q in &r.pids {
-                out.actions.push(Action::Efficiency { pid: q, on: !on });
-            }
+            out.efficiency(settings, &snap.name_of(pid), r.pids.clone(), !on);
             ui.close();
         }
         if p.sample.state == 'T' {
@@ -575,6 +589,8 @@ fn cell(ui: &mut egui::Ui, c: &ColumnDef, r: &Row, snap: &Snapshot, settings: &S
         }
         "pid" => table::cell_text(ui, true, if r.kind == RowKind::Parent { String::new() } else { r.pid.map(|p| p.to_string()).unwrap_or_default() }),
         "procname" => table::cell_text(ui, false, p.map(|p| p.sample.info.name.clone()).unwrap_or_default()),
+        "publisher" => table::cell_text(ui, false, p.and_then(super::publisher_of).unwrap_or_default()),
+        "gpuengine" => table::cell_text(ui, false, super::gpu_engine_text(snap, r.pids.iter().filter_map(|pid| snap.proc(*pid))).unwrap_or_default()),
         "cmdline" => table::cell_text(ui, false, p.map(|p| p.sample.info.cmdline.join(" ")).unwrap_or_default()),
         "cpu" => {
             table::heat_bg(ui, r.cpu / 50.0);
@@ -672,7 +688,8 @@ mod tests {
                 fds: None,
                 mem: Default::default(),
                 io: None,
-                gpu_ns: None,
+                gpu: None,
+                run_ns: None,
                 page_faults: 0,
                 net: None,
             },
@@ -680,6 +697,13 @@ mod tests {
             disk_read_bps: 0.0,
             disk_write_bps: 0.0,
             gpu_pct: None,
+            gpu_engines: vec![],
+            gpu_pdev: None,
+            gpu_dedicated: None,
+            gpu_shared: None,
+            cycle_pct: None,
+            ws_delta: 0,
+            pf_delta: 0,
             net_tx_bps: None,
             net_rx_bps: None,
             cpu_time: Duration::ZERO,

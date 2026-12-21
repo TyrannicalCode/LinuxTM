@@ -6,6 +6,7 @@ pub mod gpu;
 pub mod history;
 pub mod memory;
 pub mod net;
+pub mod npu;
 pub mod process;
 
 use crate::apps::{Classifier, ProcKind, X11};
@@ -44,6 +45,11 @@ pub struct Snapshot {
     pub self_uid: u32,
     pub interval: Duration,
     pub net_helper: NetHelper,
+    pub npus: Vec<npu::NpuState>,
+    /// Memory slots/speed from the root helper; None without it.
+    pub mem_hw: Option<crate::parse::hwinfo::MemHw>,
+    /// NetworkManager says the current connection is metered.
+    pub metered: Option<bool>,
 }
 
 /// State of the per-process network helper (linuxtm-netd).
@@ -58,6 +64,7 @@ pub enum NetHelper {
 }
 
 pub const NETSTATS_PATH: &str = "/run/linuxtm/netstats";
+pub const HWINFO_PATH: &str = "/run/linuxtm/hwinfo";
 
 /// Read the helper's counters if the file is fresh (updated in the last 5 seconds).
 pub fn read_netstats(path: &Path) -> (NetHelper, HashMap<i32, (u64, u64)>) {
@@ -99,10 +106,74 @@ pub enum CollectorCmd {
 #[derive(Default)]
 struct SlowData {
     nvidia: Vec<NvidiaRow>,
-    /// Per-process GPU % from `nvidia-smi pmon` (proprietary NVIDIA driver has no DRM fdinfo).
-    nv_pmon: Option<HashMap<i32, f32>>,
-    ssid: Option<String>,
+    /// Per-process GPU use from `nvidia-smi pmon` (proprietary NVIDIA driver has no DRM fdinfo).
+    nv_pmon: Option<HashMap<i32, gpu::PmonRow>>,
+    net: net::NetExtra,
+    metered: Option<bool>,
+    gl_version: Option<String>,
+    vulkan_version: Option<String>,
 }
+
+/// NetworkManager's global Metered property: 1 yes, 3 guess-yes, 2 no, 4 guess-no, 0 unknown.
+pub fn parse_nm_metered(s: &str) -> Option<bool> {
+    let n: u32 = s.split(|c: char| !c.is_ascii_digit()).rfind(|t| !t.is_empty())?.parse().ok()?;
+    match n {
+        1 | 3 => Some(true),
+        2 | 4 => Some(false),
+        _ => None,
+    }
+}
+
+fn slow_loop(slow: Arc<Mutex<SlowData>>, want_nv: bool) {
+    crate::sys::raise_thread_caps();
+    let have = |c: &str| crate::util::which(c).is_some();
+    let (nmcli, gdbus) = (have("nmcli"), have("gdbus"));
+    let gl = if have("glxinfo") { crate::util::run_capture("glxinfo", &["-B"]).and_then(|s| gpu::parse_glxinfo_version(&s)) } else { None };
+    let vk = if have("vulkaninfo") { crate::util::run_capture("vulkaninfo", &["--summary"]).and_then(|s| gpu::parse_vulkan_version(&s)) } else { None };
+    let mut n = 0u64;
+    loop {
+        let nv = if want_nv {
+            crate::util::run_capture(
+                "nvidia-smi",
+                &["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,driver_version,pci.bus_id", "--format=csv,noheader,nounits"],
+            )
+            .map(|s| gpu::parse_nvidia_smi(&s))
+            .unwrap_or_default()
+        } else {
+            vec![]
+        };
+        let pmon = if want_nv { crate::util::run_capture("nvidia-smi", &["pmon", "-c", "1", "-s", "um"]).and_then(|s| gpu::parse_nvidia_pmon(&s)) } else { None };
+        let mut extra = net::NetExtra { resolv_domain: net::parse_resolv_domain(&read("/etc/resolv.conf")), ..Default::default() };
+        if nmcli {
+            extra.wifi = crate::util::run_capture("nmcli", &["-t", "-f", "active,ssid,signal", "dev", "wifi"]).and_then(|s| net::parse_nmcli_wifi(&s));
+            extra.domains = crate::util::run_capture("nmcli", &["-t", "-f", "GENERAL.DEVICE,IP4.DOMAIN", "dev", "show"]).map(|s| net::parse_nmcli_domains(&s)).unwrap_or_default();
+        }
+        let metered = if gdbus {
+            crate::util::run_capture(
+                "gdbus",
+                &[
+                    "call", "--system", "--dest", "org.freedesktop.NetworkManager", "--object-path", "/org/freedesktop/NetworkManager", "--method",
+                    "org.freedesktop.DBus.Properties.Get", "org.freedesktop.NetworkManager", "Metered",
+                ],
+            )
+            .and_then(|s| parse_nm_metered(&s))
+        } else {
+            None
+        };
+        if let Ok(mut g) = slow.lock() {
+            g.nvidia = nv;
+            g.nv_pmon = pmon;
+            g.net = extra;
+            g.metered = metered;
+            g.gl_version = gl.clone();
+            g.vulkan_version = vk.clone();
+        }
+        n += 1;
+        // Without NVIDIA the remaining sources change slowly.
+        std::thread::sleep(Duration::from_secs(if want_nv || n < 3 { 2 } else { 5 }));
+    }
+}
+
 
 pub struct Collector {
     seq: u64,
@@ -120,6 +191,8 @@ pub struct Collector {
     x11: Option<X11>,
     users: Arc<HashMap<u32, String>>,
     slow: Arc<Mutex<SlowData>>,
+    npus: Vec<npu::NpuState>,
+    mem_hw: Option<crate::parse::hwinfo::MemHw>,
     tick: u64,
     interval: Duration,
 }
@@ -142,42 +215,9 @@ impl Collector {
         let gpus = gpu_devs.iter().enumerate().map(|(i, d)| GpuState::new(i, d)).collect();
         let slow = Arc::new(Mutex::new(SlowData::default()));
         let want_nv = gpu_devs.iter().any(|d| d.vendor == gpu::GpuVendor::Nvidia) && crate::util::which("nvidia-smi").is_some();
-        let want_ssid = crate::util::which("nmcli").is_some();
-        if want_nv || want_ssid {
+        {
             let slow = slow.clone();
-            std::thread::Builder::new()
-                .name("linuxtm-slow".into())
-                .spawn(move || loop {
-                    crate::sys::raise_thread_caps();
-                    let nv = if want_nv {
-                        crate::util::run_capture(
-                            "nvidia-smi",
-                            &[
-                                "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,driver_version,pci.bus_id",
-                                "--format=csv,noheader,nounits",
-                            ],
-                        )
-                        .map(|s| gpu::parse_nvidia_smi(&s))
-                        .unwrap_or_default()
-                    } else {
-                        vec![]
-                    };
-                    let pmon = if want_nv { crate::util::run_capture("nvidia-smi", &["pmon", "-c", "1", "-s", "u"]).and_then(|s| gpu::parse_nvidia_pmon(&s)) } else { None };
-                    let ssid = if want_ssid {
-                        crate::util::run_capture("nmcli", &["-t", "-f", "active,ssid", "dev", "wifi"]).and_then(|s| {
-                            s.lines().find_map(|l| l.strip_prefix("yes:").or_else(|| l.strip_prefix("ja:")).map(str::to_string))
-                        })
-                    } else {
-                        None
-                    };
-                    if let Ok(mut g) = slow.lock() {
-                        g.nvidia = nv;
-                        g.nv_pmon = pmon;
-                        g.ssid = ssid;
-                    }
-                    std::thread::sleep(Duration::from_secs(2));
-                })
-                .ok();
+            std::thread::Builder::new().name("linuxtm-slow".into()).spawn(move || slow_loop(slow, want_nv)).ok();
         }
         Collector {
             seq: 0,
@@ -195,6 +235,8 @@ impl Collector {
             x11: X11::connect(),
             users: load_users(),
             slow,
+            npus: npu::detect_npus(Path::new("/sys")),
+            mem_hw: None,
             tick: 0,
             interval: Duration::from_secs(1),
         }
@@ -243,14 +285,33 @@ impl Collector {
         // Memory, disks, network
         self.mem.update(pp::parse_meminfo(&read("/proc/meminfo")));
         self.disks.update(&read("/proc/diskstats"), dt);
-        let (nv, pmon, ssid) = self.slow.lock().map(|g| (g.nvidia.clone(), g.nv_pmon.clone(), g.ssid.clone())).unwrap_or_default();
+        let (nv, pmon, netx, metered, gl, vk) = self
+            .slow
+            .lock()
+            .map(|g| (g.nvidia.clone(), g.nv_pmon.clone(), g.net.clone(), g.metered, g.gl_version.clone(), g.vulkan_version.clone()))
+            .unwrap_or_default();
         if let Some(pm) = &pmon {
             for p in processes.iter_mut().filter(|p| !p.sample.info.kernel_thread) {
-                let v = pm.get(&p.pid()).copied().unwrap_or(0.0);
-                p.gpu_pct = Some(p.gpu_pct.map_or(v, |g| g.max(v)));
+                let r = pm.get(&p.pid()).copied().unwrap_or_default();
+                p.gpu_pct = Some(p.gpu_pct.map_or(r.sm, |g| g.max(r.sm)));
+                if p.gpu_engines.is_empty() {
+                    let mut e = vec![("3D", r.sm), ("Video Encode", r.enc), ("Video Decode", r.dec)];
+                    e.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    p.gpu_engines = e;
+                }
+                if r.fb > 0 || p.gpu_dedicated.is_none() {
+                    p.gpu_dedicated = Some(p.gpu_dedicated.unwrap_or(0).max(r.fb));
+                }
             }
         }
-        self.nets.update(&read("/proc/net/dev"), dt, ssid.as_deref());
+        self.nets.update(&read("/proc/net/dev"), dt, &netx);
+        self.cpu.update_nodes(&self.cpu_static.numa);
+        for n in &mut self.npus {
+            n.update(dt);
+        }
+        if self.tick % 30 == 1 {
+            self.mem_hw = std::fs::read_to_string(HWINFO_PATH).ok().map(|s| crate::parse::hwinfo::parse(&s));
+        }
 
         // GPU: fdinfo sum as fallback utilisation when the driver exposes nothing else
         let fd_sum: Option<f32> = {
@@ -260,6 +321,23 @@ impl Collector {
         let single = self.gpu_devs.len() == 1;
         for (st, dev) in self.gpus.iter_mut().zip(&self.gpu_devs) {
             st.update(dev, &nv, if single { fd_sum } else { None });
+            // Device engine use = sum over the processes on this GPU.
+            let mut eng: Vec<(&'static str, f32)> = Vec::new();
+            for p in processes.iter().filter(|p| single || p.gpu_pdev.as_deref().is_some_and(|d| d.ends_with(&st.pci_slot.to_lowercase()))) {
+                for (l, v) in &p.gpu_engines {
+                    match eng.iter_mut().find(|e| e.0 == *l) {
+                        Some(e) => e.1 += v,
+                        None => eng.push((l, *v)),
+                    }
+                }
+            }
+            if dev.vendor == gpu::GpuVendor::Nvidia && !nv.is_empty() {
+                eng.retain(|e| e.0 != "3D");
+                eng.push(("3D", st.util.last()));
+            }
+            st.update_engines(&eng);
+            st.gl_version = gl.clone();
+            st.vulkan_version = vk.clone();
         }
 
         // Classification
@@ -308,6 +386,9 @@ impl Collector {
             self_uid,
             interval: self.interval,
             net_helper,
+            npus: self.npus.clone(),
+            mem_hw: self.mem_hw.clone(),
+            metered,
         }
     }
 
@@ -385,5 +466,15 @@ mod tests {
         assert!(s.proc(std::process::id() as i32).is_some());
         assert_eq!(s.cpu.total.len(), 2);
         assert!(s.mem.info.total > 0);
+    }
+}
+
+#[cfg(test)]
+mod metered_tests {
+    #[test]
+    fn nm_metered_values() {
+        assert_eq!(super::parse_nm_metered("(<uint32 1>,)"), Some(true));
+        assert_eq!(super::parse_nm_metered("(<uint32 4>,)"), Some(false));
+        assert_eq!(super::parse_nm_metered("(<uint32 0>,)"), None);
     }
 }

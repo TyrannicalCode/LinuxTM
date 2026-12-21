@@ -73,6 +73,15 @@ pub struct PageOut {
 }
 
 impl PageOut {
+    /// Turn Efficiency mode on or off for `pids`, asking first (turning on only) when the user wants that.
+    pub fn efficiency(&mut self, settings: &Settings, name: &str, pids: Vec<i32>, on: bool) {
+        if on && settings.confirm_efficiency {
+            self.dialogs.push(Dialog::Efficiency { name: name.to_string(), pids, dont_ask: false });
+        } else {
+            self.actions.extend(pids.into_iter().map(|pid| Action::Efficiency { pid, on }));
+        }
+    }
+
     /// End a process, asking first when the user wants confirmation.
     pub fn end_task(&mut self, settings: &Settings, name: &str, action: Action) {
         if settings.confirm_end_task {
@@ -105,7 +114,13 @@ pub struct LinuxTmApp {
     nav_collapsed: bool,
     history: AppHistory,
     history_saved: Instant,
-    raise_rx: Option<Receiver<()>>,
+    /// Snapshot held while Ctrl alone is pressed, so a moving list can be read.
+    frozen: Option<std::sync::Arc<Snapshot>>,
+    raise_rx: Option<Receiver<Option<Page>>>,
+    tray: Option<crate::tray::TrayHandle>,
+    notify_rx: Option<Receiver<String>>,
+    /// True while the window is minimized and hidden from the taskbar.
+    hidden_from_taskbar: bool,
     applied_on_top: Option<bool>,
     cmd_width: f32,
     pub processes: processes::State,
@@ -118,7 +133,7 @@ pub struct LinuxTmApp {
 }
 
 impl LinuxTmApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, start: Option<Page>, raise_rx: Option<Receiver<()>>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, start: Option<Page>, raise_rx: Option<Receiver<Option<Page>>>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, settings.theme);
         let collector = CollectorHandle::spawn(cc.egui_ctx.clone(), settings.update_speed);
@@ -134,7 +149,11 @@ impl LinuxTmApp {
             nav_collapsed: false,
             history: AppHistory::load(&crate::app_history::default_path()),
             history_saved: Instant::now(),
+            frozen: None,
             raise_rx,
+            tray: if settings.tray_icon { crate::tray::TrayHandle::spawn(&cc.egui_ctx, settings.always_on_top) } else { None },
+            hidden_from_taskbar: false,
+            notify_rx: crate::notify_watch::spawn(cc.egui_ctx.clone()),
             applied_on_top: None,
             cmd_width: 0.0,
             processes: Default::default(),
@@ -226,23 +245,29 @@ impl LinuxTmApp {
     fn shortcuts(&mut self, ctx: &egui::Context, snap: &Snapshot, out: &mut PageOut) {
         let typing = ctx.memory(|m| m.focused().is_some());
         let modal = !self.dialogs.is_empty();
-        let (ctrl_f, ctrl_n, del, f5, esc, alt_e, tab_next, tab_prev) = ctx.input_mut(|i| {
+        let (ctrl_f, ctrl_n, del, f5, esc, alt_e, tab_next, tab_prev, alt_v) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::F),
-                i.consume_key(egui::Modifiers::COMMAND, egui::Key::N),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::N) || i.consume_key(egui::Modifiers::ALT, egui::Key::N),
                 !typing && i.key_pressed(egui::Key::Delete),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::F5),
                 i.key_pressed(egui::Key::Escape),
                 i.consume_key(egui::Modifiers::ALT, egui::Key::E),
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::Tab),
                 i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Tab),
+                i.consume_key(egui::Modifiers::ALT, egui::Key::V),
             )
         });
+        if alt_v && !modal && matches!(self.page, Page::Processes | Page::Details | Page::Users) {
+            if let Some(p) = self.selected.and_then(|pid| snap.proc(pid)) {
+                out.efficiency(&self.settings, &snap.name_of(p.pid()), vec![p.pid()], !p.efficiency);
+            }
+        }
         if ctrl_f {
             ctx.memory_mut(|m| m.request_focus(egui::Id::unique("linuxtm-search")));
         }
         if ctrl_n {
-            out.dialogs.push(Dialog::RunTask { cmd: String::new(), admin: false });
+            out.dialogs.push(dialogs::run_task());
         }
         if f5 {
             self.collector.refresh_now();
@@ -401,7 +426,7 @@ impl LinuxTmApp {
                             ui.add_space((ui.available_width() - self.cmd_width).max(0.0));
                             let start = ui.cursor().left();
                             if self.page != Page::Settings && ui.button("➕ Run new task").on_hover_text("Ctrl+N").clicked() {
-                                out.dialogs.push(Dialog::RunTask { cmd: String::new(), admin: false });
+                                out.dialogs.push(dialogs::run_task());
                             }
                             if proc_page {
                                 let sel = self.selected.and_then(|pid| snap.proc(pid));
@@ -416,7 +441,7 @@ impl LinuxTmApp {
                                     .clicked()
                                 {
                                     if let Some(p) = sel {
-                                        out.actions.push(Action::Efficiency { pid: p.pid(), on: !on });
+                                        out.efficiency(&self.settings, &snap.name_of(p.pid()), vec![p.pid()], !on);
                                     }
                                 }
                             }
@@ -427,7 +452,7 @@ impl LinuxTmApp {
                                 Page::Startup => startup::toolbar(ui, &mut self.startup, out),
                                 Page::AppHistory => app_history::toolbar(ui, &mut self.history, out),
                                 Page::Details => details::toolbar(ui, &mut self.details, &mut self.settings, out),
-                                Page::Users => users::toolbar(ui, &mut self.users, out),
+                                Page::Users => users::toolbar(ui, &mut self.users, &mut self.settings, out),
                                 Page::Settings => {}
                             }
                             self.cmd_width = ui.cursor().left() - start;
@@ -496,11 +521,54 @@ impl LinuxTmApp {
     }
 }
 
+impl LinuxTmApp {
+    /// Tray icon: refresh the meter, run menu commands, and hide from the taskbar when minimized.
+    fn tray_tick(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        let Some(tray) = &mut self.tray else { return };
+        tray.set(snap.cpu.total.last(), snap.mem.used.last(), self.settings.always_on_top);
+        let cmds: Vec<_> = tray.rx.try_iter().collect();
+        for c in cmds {
+            match c {
+                crate::tray::TrayCmd::Open => {
+                    self.hidden_from_taskbar = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                crate::tray::TrayCmd::ToggleOnTop => {
+                    self.settings.always_on_top = !self.settings.always_on_top;
+                    self.save_settings();
+                }
+                crate::tray::TrayCmd::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+        }
+        let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+        let want_hidden = minimized && self.settings.hide_when_minimized;
+        if want_hidden != self.hidden_from_taskbar {
+            if let Some(x) = crate::apps::X11::connect() {
+                x.set_skip_taskbar(std::process::id() as i32, want_hidden);
+            }
+            self.hidden_from_taskbar = want_hidden;
+        }
+        if minimized {
+            // Keep the meter moving while minimized.
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+}
+
 impl eframe::App for LinuxTmApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if let Some(rx) = &self.raise_rx {
-            if rx.try_recv().is_ok() {
+            if let Ok(page) = rx.try_recv() {
+                if let Some(p) = page {
+                    self.page = p;
+                }
+                self.hidden_from_taskbar = false;
+                if let Some(x) = crate::apps::X11::connect() {
+                    x.set_skip_taskbar(std::process::id() as i32, false);
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -515,9 +583,23 @@ impl eframe::App for LinuxTmApp {
             }));
         }
         self.handle_results();
-        let snap = self.collector.snapshot();
-        let classify = processes::app_owner_fn(&snap);
-        self.history.record(&snap, &classify);
+        let live = self.collector.snapshot();
+        self.tray_tick(&ctx, &live);
+        let classify = processes::app_owner_fn(&live);
+        self.history.record(&live, &classify, self.settings.history_all_processes);
+        if let Some(rx) = &self.notify_rx {
+            for app in rx.try_iter() {
+                self.history.add_notification(&app);
+            }
+        }
+        // Holding Ctrl by itself pauses the display (like the classic task manager).
+        let ctrl_alone = ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.keys_down.is_empty() && !i.pointer.any_down());
+        if ctrl_alone && self.dialogs.is_empty() {
+            self.frozen.get_or_insert_with(|| live.clone());
+        } else {
+            self.frozen = None;
+        }
+        let snap = self.frozen.clone().unwrap_or(live);
         if self.history_saved.elapsed() > Duration::from_secs(60) {
             let _ = self.history.save(&crate::app_history::default_path());
             self.history_saved = Instant::now();
@@ -548,7 +630,7 @@ impl eframe::App for LinuxTmApp {
                 match self.page {
                     Page::Processes => processes::show(ui, &mut self.processes, &snap, &mut self.settings, &search, &mut self.selected, &mut out),
                     Page::Performance => performance::show(ui, &mut self.perf, &snap, &self.settings, &mut out),
-                    Page::AppHistory => app_history::show(ui, &mut self.app_hist, &self.history, &snap, &search),
+                    Page::AppHistory => app_history::show(ui, &mut self.app_hist, &self.history, &snap, &self.settings, &search),
                     Page::Startup => startup::show(ui, &mut self.startup, &search, &mut out),
                     Page::Users => users::show(ui, &mut self.users, &snap, &self.settings, &search, &mut self.selected, &mut out),
                     Page::Details => details::show(ui, &mut self.details, &snap, &mut self.settings, &search, &mut self.selected, &mut out),
@@ -561,9 +643,10 @@ impl eframe::App for LinuxTmApp {
         self.toasts(&ctx);
 
         let mut more = PageOut::default();
-        dialogs::show(&ctx, &mut self.dialogs, &snap, &mut more);
+        dialogs::show(&ctx, &mut self.dialogs, &snap, &mut self.settings, &mut more);
         out.actions.extend(more.actions);
         out.dialogs.extend(more.dialogs);
+        out.settings_changed |= more.settings_changed;
         self.apply_out(&ctx, out);
     }
 
@@ -592,4 +675,28 @@ pub fn net_unavailable_text(snap: &crate::collect::Snapshot) -> &'static str {
         crate::collect::NetHelper::Stale => "The network usage helper (linuxtm-netd) has stopped updating. Check: systemctl status linuxtm-netd",
         _ => "Per-process network usage needs the linuxtm-netd helper. Run ./install.sh without --no-root to install it.",
     }
+}
+
+/// "GPU 0 - 3D": the busiest engine of a process (or several), with the GPU's index.
+pub fn gpu_engine_text<'a>(snap: &crate::collect::Snapshot, procs: impl Iterator<Item = &'a crate::collect::process::ProcessInfo>) -> Option<String> {
+    let mut best: Option<(&'static str, f32, Option<&str>)> = None;
+    for p in procs {
+        if let Some((l, v)) = p.gpu_engines.first() {
+            if best.is_none_or(|b| *v > b.1) {
+                best = Some((l, *v, p.gpu_pdev.as_deref()));
+            }
+        }
+    }
+    let (label, _, pdev) = best?;
+    let idx = pdev.and_then(|d| snap.gpus.iter().position(|g| !g.pci_slot.is_empty() && d.ends_with(&g.pci_slot.to_lowercase()))).unwrap_or(0);
+    Some(format!("GPU {idx} - {label}"))
+}
+
+/// Publisher (package maintainer or vendor) of a process's executable.
+pub fn publisher_of(p: &crate::collect::process::ProcessInfo) -> Option<String> {
+    crate::packages::for_process(p.sample.info.exe.as_deref(), p.sample.info.cgroup_unit.as_deref()).and_then(|i| i.publisher)
+}
+
+pub fn package_of(p: &crate::collect::process::ProcessInfo) -> Option<String> {
+    crate::packages::for_process(p.sample.info.exe.as_deref(), p.sample.info.cgroup_unit.as_deref()).map(|i| i.package)
 }

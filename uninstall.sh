@@ -2,6 +2,7 @@
 # Remove LinuxTM: the user install, and the system parts if they are present.
 BIN="${XDG_BIN_HOME:-$HOME/.local/bin}"
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/linuxtm-startup-recorder.desktop"
 rm -f "$BIN/linuxtm" "$DATA/applications/linuxtm.desktop" "$DATA/icons/hicolor/scalable/apps/linuxtm.svg"
 
 if [ -e /usr/local/bin/linuxtm ] || [ -e /usr/local/libexec/linuxtm-netd ] || [ -e /etc/systemd/system/linuxtm-netd.service ]; then

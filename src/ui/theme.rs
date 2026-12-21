@@ -13,6 +13,7 @@ pub const MEMORY: Color32 = Color32::from_rgb(0x92, 0x2C, 0xB2);
 pub const DISK: Color32 = Color32::from_rgb(0x56, 0xA0, 0x1E);
 pub const NET: Color32 = Color32::from_rgb(0xB0, 0x60, 0x14);
 pub const GPU: Color32 = Color32::from_rgb(0x1C, 0x82, 0xC4);
+pub const NPU: Color32 = Color32::from_rgb(0x1F, 0x9E, 0x93);
 pub const SECONDARY: Color32 = Color32::from_rgb(0xB0, 0x60, 0x14);
 pub const WARN: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
 pub const LEAF: Color32 = Color32::from_rgb(0x2E, 0x9E, 0x45);

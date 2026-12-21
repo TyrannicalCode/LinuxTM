@@ -15,6 +15,26 @@ pub struct CpuStatic {
     pub l1_kb: Option<u32>,
     pub l2_kb: Option<u32>,
     pub l3_kb: Option<u32>,
+    /// NUMA nodes: (node id, logical CPU indexes).
+    pub numa: Vec<(u32, Vec<usize>)>,
+}
+
+/// NUMA nodes from /sys/devices/system/node/node*/cpulist.
+pub fn load_numa(root: &Path) -> Vec<(u32, Vec<usize>)> {
+    let mut v: Vec<(u32, Vec<usize>)> = std::fs::read_dir(root)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let id: u32 = e.file_name().to_str()?.strip_prefix("node")?.parse().ok()?;
+                    let list = std::fs::read_to_string(e.path().join("cpulist")).ok()?;
+                    let cpus = crate::parse::proc::affinity_from_list(list.trim(), 4096).iter().enumerate().filter(|(_, b)| **b).map(|(i, _)| i).collect();
+                    Some((id, cpus))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_by_key(|n| n.0);
+    v
 }
 
 fn read_f(p: impl AsRef<Path>) -> Option<f32> {
@@ -62,6 +82,7 @@ impl CpuStatic {
             l1_kb: l1,
             l2_kb: l2,
             l3_kb: l3,
+            numa: load_numa(Path::new("/sys/devices/system/node")),
         }
     }
 }
@@ -77,6 +98,8 @@ pub struct CpuState {
     pub threads: u32,
     pub handles: u64,
     pub uptime: Duration,
+    /// Average utilisation per NUMA node (same order as `CpuStatic::numa`).
+    pub per_node: Vec<Ring>,
 }
 
 fn pct(busy: u64, total: u64) -> f32 {
@@ -102,6 +125,16 @@ impl CpuState {
             let t = d(p.total(), c.total());
             self.per_core[i].push(pct(d(p.busy(), c.busy()), t));
             self.per_core_kernel[i].push(pct(d(p.kernel(), c.kernel()), t));
+        }
+    }
+
+    /// Push one sample per NUMA node: the average of its CPUs' latest values.
+    pub fn update_nodes(&mut self, numa: &[(u32, Vec<usize>)]) {
+        self.per_node.resize(numa.len(), Ring::default());
+        for (i, (_, cpus)) in numa.iter().enumerate() {
+            let vals: Vec<f32> = cpus.iter().filter_map(|c| self.per_core.get(*c)).map(|r| r.last()).collect();
+            let avg = if vals.is_empty() { 0.0 } else { vals.iter().sum::<f32>() / vals.len() as f32 };
+            self.per_node[i].push(avg);
         }
     }
 
@@ -156,5 +189,28 @@ mod tests {
     fn static_loads() {
         let s = CpuStatic::load();
         assert!(s.logical >= 1);
+    }
+}
+
+#[cfg(test)]
+mod numa_tests {
+    use super::*;
+    #[test]
+    fn numa_nodes_from_sysfs() {
+        let t = tempfile::tempdir().unwrap();
+        for (n, l) in [("node0", "0-1\n"), ("node1", "2,3\n")] {
+            std::fs::create_dir_all(t.path().join(n)).unwrap();
+            std::fs::write(t.path().join(n).join("cpulist"), l).unwrap();
+        }
+        std::fs::create_dir_all(t.path().join("power")).unwrap();
+        let v = load_numa(t.path());
+        assert_eq!(v, vec![(0, vec![0, 1]), (1, vec![2, 3])]);
+        let mut c = CpuState { per_core: vec![Ring::default(); 4], ..Default::default() };
+        for (i, x) in [10.0, 30.0, 50.0, 70.0].iter().enumerate() {
+            c.per_core[i].push(*x);
+        }
+        c.update_nodes(&v);
+        assert_eq!(c.per_node[0].last(), 20.0);
+        assert_eq!(c.per_node[1].last(), 60.0);
     }
 }

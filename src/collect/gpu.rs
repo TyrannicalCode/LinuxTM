@@ -32,6 +32,61 @@ pub struct GpuState {
     pub shared_used: Option<u64>,
     pub temp_c: Option<f32>,
     pub pci_slot: String,
+    /// Engine utilisation history (label, ring). 3D, Copy, Video Encode and Video Decode always
+    /// exist; other engines appear when a process uses them.
+    pub engines: Vec<(&'static str, Ring)>,
+    pub shared_ring: Ring,
+    pub shared_total: Option<u64>,
+    pub driver_date: Option<String>,
+    pub gl_version: Option<String>,
+    pub vulkan_version: Option<String>,
+}
+
+pub const DEFAULT_ENGINES: [&str; 4] = ["3D", "Copy", "Video Encode", "Video Decode"];
+
+/// Build date at the end of /proc/driver/nvidia/version's first line, e.g.
+/// "... Kernel Module  550.120  Fri Sep 13 10:10:01 UTC 2024" -> "13 Sep 2024".
+pub fn parse_nvidia_driver_date(s: &str) -> Option<String> {
+    let l = s.lines().next()?;
+    let t: Vec<&str> = l.split_whitespace().collect();
+    if t.len() < 6 {
+        return None;
+    }
+    let year = t[t.len() - 1];
+    let mon = t[t.len() - 5];
+    let day = t[t.len() - 4];
+    (year.len() == 4 && year.chars().all(|c| c.is_ascii_digit()) && day.chars().all(|c| c.is_ascii_digit())).then(|| format!("{day} {mon} {year}"))
+}
+
+/// Driver date: NVIDIA's build date, else the date the kernel module file was installed.
+pub fn driver_date(driver: &str) -> Option<String> {
+    if driver == "nvidia" {
+        if let Some(d) = std::fs::read_to_string("/proc/driver/nvidia/version").ok().and_then(|s| parse_nvidia_driver_date(&s)) {
+            return Some(d);
+        }
+    }
+    let file = crate::util::run_capture("modinfo", &["-n", driver])?;
+    let m = std::fs::metadata(file.trim()).ok()?.modified().ok()?;
+    let secs = m.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    Some(crate::util::fmt_unix_local(secs).split(' ').next()?.to_string())
+}
+
+/// "OpenGL core profile version string: 4.6 (Core Profile) Mesa 24.0.5" (preferred) or
+/// "OpenGL version string: ..." from `glxinfo -B`.
+pub fn parse_glxinfo_version(s: &str) -> Option<String> {
+    let find = |k: &str| s.lines().find_map(|l| l.trim().strip_prefix(k).map(|v| v.trim().to_string()));
+    find("OpenGL core profile version string:").or_else(|| find("OpenGL version string:"))
+}
+
+/// `vulkaninfo --summary`: first "apiVersion = 1.3.280" (some versions print "apiVersion  = 4206847 (1.3.255)").
+pub fn parse_vulkan_version(s: &str) -> Option<String> {
+    s.lines().find_map(|l| {
+        let v = l.trim().strip_prefix("apiVersion")?.trim().strip_prefix('=')?.trim();
+        Some(match v.split_once('(') {
+            Some((_, inner)) => inner.trim_end_matches(')').to_string(),
+            None => v.to_string(),
+        })
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,28 +122,56 @@ pub fn parse_nvidia_smi(s: &str) -> Vec<NvidiaRow> {
         .collect()
 }
 
-/// `nvidia-smi pmon -c 1 -s u`: per-process SM (shader) utilisation in percent, summed over GPUs
-/// and over a process's graphics and compute contexts. Returns None when the output has no
-/// pmon header (driver or GPU without process monitoring).
-pub fn parse_nvidia_pmon(s: &str) -> Option<HashMap<i32, f32>> {
-    let mut header = None;
-    let mut out = HashMap::new();
+/// Map a DRM engine name to the label the GPU columns and graphs show.
+pub fn engine_label(name: &str) -> &'static str {
+    let n = name.to_ascii_lowercase();
+    let n = n.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_' || c == '-');
+    match n {
+        "gfx" | "render" | "graphics" | "rcs" | "3d" => "3D",
+        "compute" | "ccs" | "comp" => "Compute",
+        "video-enhance" | "vecs" | "vpe" => "Video Processing",
+        "copy" | "dma" | "sdma" | "blt" | "bcs" => "Copy",
+        "jpeg" | "jpg" => "JPEG",
+        _ if n.starts_with("enc") || n == "vcn_enc" => "Video Encode",
+        _ if n.starts_with("dec") || n == "video" || n == "vcs" || n.starts_with("vcn") || n.starts_with("uvd") => "Video Decode",
+        _ => "Other",
+    }
+}
+
+/// One process in `nvidia-smi pmon -c 1 -s um` output.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PmonRow {
+    pub sm: f32,
+    pub enc: f32,
+    pub dec: f32,
+    /// Frame buffer (dedicated) memory in bytes.
+    pub fb: u64,
+}
+
+/// Parse `nvidia-smi pmon` output, summing a process's graphics and compute contexts and all
+/// GPUs. Returns None when the output has no pmon header (no process monitoring).
+pub fn parse_nvidia_pmon(s: &str) -> Option<HashMap<i32, PmonRow>> {
+    let mut cols: Option<Vec<String>> = None;
+    let mut out: HashMap<i32, PmonRow> = HashMap::new();
     for l in s.lines() {
         let f: Vec<&str> = l.split_whitespace().collect();
         if f.first() == Some(&"#") {
-            if header.is_none() && f.contains(&"pid") {
-                // columns after '#': gpu pid type sm ...
-                header = f.iter().skip(1).position(|c| *c == "sm").zip(f.iter().skip(1).position(|c| *c == "pid"));
+            if cols.is_none() && f.contains(&"pid") {
+                cols = Some(f.iter().skip(1).map(|c| c.to_string()).collect());
             }
             continue;
         }
-        let Some((sm_i, pid_i)) = header else { continue };
-        let (Some(pid), Some(sm)) = (f.get(pid_i).and_then(|v| v.parse::<i32>().ok()), f.get(sm_i)) else { continue };
-        let v: f32 = sm.parse().unwrap_or(0.0);
-        let e = out.entry(pid).or_insert(0.0);
-        *e = (*e + v).min(100.0);
+        let Some(c) = &cols else { continue };
+        let get = |name: &str| c.iter().position(|x| x == name).and_then(|i| f.get(i)).copied();
+        let Some(pid) = get("pid").and_then(|v| v.parse::<i32>().ok()) else { continue };
+        let num = |name: &str| get(name).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+        let e = out.entry(pid).or_default();
+        e.sm = (e.sm + num("sm")).min(100.0);
+        e.enc = (e.enc + num("enc")).min(100.0);
+        e.dec = (e.dec + num("dec")).min(100.0);
+        e.fb += (num("fb") as u64) * 1024 * 1024;
     }
-    header.map(|_| out)
+    cols.map(|_| out)
 }
 
 fn rd(p: impl AsRef<Path>) -> String {
@@ -158,6 +241,12 @@ impl GpuState {
             shared_used: None,
             temp_c: None,
             pci_slot: d.pci_slot.clone(),
+            engines: DEFAULT_ENGINES.iter().map(|e| (*e, Ring::default())).collect(),
+            shared_ring: Ring::default(),
+            shared_total: None,
+            driver_date: driver_date(&d.driver),
+            gl_version: None,
+            vulkan_version: None,
         }
     }
 
@@ -196,6 +285,26 @@ impl GpuState {
         self.util.push(util.or(fdinfo_util).unwrap_or(0.0).clamp(0.0, 100.0));
         let mp = if self.mem_total > 0 { self.mem_used as f32 / self.mem_total as f32 * 100.0 } else { 0.0 };
         self.mem.push(mp);
+        if self.shared_total.is_none() {
+            // Shared GPU memory can use up to half of system RAM (same rule as the classic tool).
+            let mi = crate::parse::proc::parse_meminfo(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
+            self.shared_total = Some(mi.total / 2);
+        }
+        let st = self.shared_total.unwrap_or(0).max(1) as f32;
+        self.shared_ring.push(self.shared_used.unwrap_or(0) as f32 / st * 100.0);
+    }
+
+    /// Push one sample per engine; engines absent from `vals` get 0.
+    pub fn update_engines(&mut self, vals: &[(&'static str, f32)]) {
+        for (label, _) in vals {
+            if !self.engines.iter().any(|(l, _)| l == label) {
+                self.engines.push((label, Ring::default()));
+            }
+        }
+        for (label, ring) in &mut self.engines {
+            let v = vals.iter().filter(|(l, _)| l == label).map(|x| x.1).sum::<f32>().min(100.0);
+            ring.push(v);
+        }
     }
 }
 
@@ -204,14 +313,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn driver_info_parsers() {
+        assert_eq!(
+            parse_nvidia_driver_date("NVRM version: NVIDIA UNIX x86_64 Kernel Module  550.120  Fri Sep 13 10:10:01 UTC 2024\nGCC version: gcc 12\n").as_deref(),
+            Some("13 Sep 2024")
+        );
+        assert_eq!(parse_nvidia_driver_date("garbage"), None);
+        assert_eq!(parse_glxinfo_version("name of display: :0\nOpenGL version string: 4.6.0 NVIDIA 550.120\n").as_deref(), Some("4.6.0 NVIDIA 550.120"));
+        assert_eq!(
+            parse_glxinfo_version("OpenGL core profile version string: 4.6 (Core Profile) Mesa 24.0.5\nOpenGL version string: 4.6 (Compatibility Profile) Mesa 24.0.5\n").as_deref(),
+            Some("4.6 (Core Profile) Mesa 24.0.5")
+        );
+        assert_eq!(parse_vulkan_version("Devices:\n\tapiVersion         = 1.3.280\n").as_deref(), Some("1.3.280"));
+        assert_eq!(parse_vulkan_version("\tapiVersion  = 4206847 (1.3.255)\n").as_deref(), Some("1.3.255"));
+    }
+
+    #[test]
+    fn engine_rings_keep_defaults() {
+        let d = GpuDevice { device_dir: PathBuf::new(), vendor: GpuVendor::Other, name: "x".into(), driver: "none".into(), pci_slot: String::new() };
+        let mut g = GpuState::new(0, &d);
+        g.update_engines(&[("3D", 40.0), ("Compute", 5.0)]);
+        assert_eq!(g.engines.len(), 5);
+        assert_eq!(g.engines[0].1.last(), 40.0);
+        assert_eq!(g.engines.iter().find(|e| e.0 == "Copy").unwrap().1.last(), 0.0);
+    }
+
+    #[test]
+    fn engine_labels() {
+        assert_eq!(engine_label("gfx"), "3D");
+        assert_eq!(engine_label("render"), "3D");
+        assert_eq!(engine_label("video-enhance"), "Video Processing");
+        assert_eq!(engine_label("enc_1"), "Video Encode");
+        assert_eq!(engine_label("dec"), "Video Decode");
+        assert_eq!(engine_label("video"), "Video Decode");
+        assert_eq!(engine_label("copy"), "Copy");
+        assert_eq!(engine_label("compute"), "Compute");
+    }
+
+    #[test]
     fn parses_pmon() {
         let out = "# gpu         pid   type     sm    mem    enc    dec    jpg    ofa    command \n# Idx           #    C/G      %      %      %      %      %      %    name \n    0       1834     G     21      7      -      -      -      -    Xorg           \n    0       2950     G      -      -      -      -      -      -    cinnamon       \n    0       1834     C      5      1      -      -      -      -    Xorg           \n";
         let m = parse_nvidia_pmon(out).unwrap();
-        assert_eq!(m[&1834], 26.0);
-        assert_eq!(m[&2950], 0.0);
+        assert_eq!(m[&1834].sm, 26.0);
+        assert_eq!(m[&2950].sm, 0.0);
         // older driver: fewer columns, same order
         let old = "# gpu        pid  type    sm   mem   enc   dec   command\n# Idx          #   C/G     %     %     %     %   name\n    0       4321     G    12     3     -     -   Xorg\n";
-        assert_eq!(parse_nvidia_pmon(old).unwrap()[&4321], 12.0);
+        assert_eq!(parse_nvidia_pmon(old).unwrap()[&4321].sm, 12.0);
+        let um = "# gpu         pid   type     sm    mem    enc    dec    jpg    ofa     fb   ccpm    command \n# Idx           #    C/G      %      %      %      %      %      %     MB     MB    name \n    0       1834     G     10      3      4      7      -      -    250      0    Xorg \n";
+        let r = parse_nvidia_pmon(um).unwrap()[&1834];
+        assert_eq!((r.sm, r.enc, r.dec, r.fb), (10.0, 4.0, 7.0, 250 * 1024 * 1024));
         // no processes running on the GPU: header only
         assert!(parse_nvidia_pmon("# gpu pid type sm mem\n# Idx # C/G % %\n    0          -     -     -     -   -\n").unwrap().is_empty());
         assert!(parse_nvidia_pmon("Failed to initialize NVML").is_none());

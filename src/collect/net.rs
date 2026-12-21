@@ -31,6 +31,10 @@ pub struct NetState {
     pub link_mbps: Option<u32>,
     pub up: bool,
     pub ssid: Option<String>,
+    /// Wi-Fi signal strength, 0-100.
+    pub signal: Option<u8>,
+    /// Connection-specific DNS suffix.
+    pub dns_name: Option<String>,
     pub send: Ring,
     pub recv: Ring,
     pub total_sent: u64,
@@ -41,6 +45,54 @@ fn rd(p: impl AsRef<Path>) -> String {
     std::fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
+/// Data from slower sources (nmcli, resolv.conf), gathered off the collector thread.
+#[derive(Clone, Debug, Default)]
+pub struct NetExtra {
+    /// Active Wi-Fi network: (SSID, signal %).
+    pub wifi: Option<(String, u8)>,
+    /// Per-device DNS domain from NetworkManager.
+    pub domains: HashMap<String, String>,
+    /// `search`/`domain` from /etc/resolv.conf.
+    pub resolv_domain: Option<String>,
+}
+
+/// `nmcli -t -f active,ssid,signal dev wifi`: the active line. SSIDs may contain escaped colons.
+pub fn parse_nmcli_wifi(s: &str) -> Option<(String, u8)> {
+    for l in s.lines() {
+        let Some(rest) = l.strip_prefix("yes:").or_else(|| l.strip_prefix("ja:")) else { continue };
+        let (ssid, sig) = rest.rsplit_once(':')?;
+        return Some((ssid.replace("\\:", ":"), sig.trim().parse().unwrap_or(0)));
+    }
+    None
+}
+
+/// `nmcli -t -f GENERAL.DEVICE,IP4.DOMAIN dev show`
+pub fn parse_nmcli_domains(s: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut dev = None;
+    for l in s.lines() {
+        if let Some(d) = l.strip_prefix("GENERAL.DEVICE:") {
+            dev = Some(d.to_string());
+        } else if let Some(v) = l.split_once(':').filter(|(k, _)| k.starts_with("IP4.DOMAIN")).map(|(_, v)| v) {
+            if let (Some(d), false) = (&dev, v.is_empty()) {
+                out.entry(d.clone()).or_insert_with(|| v.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The first `domain` or `search` entry of resolv.conf.
+pub fn parse_resolv_domain(s: &str) -> Option<String> {
+    s.lines().find_map(|l| {
+        let mut it = l.split_whitespace();
+        match it.next() {
+            Some("domain") | Some("search") => it.next().filter(|d| *d != ".").map(str::to_string),
+            _ => None,
+        }
+    })
+}
+
 #[derive(Default)]
 pub struct NetTracker {
     prev: HashMap<String, NetDev>,
@@ -49,7 +101,7 @@ pub struct NetTracker {
 }
 
 impl NetTracker {
-    pub fn update(&mut self, dev: &str, dt: Duration, ssid: Option<&str>) {
+    pub fn update(&mut self, dev: &str, dt: Duration, extra: &NetExtra) {
         let cur: Vec<NetDev> = ps::parse_net_dev(dev);
         let refresh = self.age == 0;
         self.age = (self.age + 1) % 5;
@@ -82,6 +134,8 @@ impl NetTracker {
                 link_mbps: None,
                 up,
                 ssid: None,
+                signal: None,
+                dns_name: None,
                 send: Ring::default(),
                 recv: Ring::default(),
                 total_sent: 0,
@@ -99,8 +153,10 @@ impl NetTracker {
                     .unwrap_or_default();
             }
             if kind == NetKind::WiFi {
-                st.ssid = ssid.map(str::to_string);
+                st.ssid = extra.wifi.as_ref().map(|w| w.0.clone());
+                st.signal = extra.wifi.as_ref().map(|w| w.1);
             }
+            st.dns_name = extra.domains.get(&c.name).cloned().or_else(|| extra.resolv_domain.clone()).filter(|_| up);
             if let Some(p) = self.prev.get(&c.name) {
                 st.send.push(c.tx_bytes.saturating_sub(p.tx_bytes) as f32 / secs);
                 st.recv.push(c.rx_bytes.saturating_sub(p.rx_bytes) as f32 / secs);
@@ -111,5 +167,19 @@ impl NetTracker {
         }
         self.nets = next;
         self.prev = cur.into_iter().map(|d| (d.name.clone(), d)).collect();
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+    #[test]
+    fn nmcli_and_resolv() {
+        assert_eq!(parse_nmcli_wifi("no:Other:40\nyes:Home\\:5G:78\n"), Some(("Home:5G".into(), 78)));
+        assert_eq!(parse_nmcli_wifi("no:x:1\n"), None);
+        let d = parse_nmcli_domains("GENERAL.DEVICE:wlp2s0\nIP4.DOMAIN[1]:lan\nGENERAL.DEVICE:lo\n");
+        assert_eq!(d.get("wlp2s0").map(String::as_str), Some("lan"));
+        assert_eq!(parse_resolv_domain("nameserver 127.0.0.53\noptions edns0\nsearch home.arpa lan\n").as_deref(), Some("home.arpa"));
+        assert_eq!(parse_resolv_domain("nameserver 1.1.1.1\n"), None);
     }
 }

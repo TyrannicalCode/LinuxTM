@@ -5,10 +5,14 @@ mod app_history;
 mod apps;
 mod collect;
 mod icons;
+mod notify_watch;
+mod packages;
 mod parse;
 mod services;
 mod settings;
 mod startup;
+mod startup_impact;
+mod tray;
 mod sys;
 mod ui;
 mod users;
@@ -20,7 +24,16 @@ use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::sync::mpsc::{channel, Receiver};
 
 /// Single instance: the first instance listens on an abstract socket; later ones ask it to raise and exit.
-fn single_instance() -> Result<Option<Receiver<()>>, ()> {
+/// Message a second launch sends to the running instance: "raise" or "page:<name>".
+fn raise_message(page: Option<&str>) -> String {
+    page.map(|p| format!("page:{p}")).unwrap_or_else(|| "raise".into())
+}
+
+fn parse_raise_message(m: &str) -> Option<settings::Page> {
+    m.trim().strip_prefix("page:").and_then(settings::Page::from_arg)
+}
+
+fn single_instance(page: Option<&str>) -> Result<Option<Receiver<Option<settings::Page>>>, ()> {
     let name = format!("linuxtm-{}", sys::uid());
     let Ok(addr) = SocketAddr::from_abstract_name(name.as_bytes()) else { return Ok(None) };
     match UnixListener::bind_addr(&addr) {
@@ -28,9 +41,9 @@ fn single_instance() -> Result<Option<Receiver<()>>, ()> {
             let (tx, rx) = channel();
             std::thread::spawn(move || {
                 for mut s in l.incoming().flatten() {
-                    let mut b = [0u8; 8];
-                    let _ = s.read(&mut b);
-                    if tx.send(()).is_err() {
+                    let mut b = [0u8; 64];
+                    let n = s.read(&mut b).unwrap_or(0);
+                    if tx.send(parse_raise_message(&String::from_utf8_lossy(&b[..n]))).is_err() {
                         return;
                     }
                 }
@@ -39,7 +52,7 @@ fn single_instance() -> Result<Option<Receiver<()>>, ()> {
         }
         Err(_) => {
             if let Ok(mut s) = UnixStream::connect_addr(&addr) {
-                let _ = s.write_all(b"raise");
+                let _ = s.write_all(raise_message(page).as_bytes());
                 return Err(());
             }
             Ok(None)
@@ -82,18 +95,23 @@ fn icon() -> egui::IconData {
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Usage: linuxtm [--page <processes|performance|app-history|startup|users|details|services|settings>] [--new-instance]");
+        println!("Usage: linuxtm [--page <processes|performance|app-history|startup|users|details|services|settings>] [--new-instance] [--record-startup]");
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--record-startup") {
+        startup_impact::run_recorder();
         return Ok(());
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("linuxtm {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).and_then(|p| settings::Page::from_arg(p));
+    let page_arg = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).cloned();
+    let page = page_arg.as_deref().and_then(settings::Page::from_arg);
     let raise_rx = if args.iter().any(|a| a == "--new-instance") {
         None
     } else {
-        match single_instance() {
+        match single_instance(page_arg.as_deref().filter(|_| page.is_some())) {
             Ok(rx) => rx,
             Err(()) => return Ok(()),
         }
@@ -109,4 +127,14 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native("LinuxTM", options, Box::new(move |cc| Ok(Box::new(ui::LinuxTmApp::new(cc, settings, page, raise_rx)))))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn raise_message_carries_page() {
+        assert_eq!(super::parse_raise_message("raise"), None);
+        let m = super::raise_message(Some("performance"));
+        assert_eq!(super::parse_raise_message(&m), Some(super::settings::Page::Performance));
+    }
 }

@@ -61,6 +61,8 @@ pub struct Session {
     pub seat: Option<String>,
     pub tty: Option<String>,
     pub state: Option<String>,
+    /// Remote client host (ssh / xrdp sessions), from `loginctl show-session -p RemoteHost`.
+    pub remote_host: Option<String>,
 }
 
 /// `loginctl list-sessions --no-legend`. Old: "SESSION UID USER SEAT TTY", new (≥252):
@@ -82,9 +84,30 @@ pub fn parse_sessions(s: &str) -> Vec<Session> {
                 .find(|t| matches!(**t, "active" | "online" | "closing" | "opening"))
                 .map(|t| t.to_string());
             let seat = opt(3).filter(|v| v.starts_with("seat"));
-            Some(Session { id: f[0].to_string(), uid, user: f[2].to_string(), seat, tty, state })
+            Some(Session { id: f[0].to_string(), uid, user: f[2].to_string(), seat, tty, state, remote_host: None })
         })
         .collect()
+}
+
+/// `loginctl show-session A B -p Id -p RemoteHost`: blocks of `Key=value` lines, blank-line separated.
+/// Returns session id → remote host for sessions that have one.
+pub fn parse_remote_hosts(s: &str) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for block in s.split("\n\n") {
+        let mut id = None;
+        let mut host = None;
+        for l in block.lines() {
+            match l.split_once('=') {
+                Some(("Id", v)) => id = Some(v.trim().to_string()),
+                Some(("RemoteHost", v)) if !v.trim().is_empty() => host = Some(v.trim().to_string()),
+                _ => {}
+            }
+        }
+        if let (Some(i), Some(h)) = (id, host) {
+            out.insert(i, h);
+        }
+    }
+    out
 }
 
 fn parse_time_token(t: &str) -> Option<Duration> {
@@ -190,5 +213,12 @@ mod tests {
         assert_eq!(b["foo.service"], Duration::from_secs_f64(1.203));
         assert_eq!(b["bar.service"], Duration::from_millis(512));
         assert_eq!(b["slow.service"], Duration::from_secs_f64(62.5));
+    }
+
+    #[test]
+    fn remote_hosts_by_session() {
+        let m = super::parse_remote_hosts("Id=2\nRemoteHost=\n\nId=7\nRemoteHost=10.0.0.5\n");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.get("7").map(String::as_str), Some("10.0.0.5"));
     }
 }

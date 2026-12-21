@@ -26,6 +26,22 @@ cargo build --release --bins
 
 BIN="${XDG_BIN_HOME:-$HOME/.local/bin}"
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+
+# Startup impact recorder: runs once at each sign-in, measures startup apps for 60 s, then exits.
+install_recorder() {
+    mkdir -p "$AUTOSTART"
+    cat > "$AUTOSTART/linuxtm-startup-recorder.desktop" <<EOD
+[Desktop Entry]
+Type=Application
+Name=LinuxTM startup recorder
+Comment=Measures the startup impact of your startup apps for LinuxTM
+Exec=$1 --record-startup
+NoDisplay=true
+Terminal=false
+X-GNOME-Autostart-enabled=true
+EOD
+}
 mkdir -p "$DATA/applications" "$DATA/icons/hicolor/scalable/apps"
 install -m 644 assets/linuxtm.svg "$DATA/icons/hicolor/scalable/apps/linuxtm.svg"
 
@@ -33,6 +49,7 @@ if [ "$ROOT" = 0 ]; then
     mkdir -p "$BIN"
     install -m 755 target/release/linuxtm "$BIN/linuxtm"
     sed "s|^Exec=linuxtm|Exec=$BIN/linuxtm|" assets/linuxtm.desktop > "$DATA/applications/linuxtm.desktop"
+    install_recorder "$BIN/linuxtm"
     command -v update-desktop-database >/dev/null && update-desktop-database "$DATA/applications" || true
     echo "Installed to $BIN/linuxtm (no extra permissions)."
     case ":$PATH:" in *":$BIN:"*) ;; *) echo "Note: $BIN is not on your PATH." ;; esac
@@ -69,6 +86,7 @@ else
 fi
 
 sed "s|^Exec=linuxtm|Exec=/usr/local/bin/linuxtm|" assets/linuxtm.desktop > "$DATA/applications/linuxtm.desktop"
+install_recorder /usr/local/bin/linuxtm
 command -v update-desktop-database >/dev/null && update-desktop-database "$DATA/applications" || true
 echo "Installed /usr/local/bin/linuxtm with extra permissions. Launch it from your app menu or run: linuxtm"
 echo "To remove everything: ./uninstall.sh"

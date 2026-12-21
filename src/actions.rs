@@ -89,6 +89,8 @@ impl ServiceVerb {
 pub enum SessionVerb {
     Lock,
     Terminate,
+    /// Switch to this session ("Connect").
+    Activate,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,6 +113,29 @@ pub enum Action {
     Raise { pid: i32 },
     OpenProgram(Vec<String>),
     Elevated(Vec<String>),
+    /// Restart a desktop shell process (panel, desktop icons) the way it supports.
+    RestartShell { pid: i32, starttime: u64, name: String },
+    /// Show a desktop notification in another user's (or your own) session.
+    SendMessage { user: String, uid: u32, title: String, body: String },
+}
+
+/// How to restart a known desktop shell: (end the old process first, command to run).
+pub fn restart_argv(name: &str) -> Option<(bool, &'static [&'static str])> {
+    Some(match name {
+        "cinnamon" => (false, &["cinnamon", "--replace"]),
+        "plasmashell" => (false, &["plasmashell", "--replace"]),
+        "xfce4-panel" => (false, &["xfce4-panel", "-r"]),
+        "mate-panel" => (false, &["mate-panel", "--replace"]),
+        "budgie-panel" => (false, &["budgie-panel", "--replace"]),
+        "nemo-desktop" => (true, &["nemo-desktop"]),
+        "xfdesktop" => (true, &["xfdesktop"]),
+        "caja" => (true, &["caja", "-n"]),
+        _ => return None,
+    })
+}
+
+fn notify_argv(title: &str, body: &str) -> Vec<String> {
+    ["notify-send", "-a", "LinuxTM", "-i", "linuxtm", title, body].iter().map(|s| s.to_string()).collect()
 }
 
 impl Action {
@@ -134,6 +159,8 @@ impl Action {
             Action::Raise { pid } => format!("Switch to PID {pid}"),
             Action::OpenProgram(a) => format!("Open {}", a.join(" ")),
             Action::Elevated(a) => a.join(" "),
+            Action::RestartShell { name, .. } => format!("Restart {name}"),
+            Action::SendMessage { user, .. } => format!("Send message to {user}"),
         }
     }
 }
@@ -212,6 +239,12 @@ pub fn elevate(a: &Action) -> Option<Vec<String>> {
             let mut out = vec!["pkexec".to_string(), "kill".into(), "-KILL".into()];
             out.extend(pids);
             Some(out)
+        }
+        Action::SendMessage { user, uid, title, body } => {
+            let mut a: Vec<String> = ["pkexec", "runuser", "-u", user, "--", "env"].iter().map(|s| s.to_string()).collect();
+            a.push(format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"));
+            a.extend(notify_argv(title, body));
+            Some(a)
         }
         Action::SetPriority { pid, prio: Priority::Realtime } => v(&["pkexec", "chrt", "-r", "-p", "1", &pid.to_string()]),
         Action::SetPriority { pid, prio } => v(&["pkexec", "renice", "-n", &prio.nice().to_string(), "-p", &pid.to_string()]),
@@ -384,6 +417,7 @@ pub fn perform(a: &Action) -> Result<String, ActionError> {
             let v = match verb {
                 SessionVerb::Lock => "lock-session",
                 SessionVerb::Terminate => "terminate-session",
+                SessionVerb::Activate => "activate",
             };
             run_checked(&["loginctl".into(), v.into(), id.clone()]).map(|_| "Done".into())
         }
@@ -396,6 +430,46 @@ pub fn perform(a: &Action) -> Result<String, ActionError> {
             let base = dir.join(format!("{}-{}", name.replace('/', "_"), pid));
             run_checked(&["gcore".into(), "-o".into(), base.to_string_lossy().into_owned(), pid.to_string()])
                 .map(|_| format!("Dump written to {}.{pid}", base.display()))
+        }
+        Action::RestartShell { pid, starttime, name } => {
+            let (kill_first, argv) = restart_argv(name).ok_or_else(|| ActionError::Failed(format!("{name} cannot be restarted from here.")))?;
+            check_alive(*pid, *starttime)?;
+            if kill_first {
+                e(sys::kill(*pid, libc::SIGTERM))?;
+                for _ in 0..20 {
+                    if starttime_of(*pid) != Some(*starttime) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            let mut cmd = Command::new(&argv[0]);
+            {
+                use std::os::unix::process::CommandExt;
+                // Own process group, so it outlives LinuxTM.
+                cmd.process_group(0);
+            }
+            let mut child = cmd
+                .args(&argv[1..])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|err| ActionError::Failed(format!("Could not restart {name}: {err}")))?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(format!("Restarted {name}"))
+        }
+        Action::SendMessage { uid, title, body, .. } => {
+            if *uid != sys::uid() {
+                return Err(ActionError::PermissionDenied { action: a.clone() });
+            }
+            if crate::util::which("notify-send").is_none() {
+                return Err(ActionError::Failed("Sending messages needs notify-send (package libnotify-bin).".into()));
+            }
+            run_checked(&notify_argv(title, body)).map(|_| "Message sent".into())
         }
         Action::Raise { pid } => {
             let ok = crate::apps::X11::connect().map(|x| x.activate(*pid)).unwrap_or(false);
@@ -441,6 +515,20 @@ impl Worker {
     }
     pub fn poll(&self) -> Vec<ActionResult> {
         self.results.try_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    #[test]
+    fn known_shells() {
+        assert_eq!(super::restart_argv("cinnamon"), Some((false, &["cinnamon", "--replace"][..])));
+        assert!(super::restart_argv("nemo-desktop").unwrap().0);
+        assert!(super::restart_argv("bash").is_none());
+        let a = super::elevate(&super::Action::SendMessage { user: "bob".into(), uid: 1001, title: "Hi".into(), body: "Back up".into() }).unwrap();
+        assert_eq!(&a[..5], &["pkexec", "runuser", "-u", "bob", "--"]);
+        assert!(a.contains(&"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus".to_string()));
+        assert_eq!(a.last().unwrap(), "Back up");
     }
 }
 

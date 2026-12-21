@@ -94,6 +94,24 @@ impl X11 {
     }
 }
 
+impl X11 {
+    /// Add or remove `_NET_WM_STATE_SKIP_TASKBAR` on every top-level window owned by `pid`.
+    pub fn set_skip_taskbar(&self, pid: i32, on: bool) -> bool {
+        let atom = |n: &str| self.conn.intern_atom(false, n.as_bytes()).ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
+        let (Some(state), Some(skip)) = (atom("_NET_WM_STATE"), atom("_NET_WM_STATE_SKIP_TASKBAR")) else {
+            return false;
+        };
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        let mut any = false;
+        for w in self.clients().into_iter().filter(|w| self.pid_of(*w) == Some(pid)) {
+            let ev = ClientMessageEvent::new(32, w, state, [u32::from(on), skip, 0, 2, 0]);
+            any |= self.conn.send_event(false, self.root, mask, ev).is_ok();
+        }
+        let _ = self.conn.flush();
+        any
+    }
+}
+
 /// Window list without a persistent connection; empty when there is no X display.
 #[cfg(test)]
 pub fn x11_window_pids() -> anyhow::Result<HashMap<i32, Vec<String>>> {
@@ -258,7 +276,8 @@ mod tests {
             fds: None,
             mem: Default::default(),
             io: None,
-            gpu_ns: None,
+            gpu: None,
+                run_ns: None,
             page_faults: 0,
             net: None,
         }

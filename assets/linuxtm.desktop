@@ -9,3 +9,20 @@ Terminal=false
 Categories=System;Monitor;GTK;
 Keywords=task;manager;process;monitor;cpu;memory;kill;services;
 StartupWMClass=linuxtm
+Actions=Performance;Details;Services;Users;
+
+[Desktop Action Performance]
+Name=Performance
+Exec=linuxtm --page performance
+
+[Desktop Action Details]
+Name=Details
+Exec=linuxtm --page details
+
+[Desktop Action Services]
+Name=Services
+Exec=linuxtm --page services
+
+[Desktop Action Users]
+Name=Users
+Exec=linuxtm --page users

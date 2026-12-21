@@ -52,9 +52,23 @@ pub struct StartupItem {
     pub comment: Option<String>,
     pub file: Option<PathBuf>,
     pub icon: Option<PathBuf>,
+    /// CPU and disk use during the last recorded sign-in.
+    pub measured: Option<crate::startup_impact::Measured>,
+    /// A process for this item is running now.
+    pub running: bool,
+    /// When it was disabled (unix seconds), if known.
+    pub disabled_at: Option<u64>,
 }
 
 impl StartupItem {
+    /// Stable key: desktop file id or unit name.
+    pub fn key(&self) -> &str {
+        match &self.source {
+            StartupSource::Autostart { id, .. } => id,
+            StartupSource::UserUnit(u) => u,
+        }
+    }
+
     pub fn source_label(&self) -> &'static str {
         match self.source {
             StartupSource::Autostart { .. } => "Autostart entry",
@@ -135,6 +149,9 @@ pub fn load_autostart(user_dir: &Path, system_dirs: &[PathBuf], current_desktop:
     }
     let mut out = Vec::new();
     for (id, (sys, user)) in by_id {
+        if id == crate::startup_impact::RECORDER_ID {
+            continue;
+        }
         let file = user.clone().or_else(|| sys.clone());
         let Some(path) = file.clone() else { continue };
         let Some(e) = std::fs::read_to_string(&path).ok().and_then(|s| parse_desktop(&id, path.clone(), &s)) else {
@@ -154,16 +171,48 @@ pub fn load_autostart(user_dir: &Path, system_dirs: &[PathBuf], current_desktop:
             comment: e.comment.clone(),
             icon: e.icon.as_deref().and_then(crate::icons::resolve),
             file,
+            measured: None,
+            running: false,
+            disabled_at: None,
         });
     }
     out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 
-/// Everything shown on the Startup page plus the "Last BIOS time".
+/// Everything shown on the Startup page plus the "Last BIOS time", with measured impact, running
+/// state and disabled time filled in.
 pub fn load_startup() -> (Vec<StartupItem>, Option<Duration>) {
+    use crate::startup_impact as si;
+    let (mut items, bios) = load_startup_items(true);
+    let impact = si::load_impact(&si::impact_path());
+    let disabled = si::load_disabled_times(&si::state_path());
+    let ms = si::matchers(&items);
+    let running = si::running_now(&ms, &si::scan_procs(unsafe { libc::getuid() }));
+    for it in &mut items {
+        let key = it.key().to_string();
+        if let Some(m) = impact.items.get(&key) {
+            it.measured = Some(*m);
+            it.impact = m.impact();
+        }
+        it.running = running.contains(&key);
+        if !it.enabled {
+            it.disabled_at = disabled.get(&key).copied().or_else(|| {
+                // Fall back to when the user's override file was written.
+                match &it.source {
+                    StartupSource::Autostart { user_path: Some(p), .. } => std::fs::metadata(p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs()),
+                    _ => None,
+                }
+            });
+        }
+    }
+    (items, bios)
+}
+
+/// Startup items and BIOS time, without the impact/running/disabled-time enrichment.
+pub fn load_startup_items(with_publisher: bool) -> (Vec<StartupItem>, Option<Duration>) {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    let mut items = load_autostart(&user_autostart_dir(), &system_autostart_dirs(), &desktop, true);
+    let mut items = load_autostart(&user_autostart_dir(), &system_autostart_dirs(), &desktop, with_publisher);
     let blame = crate::util::run_capture("systemd-analyze", &["--user", "blame", "--no-pager"])
         .map(|s| psd::parse_blame(&s))
         .unwrap_or_default();
@@ -193,7 +242,7 @@ pub fn load_startup() -> (Vec<StartupItem>, Option<Duration>) {
                 continue;
             }
             let impact = blame.get(&unit).map(|d| Impact::from_duration(*d)).unwrap_or(Impact::NotMeasured);
-            let publisher = fragment.as_ref().and_then(|f| publisher_of(&f.to_string_lossy()));
+            let publisher = if with_publisher { fragment.as_ref().and_then(|f| publisher_of(&f.to_string_lossy())) } else { None };
             items.push(StartupItem {
                 name: if description.is_empty() { unit.clone() } else { description },
                 publisher,
@@ -204,6 +253,9 @@ pub fn load_startup() -> (Vec<StartupItem>, Option<Duration>) {
                 comment: None,
                 icon: ["system-run", "application-x-executable"].iter().find_map(|n| crate::icons::resolve(n)),
                 file: fragment,
+                measured: None,
+                running: false,
+                disabled_at: None,
             });
         }
     }
@@ -213,6 +265,16 @@ pub fn load_startup() -> (Vec<StartupItem>, Option<Duration>) {
 
 /// Enable/disable a startup item. For autostart files, writes the user copy.
 pub fn set_enabled(source: &StartupSource, enable: bool) -> std::io::Result<()> {
+    set_enabled_inner(source, enable)?;
+    let key = match source {
+        StartupSource::Autostart { id, .. } => id,
+        StartupSource::UserUnit(u) => u,
+    };
+    let _ = crate::startup_impact::note_enabled(&crate::startup_impact::state_path(), key, enable, crate::util::now_unix());
+    Ok(())
+}
+
+fn set_enabled_inner(source: &StartupSource, enable: bool) -> std::io::Result<()> {
     match source {
         StartupSource::Autostart { id, system_path, user_path } => {
             set_autostart_enabled(&user_autostart_dir(), id, system_path.as_deref(), user_path.as_deref(), enable)
@@ -270,6 +332,16 @@ mod tests {
         set_autostart_enabled(&user, id, system_path.as_deref(), user_path.as_deref(), true).unwrap();
         let items = load_autostart(&user, &[sys], "X-Cinnamon", false);
         assert!(items[0].enabled);
+    }
+
+    #[test]
+    fn recorder_entry_is_hidden() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(crate::startup_impact::RECORDER_ID), "[Desktop Entry]\nName=Rec\nExec=linuxtm --record-startup\n").unwrap();
+        std::fs::write(tmp.path().join("a.desktop"), "[Desktop Entry]\nName=A\nExec=a\n").unwrap();
+        let v = load_autostart(tmp.path(), &[], "X-Cinnamon", false);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].key(), "a.desktop");
     }
 
     #[test]

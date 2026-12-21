@@ -96,7 +96,21 @@ pub struct Settings {
     pub values_as_percent: bool,
     pub processes_columns: Vec<String>,
     pub details_columns: Vec<String>,
+    /// Users page: show the full account name instead of the login name.
+    pub show_full_name: bool,
+    /// Run new task: most recent first, at most `MAX_RECENT`.
+    pub recent_commands: Vec<String>,
+    /// Show a CPU meter in the system tray (StatusNotifierItem).
+    pub tray_icon: bool,
+    /// Hide the window from the taskbar when minimized (needs the tray icon).
+    pub hide_when_minimized: bool,
+    /// Ask before turning on Efficiency mode.
+    pub confirm_efficiency: bool,
+    /// App history: list every process, not only apps.
+    pub history_all_processes: bool,
 }
+
+pub const MAX_RECENT: usize = 10;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -117,11 +131,28 @@ impl Default for Settings {
             details_columns: ["name", "pid", "status", "user", "cpu", "private", "arch", "description"]
                 .map(String::from)
                 .to_vec(),
+            show_full_name: false,
+            recent_commands: Vec::new(),
+            tray_icon: true,
+            hide_when_minimized: false,
+            confirm_efficiency: true,
+            history_all_processes: false,
         }
     }
 }
 
 impl Settings {
+    /// Remember a command run from "Run new task": newest first, no duplicates, capped.
+    pub fn push_recent(&mut self, cmd: &str) {
+        let cmd = cmd.trim();
+        if cmd.is_empty() {
+            return;
+        }
+        self.recent_commands.retain(|c| c != cmd);
+        self.recent_commands.insert(0, cmd.to_string());
+        self.recent_commands.truncate(MAX_RECENT);
+    }
+
     fn path() -> std::path::PathBuf {
         crate::util::config_dir().join("settings.json")
     }
@@ -147,6 +178,26 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_recent_dedups_and_caps() {
+        let mut s = Settings::default();
+        for i in 0..12 {
+            s.push_recent(&format!("cmd{i}"));
+        }
+        s.push_recent("cmd5");
+        s.push_recent("  ");
+        assert_eq!(s.recent_commands.len(), MAX_RECENT);
+        assert_eq!(s.recent_commands[0], "cmd5");
+        assert_eq!(s.recent_commands.iter().filter(|c| *c == "cmd5").count(), 1);
+        assert_eq!(s.recent_commands[1], "cmd11");
+    }
+
+    #[test]
+    fn old_settings_file_loads_new_fields_as_default() {
+        let s: Settings = serde_json::from_str(r#"{"compact":true}"#).unwrap();
+        assert!(s.compact && s.confirm_efficiency && s.recent_commands.is_empty());
+    }
 
     #[test]
     fn settings_roundtrip() {

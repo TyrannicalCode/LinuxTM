@@ -42,18 +42,25 @@ pub fn show(ui: &mut egui::Ui, s: &mut Settings, snap: &crate::collect::Snapshot
             ui.checkbox(&mut s.always_on_top, "Always on top");
             ui.checkbox(&mut s.minimize_on_use, "Minimize when “Switch to” is used");
             ui.checkbox(&mut s.compact, "Compact mode (show only apps and End task)");
+            ui.checkbox(&mut s.tray_icon, "Show a CPU meter in the system tray (takes effect at next start)");
+            ui.add_enabled(s.tray_icon, egui::Checkbox::new(&mut s.hide_when_minimized, "Hide when minimized (restore from the tray icon)"));
         });
         section(ui, "Other options", |ui| {
             ui.checkbox(&mut s.confirm_end_task, "Ask before ending a process from Details or Users (End task on Processes acts at once)");
             ui.checkbox(&mut s.group_by_type, "Group processes by type");
             ui.checkbox(&mut s.show_kernel_times, "Show kernel times on CPU graphs");
             ui.checkbox(&mut s.values_as_percent, "Show memory as a percentage");
+            ui.checkbox(&mut s.confirm_efficiency, "Ask before turning on Efficiency mode");
+            ui.checkbox(&mut s.show_full_name, "Show full account name on the Users page");
+            ui.checkbox(&mut s.history_all_processes, "Show history for all processes (App history)");
         });
         section(ui, "Keyboard shortcuts", |ui| {
             egui::Grid::new("keys").num_columns(2).spacing([24.0, 2.0]).show(ui, |ui| {
                 for (k, v) in [
                     ("Ctrl+F", "Search"),
-                    ("Ctrl+N", "Run new task"),
+                    ("Ctrl+N / Alt+N", "Run new task"),
+                    ("Alt+V", "Efficiency mode for the selected process"),
+                    ("Hold Ctrl", "Pause the display so the list stops moving"),
                     ("Delete / Alt+E", "End the selected task"),
                     ("Ctrl+Tab", "Next page (Ctrl+Shift+Tab: previous)"),
                     ("↑ / ↓", "Move the selection"),

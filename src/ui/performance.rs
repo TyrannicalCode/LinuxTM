@@ -15,13 +15,18 @@ pub enum Device {
     Disk(usize),
     Net(usize),
     Gpu(usize),
+    Npu(usize),
 }
 
 #[derive(Default)]
 pub struct State {
     pub device: Device,
     pub logical: bool,
+    /// Show one graph per NUMA node (takes precedence over `logical`).
+    pub numa: bool,
     pub summary: bool,
+    /// Engine shown in each of the four GPU engine graphs (by label).
+    pub gpu_engine_sel: [Option<&'static str>; 4],
 }
 
 pub fn toolbar(ui: &mut Ui, st: &mut State, _out: &mut PageOut) {
@@ -35,6 +40,7 @@ fn devices(snap: &Snapshot) -> Vec<Device> {
     v.extend((0..snap.disks.len()).map(Device::Disk));
     v.extend((0..snap.nets.len()).map(Device::Net));
     v.extend((0..snap.gpus.len()).map(Device::Gpu));
+    v.extend((0..snap.npus.len()).map(Device::Npu));
     v
 }
 
@@ -63,6 +69,10 @@ fn title(snap: &Snapshot, d: Device) -> (String, String, Color32) {
             let g = &snap.gpus[i];
             (format!("GPU {i}"), format!("{}\n{:.0}%{}", g.name, g.util.last(), g.temp_c.map(|t| format!(" ({t:.0} °C)")).unwrap_or_default()), theme::GPU)
         }
+        Device::Npu(i) => {
+            let n = &snap.npus[i];
+            (format!("NPU {i}"), format!("{}\n{}", n.name, n.util.as_ref().map(|u| format!("{:.0}%", u.last())).unwrap_or_else(|| "—".into())), theme::NPU)
+        }
     }
 }
 
@@ -83,6 +93,10 @@ fn spark(ui: &mut Ui, snap: &Snapshot, d: Device, size: egui::Vec2) -> egui::Res
             g.line(&n.recv, theme::NET, true).dashed(&n.send, theme::NET).show(ui)
         }
         Device::Gpu(i) => sparkline(ui, &snap.gpus[i].util, 100.0, theme::GPU, size),
+        Device::Npu(i) => match &snap.npus[i].util {
+            Some(u) => sparkline(ui, u, 100.0, theme::NPU, size),
+            None => sparkline(ui, &crate::collect::history::Ring::default(), 100.0, theme::NPU, size),
+        },
     }
 }
 
@@ -164,6 +178,9 @@ pub fn stats_text(snap: &Snapshot, d: Device) -> String {
             lines.push(format!("Committed:\t{} / {}", fmt_bytes(m.info.committed_as), fmt_bytes(m.info.commit_limit)));
             lines.push(format!("Cached:\t{}", fmt_bytes(m.info.cached + m.info.buffers)));
             lines.push(format!("Swap:\t{} / {}", fmt_bytes(m.swap_in_use()), fmt_bytes(m.info.swap_total)));
+            for (k, v) in mem_hw_rows(snap) {
+                lines.push(format!("{k}\t{v}"));
+            }
         }
         Device::Disk(i) => {
             let k = &snap.disks[i];
@@ -187,7 +204,13 @@ pub fn stats_text(snap: &Snapshot, d: Device) -> String {
             if let Some(s) = &n.ssid {
                 lines.push(format!("SSID:\t{s}"));
             }
+            if let Some(d) = &n.dns_name {
+                lines.push(format!("DNS name:\t{d}"));
+            }
             lines.push(format!("Connection type:\t{}", n.kind.label()));
+            if let Some(sig) = n.signal {
+                lines.push(format!("Signal strength:\t{sig}%"));
+            }
             if let Some(l) = n.link_mbps {
                 lines.push(format!("Link speed:\t{l} Mbps"));
             }
@@ -207,9 +230,46 @@ pub fn stats_text(snap: &Snapshot, d: Device) -> String {
                 lines.push(format!("GPU temperature:\t{t:.0} °C"));
             }
             lines.push(format!("Location:\tPCI {}", g.pci_slot));
+            for (k, v) in gpu_info_rows(g) {
+                lines.push(format!("{k}\t{v}"));
+            }
+        }
+        Device::Npu(i) => {
+            let n = &snap.npus[i];
+            lines.push(format!("NPU {i}\n\t{}", n.name));
+            if let Some(u) = &n.util {
+                lines.push(format!("Utilisation:\t{:.0}%", u.last()));
+            }
+            lines.push(format!("Driver:\t{}", n.driver));
+            lines.push(format!("Location:\tPCI {}", n.pci_slot));
         }
     }
     lines.join("\n")
+}
+
+fn mem_hw_rows(snap: &Snapshot) -> Vec<(&'static str, String)> {
+    let dash = || "—".to_string();
+    let hw = snap.mem_hw.as_ref();
+    vec![
+        ("Speed:", hw.and_then(|h| h.speed_mts).map(|s| format!("{s} MT/s")).unwrap_or_else(dash)),
+        ("Slots used:", hw.filter(|h| h.slots_total > 0).map(|h| format!("{} of {}", h.slots_used, h.slots_total)).unwrap_or_else(dash)),
+        (
+            "Form factor:",
+            hw.and_then(|h| match (&h.form_factor, &h.mem_type) {
+                (Some(f), Some(t)) => Some(format!("{f} ({t})")),
+                (Some(f), None) => Some(f.clone()),
+                (None, Some(t)) => Some(t.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(dash),
+        ),
+        ("Hardware reserved:", hw.and_then(|h| h.hardware_reserved()).map(fmt_bytes).unwrap_or_else(dash)),
+    ]
+}
+
+fn gpu_info_rows(g: &crate::collect::gpu::GpuState) -> Vec<(&'static str, String)> {
+    let or = |v: &Option<String>| v.clone().unwrap_or_else(|| "—".into());
+    vec![("Driver date:", or(&g.driver_date)), ("OpenGL version:", or(&g.gl_version)), ("Vulkan version:", or(&g.vulkan_version))]
 }
 
 fn graph_menu(r: &egui::Response, st: &mut State, snap: &Snapshot) {
@@ -219,8 +279,15 @@ fn graph_menu(r: &egui::Response, st: &mut State, snap: &Snapshot) {
     r.context_menu(|ui| {
         if st.device == Device::Cpu {
             ui.menu_button("Change graph to", |ui| {
-                if ui.radio_value(&mut st.logical, false, "Overall utilisation").clicked() || ui.radio_value(&mut st.logical, true, "Logical processors").clicked() {
-                    ui.close();
+                let cur = if st.numa { 2 } else if st.logical { 1 } else { 0 };
+                for (i, label) in ["Overall utilisation", "NUMA nodes", "Logical processors"].iter().enumerate() {
+                    let v = [0, 2, 1][i];
+                    let enabled = v != 2 || !snap.cpu_static.numa.is_empty();
+                    if ui.add_enabled(enabled, egui::RadioButton::new(cur == v, *label)).clicked() {
+                        st.logical = v == 1;
+                        st.numa = v == 2;
+                        ui.close();
+                    }
                 }
             });
         }
@@ -262,8 +329,10 @@ fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings) {
             header(ui, "CPU", &c.model);
             axis_labels(ui, &format!("% Utilisation over {secs} seconds"), "100%");
             let h = (ui.available_height() - 270.0).max(150.0);
-            if st.logical && !snap.cpu.per_core.is_empty() {
-                let n = snap.cpu.per_core.len();
+            let numa = st.numa && !snap.cpu.per_node.is_empty();
+            if numa || (st.logical && !snap.cpu.per_core.is_empty()) {
+                let rings: &[crate::collect::history::Ring] = if numa { &snap.cpu.per_node } else { &snap.cpu.per_core };
+                let n = rings.len();
                 let cols = (n as f32).sqrt().ceil() as usize;
                 let rows = n.div_ceil(cols);
                 let cw = (w - 6.0 * (cols as f32 - 1.0)) / cols as f32;
@@ -276,12 +345,18 @@ fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings) {
                                 for k in 0..cols {
                                     let i = r * cols + k;
                                     if i < n {
-                                        let mut g = Graph::new(egui::vec2(cw, ch), 100.0, theme::CPU).line(&snap.cpu.per_core[i], theme::CPU, true);
-                                        if settings.show_kernel_times {
-                                            g = g.line(&snap.cpu.per_core_kernel[i], theme::KERNEL, true);
-                                        }
-                                        g.grid = ch > 60.0;
-                                        g.show(ui);
+                                        ui.vertical(|ui| {
+                                            if numa {
+                                                ui.label(RichText::new(format!("Node {}", snap.cpu_static.numa.get(i).map(|x| x.0).unwrap_or(i as u32))).small().color(super::muted(ui)));
+                                            }
+                                            let gh = if numa { ch - 18.0 } else { ch };
+                                            let mut g = Graph::new(egui::vec2(cw, gh), 100.0, theme::CPU).line(&rings[i], theme::CPU, true);
+                                            if settings.show_kernel_times && !numa {
+                                                g = g.line(&snap.cpu.per_core_kernel[i], theme::KERNEL, true);
+                                            }
+                                            g.grid = gh > 60.0;
+                                            g.show(ui);
+                                        });
                                     }
                                 }
                             });
@@ -369,7 +444,10 @@ fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings) {
                         ("Swap in use:", format!("{} / {}", fmt_bytes(m.swap_in_use()), fmt_bytes(m.info.swap_total))),
                         ("Shared (tmpfs):", fmt_bytes(m.info.shmem)),
                         ("Modified (dirty):", fmt_bytes(m.modified())),
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(mem_hw_rows(snap))
+                    .collect::<Vec<_>>(),
                 );
             });
         }
@@ -435,7 +513,11 @@ fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings) {
                 if let Some(s) = &n.ssid {
                     rows.push(("SSID:", s.clone()));
                 }
+                rows.push(("DNS name:", n.dns_name.clone().unwrap_or_else(|| "—".into())));
                 rows.push(("Connection type:", n.kind.label().into()));
+                if n.kind == crate::collect::net::NetKind::WiFi {
+                    rows.push(("Signal strength:", n.signal.map(signal_bars).unwrap_or_else(|| "—".into())));
+                }
                 rows.push(("Driver:", if n.driver.is_empty() { "—".into() } else { n.driver.clone() }));
                 rows.push(("Link speed:", n.link_mbps.map(|l| format!("{l} Mbps")).unwrap_or_else(|| "—".into())));
                 rows.push(("IPv4 address:", if n.ipv4.is_empty() { "—".into() } else { n.ipv4.join(", ") }));
@@ -448,38 +530,108 @@ fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings) {
         Device::Gpu(i) => {
             let Some(g) = snap.gpus.get(i) else { return };
             header(ui, &format!("GPU {i}"), &g.name);
-            axis_labels(ui, "Utilisation", "100%");
-            let h = ((ui.available_height() - 280.0) / 2.0).max(80.0);
-            let r = Graph::new(egui::vec2(w, h), 100.0, theme::GPU).line(&g.util, theme::GPU, true).show(ui);
-            graph_menu(&r, st, snap);
+            // Four engine graphs, each with its own engine selector.
+            let labels: Vec<&'static str> = g.engines.iter().map(|e| e.0).collect();
+            let gw = (w - 12.0) / 2.0;
+            let gh = ((ui.available_height() - 380.0) / 2.0).clamp(70.0, 180.0);
+            for row in 0..2 {
+                ui.horizontal(|ui| {
+                    for col in 0..2 {
+                        let k = row * 2 + col;
+                        let sel = st.gpu_engine_sel[k].filter(|l| labels.contains(l)).unwrap_or(labels.get(k).copied().unwrap_or("3D"));
+                        ui.vertical(|ui| {
+                            ui.set_width(gw);
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt(("gpu-eng", i, k)).selected_text(sel).show_ui(ui, |ui| {
+                                    for l in &labels {
+                                        if ui.selectable_label(*l == sel, *l).clicked() {
+                                            st.gpu_engine_sel[k] = Some(l);
+                                        }
+                                    }
+                                });
+                                if let Some(r) = g.engines.iter().find(|e| e.0 == sel) {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(RichText::new(format!("{:.0}%", r.1.last())).small().color(super::muted(ui)));
+                                    });
+                                }
+                            });
+                            if let Some(r) = g.engines.iter().find(|e| e.0 == sel) {
+                                let mut gr = Graph::new(egui::vec2(gw, gh), 100.0, theme::GPU).line(&r.1, theme::GPU, true);
+                                gr.grid = false;
+                                let resp = gr.show(ui);
+                                graph_menu(&resp, st, snap);
+                            }
+                        });
+                    }
+                });
+            }
+            let mh = 60.0;
             axis_labels(ui, "Dedicated GPU memory usage", &fmt_bytes(g.mem_total));
-            let r = Graph::new(egui::vec2(w, h), 100.0, theme::GPU).line(&g.mem, theme::GPU, true).show(ui);
+            let r = Graph::new(egui::vec2(w, mh), 100.0, theme::GPU).line(&g.mem, theme::GPU, true).show(ui);
+            graph_menu(&r, st, snap);
+            axis_labels(ui, "Shared GPU memory usage", &fmt_bytes(g.shared_total.unwrap_or(0)));
+            let r = Graph::new(egui::vec2(w, mh), 100.0, theme::GPU).line(&g.shared_ring, theme::GPU, true).show(ui);
             graph_menu(&r, st, snap);
             ui.horizontal_top(|ui| {
                 egui::Grid::new("gpu-big").num_columns(2).spacing([28.0, 8.0]).show(ui, |ui| {
                     stat(ui, "Utilisation", format!("{:.0}%", g.util.last()), true);
                     stat(ui, "Dedicated GPU memory", format!("{}/{}", fmt_bytes(g.mem_used), fmt_bytes(g.mem_total)), true);
                     ui.end_row();
-                    stat(ui, "Shared GPU memory", g.shared_used.map(fmt_bytes).unwrap_or_else(|| "—".into()), true);
+                    stat(
+                        ui,
+                        "Shared GPU memory",
+                        g.shared_used.map(|u| format!("{}/{}", fmt_bytes(u), fmt_bytes(g.shared_total.unwrap_or(0)))).unwrap_or_else(|| "—".into()),
+                        true,
+                    );
+                    stat(ui, "GPU memory", fmt_bytes(g.mem_total + g.shared_total.unwrap_or(0)), true);
+                    ui.end_row();
                     stat(ui, "GPU temperature", g.temp_c.map(|t| format!("{t:.0} °C")).unwrap_or_else(|| "—".into()), true);
                     ui.end_row();
                 });
                 ui.add_space(30.0);
-                kv(
-                    ui,
-                    &[
-                        ("Vendor:", format!("{:?}", g.vendor)),
-                        ("Driver:", g.driver.clone()),
-                        ("Driver version:", if g.driver_version.is_empty() { "—".into() } else { g.driver_version.clone() }),
-                        ("Physical location:", format!("PCI {}", g.pci_slot)),
-                    ],
-                );
+                let mut rows = vec![
+                    ("Vendor:", format!("{:?}", g.vendor)),
+                    ("Driver:", g.driver.clone()),
+                    ("Driver version:", if g.driver_version.is_empty() { "—".into() } else { g.driver_version.clone() }),
+                ];
+                rows.extend(gpu_info_rows(g));
+                rows.push(("Physical location:", format!("PCI {}", g.pci_slot)));
+                kv(ui, &rows);
             });
             if g.util.max() == 0.0 && g.mem_total == 0 {
                 ui.label(RichText::new("This driver does not report utilisation to unprivileged apps. Install nvidia-smi for NVIDIA cards.").small().color(super::muted(ui)));
             }
         }
+        Device::Npu(i) => {
+            let Some(n) = snap.npus.get(i) else { return };
+            header(ui, &format!("NPU {i}"), &n.name);
+            match &n.util {
+                Some(u) => {
+                    axis_labels(ui, "Utilisation", "100%");
+                    let h = (ui.available_height() - 200.0).max(130.0);
+                    let r = Graph::new(egui::vec2(w, h), 100.0, theme::NPU).line(u, theme::NPU, true).show(ui);
+                    graph_menu(&r, st, snap);
+                }
+                None => {
+                    ui.label(RichText::new("This driver does not report NPU utilisation.").color(super::muted(ui)));
+                }
+            }
+            ui.horizontal_top(|ui| {
+                if let Some(u) = &n.util {
+                    stat(ui, "Utilisation", format!("{:.0}%", u.last()), true);
+                    ui.add_space(30.0);
+                }
+                kv(ui, &[("Driver:", n.driver.clone()), ("Physical location:", format!("PCI {}", n.pci_slot))]);
+            });
+        }
     }
+}
+
+/// "78% ▂▄▆█" style signal display.
+fn signal_bars(sig: u8) -> String {
+    let bars = ["▁", "▂", "▄", "▆", "█"];
+    let n = (sig as usize * 5).div_ceil(100).clamp(1, 5);
+    format!("{sig}%  {}", bars[..n].concat())
 }
 
 fn composition_bar(ui: &mut Ui, snap: &Snapshot, w: f32) {
@@ -509,10 +661,15 @@ fn composition_bar(ui: &mut Ui, snap: &Snapshot, w: f32) {
     resp.on_hover_text(tip.trim_end());
 }
 
-pub fn show(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings, _out: &mut PageOut) {
+pub fn show(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings, out: &mut PageOut) {
     let devs = devices(snap);
     if !devs.contains(&st.device) {
         st.device = Device::Cpu;
+    }
+    // Ctrl+C copies the selected device's details, like the right-click Copy.
+    if super::keys_free(ui.ctx()) && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
+        ui.ctx().copy_text(stats_text(snap, st.device));
+        out.toast = Some("Copied".into());
     }
     egui::Panel::left("perf-list").resizable(false).exact_size(250.0).frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 8, top: 4, bottom: 4 })).show(ui, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| device_list(ui, st, snap, false));
@@ -546,6 +703,10 @@ pub fn summary(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings
                 Graph::new(size, m, theme::NET).line(&n.recv, theme::NET, true).dashed(&n.send, theme::NET).show(ui)
             }
             Device::Gpu(i) => Graph::new(size, 100.0, theme::GPU).line(&snap.gpus[i].util, theme::GPU, true).show(ui),
+            Device::Npu(i) => match &snap.npus[i].util {
+                Some(u) => Graph::new(size, 100.0, theme::NPU).line(u, theme::NPU, true).show(ui),
+                None => ui.label("No utilisation data"),
+            },
         };
         graph_menu(&r, st, snap);
         r.on_hover_text("Double-click or press Esc to return");
@@ -561,5 +722,8 @@ mod tests {
         let t = stats_text(&s, Device::Cpu);
         assert!(t.contains("Logical processors:"));
         assert!(t.contains("Up time:"));
+        assert!(stats_text(&s, Device::Memory).contains("Slots used:"));
+        assert_eq!(signal_bars(100), "100%  ▁▂▄▆█");
+        assert_eq!(signal_bars(10), "10%  ▁");
     }
 }

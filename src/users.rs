@@ -7,6 +7,8 @@ use crate::parse::systemd::{parse_sessions, Session};
 pub struct UserRow {
     pub uid: u32,
     pub name: String,
+    /// Full account name from /etc/passwd, when set.
+    pub full_name: Option<String>,
     pub sessions: Vec<Session>,
     pub status: &'static str,
     pub cpu_pct: f32,
@@ -18,9 +20,31 @@ pub struct UserRow {
 }
 
 pub fn load_sessions() -> Vec<Session> {
-    crate::util::run_capture("loginctl", &["list-sessions", "--no-legend", "--no-pager"])
+    let mut v = crate::util::run_capture("loginctl", &["list-sessions", "--no-legend", "--no-pager"])
         .map(|s| parse_sessions(&s))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if !v.is_empty() {
+        let mut args: Vec<&str> = vec!["show-session", "--no-pager"];
+        args.extend(v.iter().map(|s| s.id.as_str()));
+        args.extend(["-p", "Id", "-p", "RemoteHost"]);
+        if let Some(out) = crate::util::run_capture("loginctl", &args) {
+            let hosts = crate::parse::systemd::parse_remote_hosts(&out);
+            for s in &mut v {
+                s.remote_host = hosts.get(&s.id).cloned();
+            }
+        }
+    }
+    v
+}
+
+/// Full name (first GECOS field) for `uid` from passwd-format text.
+pub fn gecos_name(passwd: &str, uid: u32) -> Option<String> {
+    passwd.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() >= 5 && f[2].parse::<u32>().ok() == Some(uid))
+            .then(|| f[4].split(',').next().unwrap_or("").trim().to_string())
+            .filter(|n| !n.is_empty())
+    })
 }
 
 pub fn aggregate_users(snap: &Snapshot, sessions: &[Session]) -> Vec<UserRow> {
@@ -31,6 +55,7 @@ pub fn aggregate_users(snap: &Snapshot, sessions: &[Session]) -> Vec<UserRow> {
     }
     uids.sort();
     uids.dedup();
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
     uids.into_iter()
         .map(|uid| {
             let mine: Vec<_> = snap.processes.iter().filter(|p| p.sample.uid == uid && !p.sample.info.kernel_thread).collect();
@@ -40,6 +65,7 @@ pub fn aggregate_users(snap: &Snapshot, sessions: &[Session]) -> Vec<UserRow> {
             UserRow {
                 uid,
                 name: ss.first().map(|s| s.user.clone()).unwrap_or_else(|| snap.user_name(uid)),
+                full_name: gecos_name(&passwd, uid),
                 status: if active { "Active" } else { "Disconnected" },
                 cpu_pct: mine.iter().map(|p| p.cpu_pct).sum::<f32>().min(100.0),
                 mem_bytes: mine.iter().map(|p| p.private_bytes).sum(),
@@ -92,7 +118,8 @@ mod tests {
                 fds: None,
                 mem: Default::default(),
                 io: None,
-                gpu_ns: None,
+                gpu: None,
+                run_ns: None,
                 page_faults: 0,
                 net: None,
             },
@@ -100,12 +127,27 @@ mod tests {
             disk_read_bps: 0.0,
             disk_write_bps: 0.0,
             gpu_pct: None,
+            gpu_engines: vec![],
+            gpu_pdev: None,
+            gpu_dedicated: None,
+            gpu_shared: None,
+            cycle_pct: None,
+            ws_delta: 0,
+            pf_delta: 0,
             net_tx_bps: None,
             net_rx_bps: None,
             cpu_time: Duration::ZERO,
             private_bytes: 100,
             efficiency: false,
         }
+    }
+
+    #[test]
+    fn gecos_first_field() {
+        let pw = "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice Liddell,,,:/home/alice:/bin/bash\nbob:x:1001:1001::/home/bob:/bin/sh\n";
+        assert_eq!(gecos_name(pw, 1000).as_deref(), Some("Alice Liddell"));
+        assert_eq!(gecos_name(pw, 1001), None);
+        assert_eq!(gecos_name(pw, 42), None);
     }
 
     #[test]

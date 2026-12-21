@@ -13,6 +13,10 @@ const COLUMNS: &[ColumnDef] = &[
     col("publisher", "Publisher", 150.0, false),
     col("status", "Status", 90.0, false),
     col("impact", "Startup impact", 110.0, false).desc(),
+    col("running", "Running now", 90.0, false),
+    col("disabled", "Disabled time", 140.0, false),
+    col("cpustart", "CPU at startup", 110.0, true),
+    col("diskstart", "Disk I/O at startup", 130.0, true),
     col("source", "Source", 130.0, false),
     col("command", "Command", 300.0, false),
 ];
@@ -32,7 +36,8 @@ impl Default for State {
             selected: None,
             sort: SortState::new("name", false),
             loader: Loader::default(),
-            cols: COLUMNS.iter().map(|c| c.id.to_string()).collect(),
+            // Like the classic task manager, extra measurements are off by default (right-click a header to add them).
+            cols: ["name", "publisher", "status", "impact", "running", "disabled", "cpustart", "source"].map(String::from).to_vec(),
         }
     }
 }
@@ -88,13 +93,17 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, q: &str, out: &mut PageOut) {
             "status" => a.enabled.cmp(&b.enabled),
             "impact" => a.impact.cmp(&b.impact),
             "source" => a.source_label().cmp(b.source_label()),
+            "running" => a.running.cmp(&b.running),
+            "disabled" => a.disabled_at.cmp(&b.disabled_at),
+            "cpustart" => a.measured.map(|m| m.cpu_ms).cmp(&b.measured.map(|m| m.cpu_ms)),
+            "diskstart" => a.measured.map(|m| m.disk_bytes).cmp(&b.measured.map(|m| m.disk_bytes)),
             "command" => a.command.cmp(&b.command),
             _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
         };
         sort.apply(o)
     });
     let cols = table::visible(COLUMNS, &st.cols);
-    let mut tb = TableBuilder::new(ui).id_salt("startup").striped(true).resizable(true).sense(egui::Sense::click()).cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+    let mut tb = TableBuilder::new(ui).id_salt("startup-v2").striped(true).resizable(true).sense(egui::Sense::click()).cell_layout(egui::Layout::left_to_right(egui::Align::Center));
     for (i, c) in cols.iter().enumerate() {
         tb = tb.column(if i == cols.len() - 1 { Column::remainder() } else { Column::initial(c.width).at_least(40.0).clip(true) });
     }
@@ -121,7 +130,16 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, q: &str, out: &mut PageOut) {
                         false,
                         RichText::new(if it.enabled { "Enabled" } else { "Disabled" }).color(if it.enabled { theme::ACCENT } else { super::muted(ui) }),
                     ),
-                    "impact" => table::cell_text(ui, false, it.impact.label()),
+                    "impact" => {
+                        table::cell_text(ui, false, it.impact.label());
+                        if it.measured.is_none() && it.impact == crate::startup::Impact::NotMeasured {
+                            ui.response().on_hover_text("Measured at your next sign-in by LinuxTM's startup recorder (installed by install.sh).");
+                        }
+                    }
+                    "running" => table::cell_text(ui, false, if it.running { "Running" } else { "" }),
+                    "disabled" => table::cell_text(ui, false, it.disabled_at.map(crate::util::fmt_unix_local).unwrap_or_default()),
+                    "cpustart" => table::cell_text(ui, true, it.measured.map(|m| format!("{} ms", m.cpu_ms)).unwrap_or_else(|| "—".into())),
+                    "diskstart" => table::cell_text(ui, true, it.measured.map(|m| crate::util::fmt_bytes(m.disk_bytes)).unwrap_or_else(|| "—".into())),
                     "source" => table::cell_text(ui, false, it.source_label()),
                     "command" => table::cell_text(ui, false, &it.command),
                     _ => {}
@@ -153,6 +171,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, q: &str, out: &mut PageOut) {
                         ("Publisher", it.publisher.clone().unwrap_or_else(|| "—".into())),
                         ("Status", (if it.enabled { "Enabled" } else { "Disabled" }).into()),
                         ("Startup impact", it.impact.label().into()),
+                        ("CPU at startup", it.measured.map(|m| format!("{} ms", m.cpu_ms)).unwrap_or_else(|| "—".into())),
+                        ("Disk I/O at startup", it.measured.map(|m| crate::util::fmt_bytes(m.disk_bytes)).unwrap_or_else(|| "—".into())),
+                        ("Running now", (if it.running { "Yes" } else { "No" }).into()),
                         ("Source", it.source_label().into()),
                         ("Command", it.command.clone()),
                         ("File", it.file.as_ref().map(|f| f.display().to_string()).unwrap_or_else(|| "—".into())),

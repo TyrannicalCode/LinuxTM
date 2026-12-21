@@ -14,15 +14,17 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 const COLUMNS: &[ColumnDef] = &[
-    col("user", "User", 220.0, false),
-    col("status", "Status", 100.0, false),
-    col("id", "ID", 70.0, true).asc(),
-    col("session", "Session", 90.0, false),
-    col("cpu", "CPU", 70.0, true),
-    col("memory", "Memory", 100.0, true),
-    col("disk", "Disk", 90.0, true),
-    col("network", "Network", 90.0, true),
-    col("gpu", "GPU", 60.0, true),
+    col("user", "User", 160.0, false),
+    col("status", "Status", 80.0, false),
+    col("id", "ID", 45.0, true).asc(),
+    col("session", "Session", 70.0, false),
+    col("client", "Client name", 90.0, false),
+    col("cpu", "CPU", 65.0, true),
+    col("memory", "Memory", 90.0, true),
+    col("disk", "Disk", 80.0, true),
+    col("network", "Network", 80.0, true),
+    col("gpu", "GPU", 55.0, true),
+    col("gpuengine", "GPU engine", 100.0, false),
 ];
 
 pub struct State {
@@ -50,6 +52,7 @@ fn user_key(id: &str, u: &crate::users::UserRow) -> (f64, String) {
         "disk" => (u.disk_bps, String::new()),
         "network" => (u.net_bps.unwrap_or(-1.0), String::new()),
         "gpu" => (u.gpu_pct.map(|g| g as f64).unwrap_or(-1.0), String::new()),
+        "client" => (0.0, u.sessions.iter().find_map(|s| s.remote_host.clone()).unwrap_or_default()),
         _ => (0.0, u.name.to_lowercase()),
     }
 }
@@ -63,6 +66,7 @@ fn proc_key(id: &str, p: &crate::collect::process::ProcessInfo, snap: &Snapshot)
         "disk" => (p.disk_bps(), String::new()),
         "network" => (p.net_bps().unwrap_or(-1.0), String::new()),
         "gpu" => (p.gpu_pct.map(|g| g as f64).unwrap_or(-1.0), String::new()),
+        "gpuengine" => (0.0, super::gpu_engine_text(snap, std::iter::once(p)).unwrap_or_default()),
         _ => (0.0, snap.name_of(p.pid()).to_lowercase()),
     }
 }
@@ -71,8 +75,25 @@ fn cmp_keys(a: (f64, String), b: (f64, String), sort: &SortState) -> std::cmp::O
     sort.apply(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)))
 }
 
-pub fn toolbar(ui: &mut egui::Ui, st: &mut State, out: &mut PageOut) {
-    let sess = st.selected_uid.and_then(|u| st.loader.value.as_ref().and_then(|v| v.iter().find(|s| s.uid == u).cloned()));
+/// Pick the session to act on for a user: the active one if any, else the first.
+fn pick_session(sessions: &[Session]) -> Option<&Session> {
+    sessions.iter().find(|s| s.state.as_deref() == Some("active")).or(sessions.first())
+}
+
+fn send_message_dialog(user: &str, uid: u32) -> super::dialogs::Dialog {
+    super::dialogs::Dialog::SendMessage { user: user.to_string(), uid, title: String::from("Message from LinuxTM"), body: String::new() }
+}
+
+pub fn toolbar(ui: &mut egui::Ui, st: &mut State, settings: &mut Settings, out: &mut PageOut) {
+    let all = st.loader.value.clone().unwrap_or_default();
+    let mine: Vec<Session> = st.selected_uid.map(|u| all.iter().filter(|s| s.uid == u).cloned().collect()).unwrap_or_default();
+    let sess = pick_session(&mine).cloned();
+    let inactive = mine.iter().find(|s| s.state.as_deref() != Some("active") && s.seat.is_some()).cloned();
+    if ui.add_enabled(inactive.is_some(), egui::Button::new("🔗 Connect")).on_hover_text("Switch to this user's session").clicked() {
+        if let Some(s) = &inactive {
+            out.actions.push(Action::Session { id: s.id.clone(), verb: SessionVerb::Activate });
+        }
+    }
     if ui.add_enabled(sess.is_some(), egui::Button::new("🔒 Disconnect")).on_hover_text("Lock this user's session").clicked() {
         if let Some(s) = &sess {
             out.actions.push(Action::Session { id: s.id.clone(), verb: SessionVerb::Lock });
@@ -88,11 +109,21 @@ pub fn toolbar(ui: &mut egui::Ui, st: &mut State, out: &mut PageOut) {
             });
         }
     }
+    if ui.add_enabled(sess.is_some(), egui::Button::new("✉ Send message")).clicked() {
+        if let Some(s) = &sess {
+            out.dialogs.push(send_message_dialog(&s.user, s.uid));
+        }
+    }
     if let Some(cmd) = manage_users_command() {
         if ui.button("👤 Manage user accounts").clicked() {
             out.actions.push(Action::OpenProgram(cmd));
         }
     }
+    ui.menu_button("View", |ui| {
+        if ui.checkbox(&mut settings.show_full_name, "Show full account name").changed() {
+            out.settings_changed = true;
+        }
+    });
 }
 
 pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Settings, q: &str, selected: &mut Option<i32>, out: &mut PageOut) {
@@ -118,7 +149,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
     }
     let mem_total = snap.mem.info.total.max(1) as f32;
     let mut tb = TableBuilder::new(ui)
-        .id_salt("users-v3")
+        .id_salt("users-v4")
         .striped(false)
         .resizable(true)
         .sense(egui::Sense::click())
@@ -150,7 +181,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
             match pid {
                 None => {
                     row.set_selected(st.selected_uid == Some(u.uid));
-                    let sess = u.sessions.first();
+                    let sess = pick_session(&u.sessions);
                     row.col(|ui| {
                         let arrow = if st.expanded.contains(&u.uid) { "⏷" } else { "⏵" };
                         if ui.add(egui::Button::new(arrow).frame(false).small()).clicked() && !st.expanded.remove(&u.uid) {
@@ -162,7 +193,8 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
                                 ui.label(RichText::new("👤").color(theme::accent(ui.visuals().dark_mode)));
                             }
                         }
-                        ui.label(RichText::new(format!("{} ({})", u.name, u.pids.len())).strong());
+                        let shown = if settings.show_full_name { u.full_name.as_deref().unwrap_or(&u.name) } else { &u.name };
+                        ui.label(RichText::new(format!("{shown} ({})", u.pids.len())).strong()).on_hover_text(u.full_name.clone().map(|f| format!("{f} ({})", u.name)).unwrap_or_else(|| u.name.clone()));
                     });
                     row.col(|ui| {
                         ui.label(u.status);
@@ -172,6 +204,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
                     });
                     row.col(|ui| {
                         ui.label(sess.map(|s| s.tty.clone().or(s.seat.clone()).unwrap_or_default()).unwrap_or_else(|| "—".into()));
+                    });
+                    row.col(|ui| {
+                        ui.label(u.sessions.iter().find_map(|s| s.remote_host.clone()).unwrap_or_default());
                     });
                     row.col(|ui| {
                         super::table::heat_bg(ui, u.cpu_pct / 50.0);
@@ -185,6 +220,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
                     row.col(|ui| super::table::cell_text(ui, true, util::fmt_rate(u.disk_bps)));
                     row.col(|ui| net_cell(ui, u.net_bps, snap));
                     row.col(|ui| super::table::cell_text(ui, true, u.gpu_pct.map(|g| format!("{g:.0}%")).unwrap_or_else(|| "—".into())));
+                    row.col(|ui| {
+                        ui.label(super::gpu_engine_text(snap, u.pids.iter().filter_map(|p| snap.proc(*p))).unwrap_or_default());
+                    });
                     let r = row.response();
                     if r.clicked() || r.secondary_clicked() {
                         st.selected_uid = Some(u.uid);
@@ -193,7 +231,17 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
                         st.expanded.insert(u.uid);
                     }
                     r.context_menu(|ui| {
+                        if let Some(s) = u.sessions.iter().find(|s| s.state.as_deref() != Some("active") && s.seat.is_some()) {
+                            if ui.button("Connect").clicked() {
+                                out.actions.push(Action::Session { id: s.id.clone(), verb: SessionVerb::Activate });
+                                ui.close();
+                            }
+                        }
                         if let Some(s) = sess {
+                            if ui.button("Send message…").clicked() {
+                                out.dialogs.push(send_message_dialog(&s.user, s.uid));
+                                ui.close();
+                            }
                             if ui.button("Disconnect (lock)").clicked() {
                                 out.actions.push(Action::Session { id: s.id.clone(), verb: SessionVerb::Lock });
                                 ui.close();
@@ -236,6 +284,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
                         ui.label(pid.to_string());
                     });
                     row.col(|_| {});
+                    row.col(|_| {});
                     row.col(|ui| {
                         super::table::heat_bg(ui, p.cpu_pct / 50.0);
                         super::table::cell_text(ui, true, format!("{:.1}%", p.cpu_pct));
@@ -244,6 +293,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &Setti
                     row.col(|ui| super::table::cell_text(ui, true, util::fmt_rate(p.disk_bps())));
                     row.col(|ui| net_cell(ui, p.net_bps(), snap));
                     row.col(|ui| super::table::cell_text(ui, true, p.gpu_pct.map(|g| format!("{g:.0}%")).unwrap_or_else(|| "—".into())));
+                    row.col(|ui| {
+                        ui.label(super::gpu_engine_text(snap, std::iter::once(p)).unwrap_or_default());
+                    });
                     let r = row.response();
                     if r.clicked() || r.secondary_clicked() {
                         *selected = Some(pid);

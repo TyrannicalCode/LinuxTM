@@ -144,6 +144,8 @@ pub struct PidStatus {
     pub threads: u32,
     pub voluntary_ctxt: u64,
     pub cpus_allowed_list: String,
+    /// x86 shadow stack: Some(true) active, Some(false) supported but off, None unknown.
+    pub shstk: Option<bool>,
 }
 
 fn kb(v: &str) -> u64 {
@@ -171,6 +173,7 @@ pub fn parse_pid_status(s: &str) -> PidStatus {
             "Threads" => o.threads = v.parse().unwrap_or(0),
             "voluntary_ctxt_switches" => o.voluntary_ctxt = v.parse().unwrap_or(0),
             "Cpus_allowed_list" => o.cpus_allowed_list = v.to_string(),
+            "x86_Thread_features" => o.shstk = Some(v.split_whitespace().any(|f| f == "shstk")),
             _ => {}
         }
     }
@@ -416,5 +419,93 @@ procs_blocked 0
         assert_eq!(affinity_from_list("0-3,6", 8), vec![true, true, true, true, false, false, true, false]);
         assert_eq!(list_from_affinity(&[true, true, true, true, false, false, true, false]), "0-3,6");
         assert_eq!(parse_file_nr("1234\t0\t9223372036854775807\n"), Some(1234));
+    }
+}
+
+/// One DRM client from /proc/<pid>/fdinfo/<fd>.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DrmFdInfo {
+    pub client_id: Option<String>,
+    pub pdev: Option<String>,
+    /// (engine name, busy ns)
+    pub engines: Vec<(String, u64)>,
+    /// Bytes in device-local (dedicated) memory.
+    pub dedicated: u64,
+    /// Bytes in system memory used by the GPU (shared).
+    pub shared: u64,
+}
+
+fn drm_bytes(v: &str) -> u64 {
+    let mut it = v.split_whitespace();
+    let n: u64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    match it.next() {
+        Some("KiB") => n * 1024,
+        Some("MiB") => n * 1024 * 1024,
+        Some("GiB") => n * 1024 * 1024 * 1024,
+        _ => n,
+    }
+}
+
+/// Parse DRM fdinfo. None when it has no engine or memory keys (not a GPU client).
+pub fn parse_drm_fdinfo(s: &str) -> Option<DrmFdInfo> {
+    let mut o = DrmFdInfo::default();
+    let mut any = false;
+    for l in s.lines() {
+        let Some((k, v)) = l.split_once(':') else { continue };
+        let v = v.trim();
+        if k == "drm-client-id" {
+            o.client_id = Some(v.to_string());
+        } else if k == "drm-pdev" {
+            o.pdev = Some(v.to_lowercase());
+        } else if let Some(e) = k.strip_prefix("drm-engine-") {
+            if e.starts_with("capacity") {
+                continue;
+            }
+            any = true;
+            o.engines.push((e.to_string(), v.trim_end_matches("ns").trim().parse().unwrap_or(0)));
+        } else if k == "drm-memory-vram" || k.starts_with("drm-resident-local") || k.starts_with("drm-resident-vram") {
+            any = true;
+            o.dedicated += drm_bytes(v);
+        } else if k == "drm-memory-gtt" || k.starts_with("drm-resident-system") || k.starts_with("drm-resident-gtt") {
+            any = true;
+            o.shared += drm_bytes(v);
+        }
+    }
+    any.then_some(o)
+}
+
+/// First field of /proc/<pid>/schedstat: time spent running, in ns.
+pub fn parse_schedstat(s: &str) -> Option<u64> {
+    s.split_whitespace().next()?.parse().ok()
+}
+
+#[cfg(test)]
+mod drm_tests {
+    use super::*;
+    #[test]
+    fn amdgpu_fdinfo() {
+        let s = "pos:\t0\nflags:\t02100002\ndrm-driver:\tamdgpu\ndrm-pdev:\t0000:03:00.0\ndrm-client-id:\t42\ndrm-memory-vram:\t1024 KiB\ndrm-memory-gtt:\t2 MiB\ndrm-engine-gfx:\t1000 ns\ndrm-engine-dec:\t5 ns\ndrm-engine-capacity-gfx:\t1\n";
+        let d = parse_drm_fdinfo(s).unwrap();
+        assert_eq!(d.client_id.as_deref(), Some("42"));
+        assert_eq!(d.pdev.as_deref(), Some("0000:03:00.0"));
+        assert_eq!(d.engines, vec![("gfx".to_string(), 1000), ("dec".to_string(), 5)]);
+        assert_eq!(d.dedicated, 1024 * 1024);
+        assert_eq!(d.shared, 2 * 1024 * 1024);
+    }
+    #[test]
+    fn i915_fdinfo_and_non_gpu() {
+        let s = "drm-driver:\ti915\ndrm-client-id:\t7\ndrm-engine-render:\t300 ns\ndrm-engine-copy:\t0 ns\ndrm-resident-local0:\t4096\ndrm-resident-system0:\t8 KiB\n";
+        let d = parse_drm_fdinfo(s).unwrap();
+        assert_eq!(d.engines.len(), 2);
+        assert_eq!(d.dedicated, 4096);
+        assert_eq!(d.shared, 8192);
+        assert!(parse_drm_fdinfo("pos:\t0\nflags:\t0\n").is_none());
+    }
+    #[test]
+    fn schedstat_and_shstk() {
+        assert_eq!(parse_schedstat("123456 789 10\n"), Some(123456));
+        assert_eq!(parse_pid_status("x86_Thread_features:\tshstk wrss\n").shstk, Some(true));
+        assert_eq!(parse_pid_status("x86_Thread_features:\t\n").shstk, Some(false));
+        assert_eq!(parse_pid_status("Name:\tx\n").shstk, None);
     }
 }
