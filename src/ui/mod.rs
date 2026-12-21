@@ -129,6 +129,8 @@ pub struct LinuxTmApp {
     history_saved: Instant,
     /// `proc_seq` of the last snapshot folded into the history.
     hist_proc_seq: u64,
+    /// The window had keyboard focus at the last pass.
+    focused: bool,
     /// Snapshot held while Ctrl alone is pressed, so a moving list can be read.
     frozen: Option<std::sync::Arc<Snapshot>>,
     raise_rx: Option<Receiver<Option<Page>>>,
@@ -170,6 +172,7 @@ impl LinuxTmApp {
             history: AppHistory::load(&crate::app_history::default_path()),
             history_saved: Instant::now(),
             hist_proc_seq: 0,
+            focused: false,
             frozen: None,
             raise_rx,
             tray,
@@ -625,6 +628,12 @@ impl eframe::App for LinuxTmApp {
             self.history_saved = Instant::now();
         }
         let hidden = ctx.input(|i| i.viewport().visible() == Some(false));
+        // Switching to the window (Alt+Tab, a click) shows fresh numbers at once, even after a quiet spell.
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.focused {
+            self.collector.focus_gained();
+        }
+        self.focused = focused;
         self.collector.set_view(hidden, self.static_view());
         self.collector.set_want_cycles(self.page == Page::Details && self.settings.details_columns.iter().any(|c| c == "cycle"));
     }
