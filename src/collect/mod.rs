@@ -411,6 +411,13 @@ impl Collector {
         pd.have_windows = have_windows;
     }
 
+    /// Look whether other windows cover ours (only while it is otherwise visible); unknown means not covered.
+    fn check_covered(&self) {
+        let covered = !self.flags.hidden.load(Ordering::Relaxed)
+            && self.x11.as_ref().and_then(|x| x.hidden_by_others(std::process::id() as i32)).unwrap_or(false);
+        self.flags.covered.store(covered, Ordering::Relaxed);
+    }
+
     /// Full pass: system-wide and per-process data.
     pub fn sample_once(&mut self) -> Snapshot {
         self.sample(true)
@@ -589,6 +596,7 @@ impl CollectorHandle {
                 let mut last_full = Instant::now();
                 loop {
                     c.interval = speed.interval().unwrap_or(Duration::from_secs(1));
+                    c.check_covered();
                     let quiet = f2.quiet();
                     let full = !quiet || last_full.elapsed() >= HIDDEN_FULL_EVERY;
                     let s = if full {
