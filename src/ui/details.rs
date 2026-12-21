@@ -105,6 +105,13 @@ fn signed_bytes(v: i64) -> String {
     }
 }
 
+/// Sign-in session of a process. Services belong to none and show 0, like session 0 on Windows.
+fn login_session(id: Option<&str>) -> (String, f64) {
+    let id = id.unwrap_or("0");
+    // Ids such as "c2" (a greeter or a container) sort by their number too.
+    (id.to_string(), id.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(0.0))
+}
+
 pub fn value(id: &str, p: &ProcessInfo, snap: &Snapshot) -> (String, f64) {
     let s = &p.sample;
     let opt = |v: Option<u64>| v.map(|x| (x.to_string(), x as f64)).unwrap_or((dash(), -1.0));
@@ -152,10 +159,10 @@ pub fn value(id: &str, p: &ProcessInfo, snap: &Snapshot) -> (String, f64) {
         "handles" => opt(s.fds.map(|f| f as u64)),
         "priority" => (Priority::from_nice(s.nice, s.policy).label().into(), -(s.nice as f64)),
         "nice" => (s.nice.to_string(), s.nice as f64),
-        "session" => (s.session.to_string(), s.session as f64),
+        "session" => login_session(s.info.login_session.as_deref()),
         "ws" => bytes(s.mem.vm_rss),
         "peakws" => bytes(s.mem.vm_hwm),
-        "commit" => bytes(s.mem.vm_size),
+        "commit" => bytes(s.mem.commit()),
         "shared" => bytes(s.mem.rss_shmem + s.mem.rss_file),
         "pagefaults" => (s.page_faults.to_string(), s.page_faults as f64),
         "ioread" => opt(s.io.map(|i| i.syscr)),
@@ -273,6 +280,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
                 || p.pid().to_string() == q
                 || p.sample.info.cmdline.join(" ").to_lowercase().contains(q)
                 || snap.user_name(p.sample.uid).to_lowercase() == q
+                || super::publisher_matches(p, q)
         })
         .collect();
     let col_def = COLUMNS.iter().find(|c| c.id == st.sort.col).copied().unwrap_or(COLUMNS[0]);
@@ -359,6 +367,12 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_ids() {
+        assert_eq!(super::login_session(None), ("0".into(), 0.0));
+        assert_eq!(super::login_session(Some("12")), ("12".into(), 12.0));
+        assert_eq!(super::login_session(Some("c2")), ("c2".into(), 2.0));
+    }
     #[test]
     fn statuses() {
         assert_eq!(super::status_text('T'), "Suspended");

@@ -693,7 +693,7 @@ impl eframe::App for LinuxTmApp {
                     Page::Performance => performance::show(ui, &mut self.perf, &snap, &mut self.settings, &mut out),
                     Page::AppHistory => app_history::show(ui, &mut self.app_hist, &self.history, &snap, &self.settings, &search),
                     Page::Startup => startup::show(ui, &mut self.startup, &search, &mut out),
-                    Page::Users => users::show(ui, &mut self.users, &snap, &self.settings, &search, &mut self.selected, &mut out),
+                    Page::Users => users::show(ui, &mut self.users, &snap, &mut self.settings, &search, &mut self.selected, &mut out),
                     Page::Details => details::show(ui, &mut self.details, &snap, &mut self.settings, &search, &mut self.selected, &mut out),
                     Page::Services => services::show(ui, &mut self.services, &snap, &search, &mut out),
                     Page::Settings => settings_page::show(ui, &mut self.settings, &snap, &mut out),
@@ -728,6 +728,19 @@ impl eframe::App for LinuxTmApp {
 /// True while a dialog is open, so pages ignore keys meant for the dialog.
 pub fn keys_free(ctx: &egui::Context) -> bool {
     ctx.memory(|m| m.focused().is_none()) && !ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("linuxtm-modal")).unwrap_or(false))
+}
+
+/// The row that ↑ or ↓ moves to in a list of `len` rows, when one of them was pressed for the list.
+pub fn arrow_target(ctx: &egui::Context, cur: Option<usize>, len: usize) -> Option<usize> {
+    if len == 0 || !keys_free(ctx) {
+        return None;
+    }
+    let (up, down) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)));
+    match (up, down) {
+        (_, true) => Some(cur.map_or(0, |c| (c + 1).min(len - 1))),
+        (true, _) => Some(cur.map_or(0, |c| c.saturating_sub(1))),
+        _ => None,
+    }
 }
 
 pub fn muted(ui: &egui::Ui) -> Color32 {
@@ -817,6 +830,11 @@ pub fn publisher_of(p: &crate::collect::process::ProcessInfo) -> Option<String> 
     crate::packages::for_process(p.sample.info.exe.as_deref(), p.sample.info.cgroup_unit.as_deref()).and_then(|i| i.publisher)
 }
 
+/// `q` (lower case) is part of the publisher's name. False while the package lookup is still running.
+pub fn publisher_matches(p: &crate::collect::process::ProcessInfo, q: &str) -> bool {
+    publisher_of(p).is_some_and(|n| n.to_lowercase().contains(q))
+}
+
 pub fn package_of(p: &crate::collect::process::ProcessInfo) -> Option<String> {
     crate::packages::for_process(p.sample.info.exe.as_deref(), p.sample.info.cgroup_unit.as_deref()).map(|i| i.package)
 }
@@ -824,6 +842,25 @@ pub fn package_of(p: &crate::collect::process::ProcessInfo) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrows_move_within_the_list() {
+        let press = |key, cur, len| {
+            let ctx = egui::Context::default();
+            let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+            let mut got = None;
+            ctx.run_ui(egui::RawInput { events: vec![event], ..Default::default() }, |ui| got = arrow_target(ui.ctx(), cur, len)).drop_without_applying_deltas();
+            got
+        };
+        use egui::Key::{ArrowDown, ArrowUp, Enter};
+        assert_eq!(press(ArrowDown, None, 3), Some(0));
+        assert_eq!(press(ArrowDown, Some(0), 3), Some(1));
+        assert_eq!(press(ArrowDown, Some(2), 3), Some(2));
+        assert_eq!(press(ArrowUp, Some(2), 3), Some(1));
+        assert_eq!(press(ArrowUp, Some(0), 3), Some(0));
+        assert_eq!(press(ArrowDown, None, 0), None);
+        assert_eq!(press(Enter, Some(1), 3), None);
+    }
 
     #[test]
     fn static_views() {

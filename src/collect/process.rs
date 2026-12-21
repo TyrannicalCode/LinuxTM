@@ -15,6 +15,8 @@ pub struct StaticInfo {
     pub cgroup_unit: Option<String>,
     pub cgroup_path: Option<String>,
     pub kernel_thread: bool,
+    /// logind session the process belongs to; None for system services.
+    pub login_session: Option<String>,
     pub arch: &'static str,
     /// 32 or 64 (ELF class of the executable).
     pub bits: Option<u8>,
@@ -43,7 +45,6 @@ pub struct ProcSample {
     pub nice: i32,
     pub policy: u32,
     pub threads: u32,
-    pub session: i32,
     pub fds: Option<u32>,
     pub mem: PidStatus,
     pub io: Option<PidIo>,
@@ -139,6 +140,17 @@ fn elf_arch(exe: &Path) -> (&'static str, Option<u8>) {
     (arch, bits)
 }
 
+/// The sign-in session of a process. Apps started by the user's systemd manager are in no session
+/// of their own, so they count for the user's graphical session (`users_dir`/UID, as sd_uid_get_display does).
+fn login_session(cgroup_path: &str, users_dir: &Path) -> Option<String> {
+    if let Some(s) = pp::session_of_cgroup(cgroup_path) {
+        return Some(s.to_string());
+    }
+    let uid = pp::user_manager_of_cgroup(cgroup_path)?;
+    let user = read(&users_dir.join(uid.to_string()))?;
+    user.lines().find_map(|l| l.strip_prefix("DISPLAY=")).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
 fn load_static(dir: &Path, comm: &str, ppid: i32, pid: i32) -> StaticInfo {
     let cmdline: Vec<String> = std::fs::read(dir.join("cmdline"))
         .map(|b| {
@@ -174,12 +186,14 @@ fn load_static(dir: &Path, comm: &str, ppid: i32, pid: i32) -> StaticInfo {
     }
     let cg = read(&dir.join("cgroup")).unwrap_or_default();
     let (arch, bits) = exe.as_deref().map(elf_arch).unwrap_or(("", None));
+    let cgroup_path = pp::parse_cgroup_path(&cg);
     StaticInfo {
         name,
         cmdline,
         exe,
         cgroup_unit: pp::parse_cgroup_unit(&cg),
-        cgroup_path: pp::parse_cgroup_path(&cg),
+        login_session: cgroup_path.as_deref().and_then(|p| login_session(p, Path::new("/run/systemd/users"))),
+        cgroup_path,
         kernel_thread,
         arch,
         bits,
@@ -414,7 +428,6 @@ impl ProcessTracker {
             nice: st.nice,
             policy: st.policy,
             threads: st.num_threads.max(status.threads),
-            session: st.session,
             fds,
             io,
             gpu,
@@ -515,6 +528,18 @@ impl ProcessTracker {
 mod tests {
     use super::*;
 
+    #[test]
+    fn login_sessions() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("1000"), "NAME=a\nSTATE=active\nDISPLAY=2\n").unwrap();
+        std::fs::write(d.path().join("1001"), "NAME=b\nSTATE=lingering\n").unwrap();
+        let s = |p: &str| login_session(p, d.path());
+        assert_eq!(s("/user.slice/user-1000.slice/session-c4.scope").as_deref(), Some("c4"));
+        assert_eq!(s("/user.slice/user-1000.slice/user@1000.service/app.slice/app-x.scope").as_deref(), Some("2"));
+        assert_eq!(s("/user.slice/user-1001.slice/user@1001.service/init.scope"), None);
+        assert_eq!(s("/system.slice/cron.service"), None);
+    }
+
     fn fake(pid: i32, start: u64, ticks: u64) -> ProcSample {
         ProcSample {
             pid,
@@ -528,7 +553,6 @@ mod tests {
             nice: 0,
             policy: 0,
             threads: 1,
-            session: 0,
             fds: None,
             mem: Default::default(),
             io: None,

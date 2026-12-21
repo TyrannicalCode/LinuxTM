@@ -220,7 +220,6 @@ mod tests {
             nice: 0,
             policy: 0,
             threads: 1,
-            session: 0,
             fds: None,
             mem: Default::default(),
             io: None,

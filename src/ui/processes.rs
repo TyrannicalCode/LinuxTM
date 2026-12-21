@@ -96,6 +96,7 @@ fn matches(snap: &Snapshot, p: &ProcessInfo, q: &str) -> bool {
         || snap.display.get(&s.pid).map(|d| d.to_lowercase().contains(q)).unwrap_or(false)
         || s.pid.to_string() == q
         || s.info.cmdline.join(" ").to_lowercase().contains(q)
+        || super::publisher_matches(p, q)
 }
 
 fn status_of(ps: &[&ProcessInfo]) -> String {
@@ -685,7 +686,6 @@ mod tests {
                 nice: 0,
                 policy: 0,
                 threads: 1,
-                session: 0,
                 fds: None,
                 mem: Default::default(),
                 io: None,

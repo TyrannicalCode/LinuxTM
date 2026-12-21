@@ -140,6 +140,9 @@ pub struct PidStatus {
     pub uid: u32,
     pub euid: u32,
     pub vm_size: u64,
+    /// Private writable memory other than the stack, and the stack.
+    pub vm_data: u64,
+    pub vm_stk: u64,
     pub vm_rss: u64,
     pub vm_hwm: u64,
     pub rss_anon: u64,
@@ -151,6 +154,14 @@ pub struct PidStatus {
     pub cpus_allowed_list: String,
     /// x86 shadow stack: Some(true) active, Some(false) supported but off, None unknown.
     pub shstk: Option<bool>,
+}
+
+impl PidStatus {
+    /// Memory the process may write to privately: what Windows calls its commit size.
+    /// VmSize would also count files, shared memory and address space that is only reserved.
+    pub fn commit(&self) -> u64 {
+        self.vm_data + self.vm_stk
+    }
 }
 
 fn kb(v: &str) -> u64 {
@@ -169,6 +180,8 @@ pub fn parse_pid_status(s: &str) -> PidStatus {
                 o.euid = it.next().unwrap_or(o.uid);
             }
             "VmSize" => o.vm_size = kb(v),
+            "VmData" => o.vm_data = kb(v),
+            "VmStk" => o.vm_stk = kb(v),
             "VmRSS" => o.vm_rss = kb(v),
             "VmHWM" => o.vm_hwm = kb(v),
             "RssAnon" => o.rss_anon = kb(v),
@@ -225,6 +238,16 @@ pub fn parse_cgroup_unit(s: &str) -> Option<String> {
         .rev()
         .find(|seg| seg.ends_with(".service") || seg.ends_with(".scope"))
         .map(str::to_string)
+}
+
+/// The sign-in session in a cgroup path: "/user.slice/user-1000.slice/session-2.scope" -> "2".
+pub fn session_of_cgroup(path: &str) -> Option<&str> {
+    path.split('/').find_map(|seg| seg.strip_prefix("session-")?.strip_suffix(".scope"))
+}
+
+/// The user whose systemd manager runs a process: ".../user@1000.service/app.slice/..." -> 1000.
+pub fn user_manager_of_cgroup(path: &str) -> Option<u32> {
+    path.split('/').find_map(|seg| seg.strip_prefix("user@")?.strip_suffix(".service")?.parse().ok())
 }
 
 /// The full cgroup path (v2 line).
@@ -391,6 +414,11 @@ procs_blocked 0
         assert_eq!(p.vm_swap, 10 * 1024);
         assert_eq!(p.threads, 4);
         assert_eq!(p.cpus_allowed_list, "0-7");
+        let s = parse_pid_status("VmSize:\t  900 kB\nVmData:\t  100 kB\nVmStk:\t  20 kB\n");
+        assert_eq!((s.vm_size, s.commit()), (900 * 1024, 120 * 1024), "reserved address space is not commit");
+        assert_eq!(session_of_cgroup("/user.slice/user-1000.slice/session-2.scope"), Some("2"));
+        assert_eq!(session_of_cgroup("/system.slice/cron.service"), None);
+        assert_eq!(user_manager_of_cgroup("/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope"), Some(1000));
     }
 
     #[test]
