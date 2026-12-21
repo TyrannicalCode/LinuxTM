@@ -1,0 +1,32 @@
+# Builds LinuxTM from this source checkout on Arch Linux:
+#   cd packaging/arch && makepkg -si
+# Users without the source can add the pacman repository from the packages site instead.
+pkgname=linuxtm
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="Task manager for Linux"
+arch=(x86_64)
+license=(MIT)
+depends=(glibc gcc-libs libcap libx11 libxcursor libxcb libxrender libxi libxkbcommon-x11 libglvnd)
+makedepends=(cargo)
+optdepends=('wayland: native Wayland window')
+backup=(etc/xdg/autostart/linuxtm-startup-recorder.desktop)
+install=linuxtm.install
+options=(!lto)
+
+_root() { realpath "$startdir/../.."; }
+
+pkgver() {
+    sed -n 's/^version = "\(.*\)"/\1/p' "$(_root)/Cargo.toml" | head -1
+}
+
+build() {
+    cd "$(_root)"
+    cargo build --release --locked --bins --target-dir "$srcdir/target"
+}
+
+package() {
+    cd "$(_root)"
+    packaging/stage.sh "$srcdir/target/release" "$pkgdir"
+    install -Dm644 packaging/scripts/postinstall.sh "$pkgdir/usr/share/linuxtm/postinstall.sh"
+}

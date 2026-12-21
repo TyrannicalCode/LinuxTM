@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LinuxTM packages</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; color: #1d2327; }
+  h1 { color: #2BB3A3; }
+  pre { background: #f3f5f6; padding: .8rem 1rem; overflow-x: auto; border-radius: 6px; }
+  code { font-family: ui-monospace, monospace; font-size: .9em; }
+  @media (prefers-color-scheme: dark) { body { background: #16191b; color: #e3e6e8; } pre { background: #22272a; } }
+</style>
+</head>
+<body>
+<h1>LinuxTM packages</h1>
+<p>Signed package repositories for LinuxTM, a task manager for Linux. Once added, LinuxTM updates
+with the rest of your system. The packages give LinuxTM its extra permissions and start the
+<code>linuxtm-netd</code> network helper, the same as <code>./install.sh</code>.</p>
+<p>Signing key fingerprint: <code>@FPR@</code></p>
+
+<h2>Debian, Ubuntu, Linux Mint (apt)</h2>
+<pre><code>sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL @BASE_URL@/linuxtm.gpg | sudo tee /etc/apt/keyrings/linuxtm.gpg &gt;/dev/null
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/linuxtm.gpg] @BASE_URL@/apt stable main" | sudo tee /etc/apt/sources.list.d/linuxtm.list
+sudo apt update
+sudo apt install linuxtm</code></pre>
+<p>Updates then come with <code>sudo apt update &amp;&amp; sudo apt upgrade</code> or your Update Manager.</p>
+
+<h2>Fedora (dnf)</h2>
+<pre><code>sudo rpm --import @BASE_URL@/linuxtm.asc
+sudo curl -fsSL -o /etc/yum.repos.d/linuxtm.repo @BASE_URL@/rpm/linuxtm.repo
+sudo dnf install linuxtm</code></pre>
+
+<h2>openSUSE (zypper)</h2>
+<pre><code>sudo rpm --import @BASE_URL@/linuxtm.asc
+sudo curl -fsSL -o /etc/zypp/repos.d/linuxtm.repo @BASE_URL@/rpm/linuxtm.repo
+sudo zypper refresh
+sudo zypper install linuxtm</code></pre>
+
+<h2>Arch Linux (pacman)</h2>
+<pre><code>curl -fsSL @BASE_URL@/linuxtm.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key @FPR@
+printf '\n[linuxtm]\nServer = @BASE_URL@/arch/$arch\n' | sudo tee -a /etc/pacman.conf
+sudo pacman -Syu linuxtm</code></pre>
+
+<h2>Other distributions</h2>
+<p>Download from the <a href="@RELEASES_URL@">releases page</a>:</p>
+<ul>
+  <li><b>Tarball</b> (<code>linuxtm-VERSION-x86_64-linux.tar.gz</code>): unpack and run <code>./install.sh</code>,
+      or <code>./install.sh --no-root</code> for a user-only install.</li>
+  <li><b>AppImage</b>: make it executable and run it. It needs no install, but runs without the extra
+      permissions and the per-process Network column.</li>
+</ul>
+<p><code>SHA256SUMS</code> on each release lists the checksums of its files.</p>
+</body>
+</html>

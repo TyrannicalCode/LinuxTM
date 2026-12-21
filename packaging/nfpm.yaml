@@ -1,0 +1,104 @@
+# Builds the deb, rpm and Arch packages from the tree that packaging/stage.sh lays out.
+# Builds the deb, rpm and Arch packages from build/stage, which packaging/stage.sh lays out.
+name: linuxtm
+arch: amd64
+platform: linux
+version: ${VERSION}
+release: 1
+section: utils
+priority: optional
+maintainer: LinuxTM <linuxtm@noreply.invalid>
+description: |
+  Task manager for Linux.
+  See and manage running apps, processes, performance, app history,
+  startup apps, users and services, with per-process disk, network and GPU usage.
+license: MIT
+
+contents:
+  - src: build/stage/usr/bin/linuxtm
+    dst: /usr/bin/linuxtm
+    file_info: { mode: 0755 }
+  - src: build/stage/usr/lib/linuxtm/linuxtm-netd
+    dst: /usr/lib/linuxtm/linuxtm-netd
+    file_info: { mode: 0755 }
+  - src: build/stage/usr/lib/systemd/system/linuxtm-netd.service
+    dst: /usr/lib/systemd/system/linuxtm-netd.service
+  - src: build/stage/usr/share/applications/linuxtm.desktop
+    dst: /usr/share/applications/linuxtm.desktop
+  - src: build/stage/usr/share/icons/hicolor/scalable/apps/linuxtm.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/linuxtm.svg
+  - src: build/stage/usr/share/doc/linuxtm/README.md
+    dst: /usr/share/doc/linuxtm/README.md
+  - src: build/stage/etc/xdg/autostart/linuxtm-startup-recorder.desktop
+    dst: /etc/xdg/autostart/linuxtm-startup-recorder.desktop
+    type: config|noreplace
+
+scripts:
+  postinstall: packaging/scripts/postinstall.sh
+  preremove: packaging/scripts/preremove.sh
+  postremove: packaging/scripts/postremove.sh
+
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.35)
+      - libgcc-s1
+      - libcap2-bin
+      - libx11-6
+      - libxcursor1
+      - libx11-xcb1
+      - libxcb1
+      - libxrender1
+      - libxi6
+      - libxkbcommon-x11-0
+      - libgl1
+      - libegl1
+    recommends:
+      - libwayland-client0
+      - libwayland-cursor0
+      - libwayland-egl1
+  rpm:
+    # Library names differ between Fedora and openSUSE, so depend on the libraries themselves.
+    depends:
+      - libc.so.6(GLIBC_2.35)(64bit)
+      - libX11.so.6()(64bit)
+      - libXcursor.so.1()(64bit)
+      - libX11-xcb.so.1()(64bit)
+      - libxcb.so.1()(64bit)
+      - libXrender.so.1()(64bit)
+      - libXi.so.6()(64bit)
+      - libxkbcommon-x11.so.0()(64bit)
+      - libGL.so.1()(64bit)
+      - libEGL.so.1()(64bit)
+    recommends:
+      - libcap
+      - libcap-progs
+      - libwayland-client.so.0()(64bit)
+      - libwayland-egl.so.1()(64bit)
+  archlinux:
+    depends:
+      - glibc
+      - gcc-libs
+      - libcap
+      - libx11
+      - libxcursor
+      - libxcb
+      - libxrender
+      - libxi
+      - libxkbcommon-x11
+      - libglvnd
+    suggests:
+      - wayland
+
+rpm:
+  group: Applications/System
+  summary: Task manager for Linux
+  compression: zstd
+
+deb:
+  compression: xz
+
+archlinux:
+  packager: LinuxTM <linuxtm@noreply.invalid>
+  scripts:
+    postupgrade: packaging/scripts/postinstall.sh
