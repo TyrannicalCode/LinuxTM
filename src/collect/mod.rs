@@ -22,6 +22,7 @@ use process::{ProcessInfo, ProcessTracker};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -101,12 +102,23 @@ impl Snapshot {
     }
 }
 
+/// Set by the UI, read by the collector threads.
+#[derive(Default)]
+pub struct CollectorFlags {
+    /// The window is minimized or otherwise not visible.
+    pub hidden: AtomicBool,
+    /// A page shows the Cycles column (needs schedstat).
+    pub want_cycles: AtomicBool,
+    /// A GPU panel was shown: OpenGL/Vulkan versions are wanted (two process spawns, once).
+    pub want_gpu_versions: AtomicBool,
+}
+
 pub enum CollectorCmd {
     Speed(UpdateSpeed),
     RefreshNow,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SlowData {
     nvidia: Vec<NvidiaRow>,
     /// Per-process GPU use from `nvidia-smi pmon` (proprietary NVIDIA driver has no DRM fdinfo).
@@ -142,51 +154,78 @@ fn nvidia_smi(on: bool) -> (Vec<NvidiaRow>, Option<HashMap<i32, gpu::PmonRow>>) 
     (nv, pmon)
 }
 
-fn slow_loop(slow: Arc<Mutex<SlowData>>, want_nv: bool) {
+/// Some network interface is wireless (worth asking NetworkManager for Wi-Fi details).
+fn have_wireless() -> bool {
+    let Ok(rd) = std::fs::read_dir("/sys/class/net") else { return false };
+    rd.flatten().any(|e| e.path().join("wireless").exists() || e.path().join("phy80211").exists())
+}
+
+/// Sources that are slow to read or need a process spawn, each on its own cadence.
+/// `nv_devs`: (PCI slot, PCI device dir) of the NVIDIA GPUs, to leave runtime-suspended ones asleep.
+fn slow_loop(slow: Arc<Mutex<SlowData>>, want_nv: bool, flags: Arc<CollectorFlags>, nv_devs: Vec<(String, std::path::PathBuf)>) {
     crate::sys::raise_thread_caps();
     let have = |c: &str| crate::util::which(c).is_some();
     let (nmcli, gdbus) = (have("nmcli"), have("gdbus"));
-    let gl = if have("glxinfo") { crate::util::run_capture("glxinfo", &["-B"]).and_then(|s| gpu::parse_glxinfo_version(&s)) } else { None };
-    let vk = if have("vulkaninfo") { crate::util::run_capture("vulkaninfo", &["--summary"]).and_then(|s| gpu::parse_vulkan_version(&s)) } else { None };
+    let wifi = nmcli && have_wireless();
     let mut nvml = if want_nv { nvml::open() } else { None };
     let smi = want_nv && nvml.is_none() && have("nvidia-smi");
-    let mut n = 0u64;
+    let awake = |bus: &str| !nv_devs.iter().any(|(slot, dir)| bus.ends_with(slot.as_str()) && gpu::runtime_suspended(dir));
+    let all_asleep = || !nv_devs.is_empty() && nv_devs.iter().all(|(_, dir)| gpu::runtime_suspended(dir));
+    let due = |last: Option<Instant>, secs: u64| last.is_none_or(|t| t.elapsed() >= Duration::from_secs(secs));
+    let (mut t_nv, mut t_wifi, mut t_show, mut t_resolv, mut t_metered) = (None, None, None, None, None);
+    let mut versions_done = false;
+    // Values not due this round keep what was read before.
+    let mut d = SlowData::default();
     loop {
-        let (nv, pmon) = match nvml.as_mut() {
-            Some(src) => (src.rows(), Some(src.processes())),
-            None => nvidia_smi(smi),
-        };
-        let mut extra = net::NetExtra { resolv_domain: net::parse_resolv_domain(&read("/etc/resolv.conf")), ..Default::default() };
-        if nmcli {
-            extra.wifi = crate::util::run_capture("nmcli", &["-t", "-f", "active,ssid,signal", "dev", "wifi"]).and_then(|s| net::parse_nmcli_wifi(&s));
-            extra.domains = crate::util::run_capture("nmcli", &["-t", "-f", "GENERAL.DEVICE,IP4.DOMAIN", "dev", "show"]).map(|s| net::parse_nmcli_domains(&s)).unwrap_or_default();
+        let hidden = flags.hidden.load(Ordering::Relaxed);
+        if let Some(src) = nvml.as_mut() {
+            if due(t_nv, 1) {
+                t_nv = Some(Instant::now());
+                d.nvidia = src.rows(awake);
+                d.nv_pmon = if hidden { None } else { Some(src.processes(awake)) };
+            }
+        } else if smi && !hidden && due(t_nv, 2) {
+            t_nv = Some(Instant::now());
+            (d.nvidia, d.nv_pmon) = if all_asleep() { (vec![], None) } else { nvidia_smi(true) };
         }
-        let metered = if gdbus {
-            crate::util::run_capture(
+        if hidden {
+            d.nv_pmon = None;
+        }
+        if wifi && !hidden && due(t_wifi, 10) {
+            t_wifi = Some(Instant::now());
+            d.net.wifi = crate::util::run_capture("nmcli", &["-t", "-f", "active,ssid,signal", "dev", "wifi"]).and_then(|s| net::parse_nmcli_wifi(&s));
+        }
+        if nmcli && !hidden && due(t_show, 30) {
+            t_show = Some(Instant::now());
+            d.net.domains = crate::util::run_capture("nmcli", &["-t", "-f", "GENERAL.DEVICE,IP4.DOMAIN", "dev", "show"]).map(|s| net::parse_nmcli_domains(&s)).unwrap_or_default();
+        }
+        if due(t_resolv, 30) {
+            t_resolv = Some(Instant::now());
+            d.net.resolv_domain = net::parse_resolv_domain(&read("/etc/resolv.conf"));
+        }
+        // Also while hidden: App history splits traffic by it.
+        if gdbus && due(t_metered, 30) {
+            t_metered = Some(Instant::now());
+            d.metered = crate::util::run_capture(
                 "gdbus",
                 &[
                     "call", "--system", "--dest", "org.freedesktop.NetworkManager", "--object-path", "/org/freedesktop/NetworkManager", "--method",
                     "org.freedesktop.DBus.Properties.Get", "org.freedesktop.NetworkManager", "Metered",
                 ],
             )
-            .and_then(|s| parse_nm_metered(&s))
-        } else {
-            None
-        };
-        if let Ok(mut g) = slow.lock() {
-            g.nvidia = nv;
-            g.nv_pmon = pmon;
-            g.net = extra;
-            g.metered = metered;
-            g.gl_version = gl.clone();
-            g.vulkan_version = vk.clone();
+            .and_then(|s| parse_nm_metered(&s));
         }
-        n += 1;
-        // Without NVIDIA the remaining sources change slowly.
-        std::thread::sleep(Duration::from_secs(if want_nv || n < 3 { 2 } else { 5 }));
+        if !versions_done && flags.want_gpu_versions.load(Ordering::Relaxed) {
+            versions_done = true;
+            d.gl_version = if have("glxinfo") { crate::util::run_capture("glxinfo", &["-B"]).and_then(|s| gpu::parse_glxinfo_version(&s)) } else { None };
+            d.vulkan_version = if have("vulkaninfo") { crate::util::run_capture("vulkaninfo", &["--summary"]).and_then(|s| gpu::parse_vulkan_version(&s)) } else { None };
+        }
+        if let Ok(mut g) = slow.lock() {
+            *g = d.clone();
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
-
 
 pub struct Collector {
     seq: u64,
@@ -210,6 +249,24 @@ pub struct Collector {
     interval: Duration,
     /// Classifier results per process, computed once per (pid, starttime).
     names: HashMap<(i32, u64), Arc<Names>>,
+    /// Newest mtime of the .desktop dirs when the classifier was loaded.
+    apps_mtime: Option<std::time::SystemTime>,
+    flags: Arc<CollectorFlags>,
+    /// Per-process data of the last full pass, reused by light ticks.
+    pd: ProcData,
+}
+
+#[derive(Default)]
+struct ProcData {
+    proc_seq: u64,
+    processes: Arc<Vec<ProcessInfo>>,
+    kinds: Arc<HashMap<i32, ProcKind>>,
+    display: Arc<HashMap<i32, String>>,
+    descriptions: Arc<HashMap<i32, String>>,
+    icons: Arc<HashMap<i32, std::path::PathBuf>>,
+    windows: Arc<HashMap<i32, Vec<String>>>,
+    have_windows: bool,
+    net_helper: NetHelper,
 }
 
 struct Names {
@@ -218,6 +275,22 @@ struct Names {
     icon: Option<std::path::PathBuf>,
     /// Kind was System when the icon was chosen (it picks the generic icon).
     system: bool,
+}
+
+/// Fold `nvidia-smi pmon` / NVML per-process use into the processes (proprietary driver has no DRM fdinfo).
+fn merge_pmon(processes: &mut [ProcessInfo], pm: &HashMap<i32, gpu::PmonRow>) {
+    for p in processes.iter_mut().filter(|p| !p.sample.info.kernel_thread) {
+        let r = pm.get(&p.pid()).copied().unwrap_or_default();
+        p.gpu_pct = Some(p.gpu_pct.map_or(r.sm, |g| g.max(r.sm)));
+        if p.gpu_engines.is_empty() {
+            let mut e = vec![("3D", r.sm), ("Video Encode", r.enc), ("Video Decode", r.dec)];
+            e.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            p.gpu_engines = e;
+        }
+        if r.fb > 0 || p.gpu_dedicated.is_none() {
+            p.gpu_dedicated = Some(p.gpu_dedicated.unwrap_or(0).max(r.fb));
+        }
+    }
 }
 
 fn read(p: &str) -> String {
@@ -233,14 +306,16 @@ fn load_users() -> Arc<HashMap<u32, String>> {
 }
 
 impl Collector {
-    pub fn new() -> Collector {
+    pub fn new(flags: Arc<CollectorFlags>) -> Collector {
         let gpu_devs = gpu::detect_gpus(Path::new("/sys"));
         let gpus = gpu_devs.iter().enumerate().map(|(i, d)| GpuState::new(i, d)).collect();
         let slow = Arc::new(Mutex::new(SlowData::default()));
-        let want_nv = gpu_devs.iter().any(|d| d.vendor == gpu::GpuVendor::Nvidia);
+        let nv_devs: Vec<_> =
+            gpu_devs.iter().filter(|d| d.vendor == gpu::GpuVendor::Nvidia).map(|d| (d.pci_slot.to_lowercase(), d.device_dir.clone())).collect();
+        let want_nv = !nv_devs.is_empty();
         {
-            let slow = slow.clone();
-            std::thread::Builder::new().name("linuxtm-slow".into()).spawn(move || slow_loop(slow, want_nv)).ok();
+            let (slow, flags) = (slow.clone(), flags.clone());
+            std::thread::Builder::new().name("linuxtm-slow".into()).spawn(move || slow_loop(slow, want_nv, flags, nv_devs)).ok();
         }
         Collector {
             seq: 0,
@@ -254,6 +329,7 @@ impl Collector {
             nets: NetTracker::default(),
             gpu_devs,
             gpus,
+            apps_mtime: crate::apps::dirs_mtime(&crate::apps::application_dirs()),
             classifier: Classifier::load(),
             x11: X11::connect(),
             users: load_users(),
@@ -263,6 +339,8 @@ impl Collector {
             tick: 0,
             interval: Duration::from_secs(1),
             names: HashMap::new(),
+            flags,
+            pd: ProcData::default(),
         }
     }
 
@@ -278,15 +356,70 @@ impl Collector {
         }
     }
 
+    /// Classify processes and look up their names and icons; stores the result for this pass.
+    fn classify(&mut self, processes: &[ProcessInfo], self_uid: u32) {
+        let windows = self.x11.as_ref().map(|x| x.window_pids()).unwrap_or_default();
+        let have_windows = !windows.is_empty();
+        let mut kinds = HashMap::with_capacity(processes.len());
+        let mut display = HashMap::new();
+        let mut descriptions = HashMap::new();
+        let mut icons = HashMap::new();
+        let mut names = HashMap::with_capacity(processes.len());
+        for p in processes {
+            let k = self.classifier.classify(&p.sample, &windows, have_windows, self_uid);
+            kinds.insert(p.pid(), k);
+            let system = p.sample.info.kernel_thread || k == ProcKind::System;
+            let n = match self.names.remove(&p.sample.key()) {
+                Some(n) if n.system == system => n,
+                _ => Arc::new(self.names_of(p, system)),
+            };
+            if let Some(i) = &n.icon {
+                icons.insert(p.pid(), i.clone());
+            }
+            if let Some(d) = &n.display {
+                display.insert(p.pid(), d.clone());
+            }
+            if let Some(d) = &n.description {
+                descriptions.insert(p.pid(), d.clone());
+            }
+            names.insert(p.sample.key(), n);
+        }
+        self.names = names;
+        let pd = &mut self.pd;
+        pd.proc_seq = self.seq;
+        pd.kinds = Arc::new(kinds);
+        pd.display = Arc::new(display);
+        pd.descriptions = Arc::new(descriptions);
+        pd.icons = Arc::new(icons);
+        pd.windows = Arc::new(windows);
+        pd.have_windows = have_windows;
+    }
+
+    /// Full pass: system-wide and per-process data.
     pub fn sample_once(&mut self) -> Snapshot {
+        self.sample(true)
+    }
+
+    /// System-wide data only; the per-process data of the last full pass is reused.
+    pub fn sample_light(&mut self) -> Snapshot {
+        self.sample(false)
+    }
+
+    fn sample(&mut self, full: bool) -> Snapshot {
         let now = Instant::now();
         let dt = self.last.map(|t| now - t).unwrap_or(Duration::from_secs(1));
         self.last = Some(now);
         self.tick += 1;
         if self.tick % 60 == 0 {
             self.users = load_users();
-            self.classifier = Classifier::load();
-            self.names.clear();
+        }
+        if self.tick % 10 == 0 {
+            let m = crate::apps::dirs_mtime(&crate::apps::application_dirs());
+            if m != self.apps_mtime {
+                self.apps_mtime = m;
+                self.classifier = Classifier::load();
+                self.names.clear();
+            }
         }
 
         // CPU
@@ -302,20 +435,6 @@ impl Collector {
             self.cpu.speed_mhz = CpuState::read_speed();
         }
 
-        // Processes
-        let ncpu = self.cpu.per_core.len().max(1);
-        let mut samples = self.procs.sample_all(Path::new("/proc"), process::SampleOpts { cycles: true, drm: !self.gpu_devs.is_empty() });
-        let (net_helper, netstats) = read_netstats(Path::new(NETSTATS_PATH));
-        if net_helper == NetHelper::Running {
-            for s in &mut samples {
-                if !s.info.kernel_thread {
-                    s.net = Some(netstats.get(&s.pid).copied().unwrap_or((0, 0)));
-                }
-            }
-        }
-        let mut processes = self.procs.update(samples, now, ncpu);
-        self.cpu.processes = processes.iter().filter(|p| !p.sample.info.kernel_thread).count() as u32;
-        self.cpu.threads = processes.iter().map(|p| p.sample.threads).sum();
         self.cpu.handles = pp::parse_file_nr(&read("/proc/sys/fs/file-nr")).unwrap_or(0);
         self.cpu.uptime = Duration::from_secs_f64(pp::parse_uptime(&read("/proc/uptime")).unwrap_or(0.0));
 
@@ -327,20 +446,29 @@ impl Collector {
             .lock()
             .map(|g| (g.nvidia.clone(), g.nv_pmon.clone(), g.net.clone(), g.metered, g.gl_version.clone(), g.vulkan_version.clone()))
             .unwrap_or_default();
-        if let Some(pm) = &pmon {
-            for p in processes.iter_mut().filter(|p| !p.sample.info.kernel_thread) {
-                let r = pm.get(&p.pid()).copied().unwrap_or_default();
-                p.gpu_pct = Some(p.gpu_pct.map_or(r.sm, |g| g.max(r.sm)));
-                if p.gpu_engines.is_empty() {
-                    let mut e = vec![("3D", r.sm), ("Video Encode", r.enc), ("Video Decode", r.dec)];
-                    e.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                    p.gpu_engines = e;
-                }
-                if r.fb > 0 || p.gpu_dedicated.is_none() {
-                    p.gpu_dedicated = Some(p.gpu_dedicated.unwrap_or(0).max(r.fb));
+        // Processes
+        if full {
+            let hidden = self.flags.hidden.load(Ordering::Relaxed);
+            let opts = process::SampleOpts { cycles: self.flags.want_cycles.load(Ordering::Relaxed), drm: !hidden && !self.gpu_devs.is_empty() };
+            let mut samples = self.procs.sample_all(Path::new("/proc"), opts);
+            let (net_helper, netstats) = read_netstats(Path::new(NETSTATS_PATH));
+            if net_helper == NetHelper::Running {
+                for s in &mut samples {
+                    if !s.info.kernel_thread {
+                        s.net = Some(netstats.get(&s.pid).copied().unwrap_or((0, 0)));
+                    }
                 }
             }
+            let mut processes = self.procs.update(samples, now, self.cpu.per_core.len().max(1));
+            self.cpu.processes = processes.iter().filter(|p| !p.sample.info.kernel_thread).count() as u32;
+            self.cpu.threads = processes.iter().map(|p| p.sample.threads).sum();
+            if let Some(pm) = &pmon {
+                merge_pmon(&mut processes, pm);
+            }
+            self.pd.net_helper = net_helper;
+            self.pd.processes = Arc::new(processes);
         }
+        let processes = self.pd.processes.clone();
         self.nets.update(&read("/proc/net/dev"), dt, &netx);
         self.cpu.update_nodes(&self.cpu_static.numa);
         for n in &mut self.npus {
@@ -377,47 +505,23 @@ impl Collector {
             st.vulkan_version = vk.clone();
         }
 
-        // Classification
-        let windows = self.x11.as_ref().map(|x| x.window_pids()).unwrap_or_default();
-        let have_windows = !windows.is_empty();
-        let self_uid = crate::sys::uid();
-        let mut kinds = HashMap::with_capacity(processes.len());
-        let mut display = HashMap::new();
-        let mut descriptions = HashMap::new();
-        let mut icons = HashMap::new();
-        let mut names = HashMap::with_capacity(processes.len());
-        for p in &processes {
-            let k = self.classifier.classify(&p.sample, &windows, have_windows, self_uid);
-            kinds.insert(p.pid(), k);
-            let system = p.sample.info.kernel_thread || k == ProcKind::System;
-            let n = match self.names.remove(&p.sample.key()) {
-                Some(n) if n.system == system => n,
-                _ => Arc::new(self.names_of(p, system)),
-            };
-            if let Some(i) = &n.icon {
-                icons.insert(p.pid(), i.clone());
-            }
-            if let Some(d) = &n.display {
-                display.insert(p.pid(), d.clone());
-            }
-            if let Some(d) = &n.description {
-                descriptions.insert(p.pid(), d.clone());
-            }
-            names.insert(p.sample.key(), n);
-        }
-        self.names = names;
-
         self.seq += 1;
+        let self_uid = crate::sys::uid();
+        if full {
+            self.classify(&processes, self_uid);
+        }
+        let pd = &self.pd;
         Snapshot {
             seq: self.seq,
-            proc_seq: self.seq,
-            processes: Arc::new(processes),
-            kinds: Arc::new(kinds),
-            display: Arc::new(display),
-            descriptions: Arc::new(descriptions),
-            icons: Arc::new(icons),
-            windows: Arc::new(windows),
-            have_windows,
+            proc_seq: pd.proc_seq,
+            processes,
+            kinds: pd.kinds.clone(),
+            display: pd.display.clone(),
+            descriptions: pd.descriptions.clone(),
+            icons: pd.icons.clone(),
+            windows: pd.windows.clone(),
+            have_windows: pd.have_windows,
+            net_helper: pd.net_helper,
             cpu: self.cpu.clone(),
             cpu_static: self.cpu_static.clone(),
             mem: self.mem.clone(),
@@ -428,7 +532,6 @@ impl Collector {
             boot_time: stat.boot_time,
             self_uid,
             interval: self.interval,
-            net_helper,
             npus: self.npus.clone(),
             mem_hw: self.mem_hw.clone(),
             metered,
@@ -441,28 +544,40 @@ impl Collector {
 pub struct CollectorHandle {
     latest: Arc<Mutex<Arc<Snapshot>>>,
     ctl: Sender<CollectorCmd>,
+    flags: Arc<CollectorFlags>,
 }
+
+/// While hidden, full per-process passes run only this often; light ticks fill the gaps.
+const HIDDEN_FULL_EVERY: Duration = Duration::from_secs(5);
 
 impl CollectorHandle {
     pub fn spawn(ctx: egui::Context, speed: UpdateSpeed) -> CollectorHandle {
         let latest = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
+        let flags = Arc::new(CollectorFlags::default());
         let (tx, rx): (Sender<CollectorCmd>, Receiver<CollectorCmd>) = channel();
-        let l2 = latest.clone();
+        let (l2, f2) = (latest.clone(), flags.clone());
         std::thread::Builder::new()
             .name("linuxtm-collector".into())
             .spawn(move || {
                 crate::sys::raise_thread_caps();
-                let mut c = Collector::new();
+                let mut c = Collector::new(f2.clone());
                 let mut speed = speed;
                 // Two quick samples so rates are available immediately.
                 let s = c.sample_once();
                 *l2.lock().unwrap() = Arc::new(s);
                 std::thread::sleep(Duration::from_millis(250));
+                let mut last_full = Instant::now();
                 loop {
                     c.interval = speed.interval().unwrap_or(Duration::from_secs(1));
-                    let s = c.sample_once();
+                    let s = if f2.hidden.load(Ordering::Relaxed) && last_full.elapsed() < HIDDEN_FULL_EVERY {
+                        c.sample_light()
+                    } else {
+                        last_full = Instant::now();
+                        c.sample_once()
+                    };
                     *l2.lock().unwrap() = Arc::new(s);
-                    ctx.request_repaint();
+                    // A zero delay makes egui paint twice per request; any non-zero delay paints once.
+                    ctx.request_repaint_after(Duration::from_millis(1));
                     let cmd = match speed.interval() {
                         Some(iv) => match rx.recv_timeout(iv) {
                             Ok(c) => Some(c),
@@ -481,7 +596,14 @@ impl CollectorHandle {
                 }
             })
             .expect("spawn collector");
-        CollectorHandle { latest, ctl: tx }
+        CollectorHandle { latest, ctl: tx, flags }
+    }
+
+    /// A handle with no collector thread, and the receiving end of its commands.
+    #[cfg(test)]
+    pub fn test_handle() -> (CollectorHandle, Receiver<CollectorCmd>) {
+        let (tx, rx) = channel();
+        (CollectorHandle { latest: Default::default(), ctl: tx, flags: Default::default() }, rx)
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
@@ -493,6 +615,27 @@ impl CollectorHandle {
     pub fn refresh_now(&self) {
         let _ = self.ctl.send(CollectorCmd::RefreshNow);
     }
+    /// Tell the collector whether the window is visible. Becoming visible refreshes at once,
+    /// so the process list is not up to 5 s old.
+    #[allow(dead_code)] // wired to the UI in the next commit
+    pub fn set_hidden(&self, hidden: bool) {
+        if self.flags.hidden.swap(hidden, Ordering::Relaxed) && !hidden {
+            self.refresh_now();
+        }
+    }
+    #[allow(dead_code)] // wired to the UI in the next commit
+    pub fn set_want_cycles(&self, on: bool) {
+        self.flags.want_cycles.store(on, Ordering::Relaxed);
+    }
+    /// Ask once for the OpenGL/Vulkan versions (read on the next slow-loop round).
+    #[allow(dead_code)] // wired to the UI in the next commit
+    pub fn want_gpu_versions(&self) {
+        self.flags.want_gpu_versions.store(true, Ordering::Relaxed);
+    }
+    #[allow(dead_code)] // wired to the UI in the next commit
+    pub fn flags(&self) -> &CollectorFlags {
+        &self.flags
+    }
 }
 
 #[cfg(test)]
@@ -500,8 +643,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn light_tick_reuses_processes() {
+        let mut c = Collector::new(Arc::default());
+        let a = c.sample_once();
+        let b = c.sample_light();
+        assert_eq!(b.seq, a.seq + 1);
+        assert_eq!(b.proc_seq, a.proc_seq);
+        assert!(Arc::ptr_eq(&a.processes, &b.processes));
+        assert_eq!(b.cpu.total.len(), a.cpu.total.len() + 1);
+    }
+
+    #[test]
+    fn visible_again_requests_refresh() {
+        let (h, rx) = CollectorHandle::test_handle();
+        h.set_hidden(true);
+        h.set_hidden(true);
+        h.set_hidden(false);
+        h.set_hidden(false);
+        let cmds: Vec<_> = rx.try_iter().collect();
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(cmds[0], CollectorCmd::RefreshNow));
+        assert!(!h.flags().hidden.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn collector_produces_snapshots() {
-        let mut c = Collector::new();
+        let mut c = Collector::new(Arc::default());
         let _ = c.sample_once();
         std::thread::sleep(Duration::from_millis(100));
         let s = c.sample_once();

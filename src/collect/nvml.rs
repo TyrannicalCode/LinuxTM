@@ -11,22 +11,26 @@ pub struct NvmlSource {
     nvml: Nvml,
     /// Newest process-utilization timestamp seen per device (µs), so each call returns only new samples.
     last_seen: Vec<u64>,
+    /// PCI bus id per device (lowercase), read once so asleep GPUs can be skipped without touching them.
+    bus_ids: Vec<String>,
 }
 
 /// Load NVML; None without the NVIDIA driver or when init fails.
 pub fn open() -> Option<NvmlSource> {
     let nvml = Nvml::builder().lib_path(OsStr::new("libnvidia-ml.so.1")).init().or_else(|_| Nvml::init()).ok()?;
-    let n = nvml.device_count().ok()? as usize;
-    Some(NvmlSource { nvml, last_seen: vec![0; n] })
+    let n = nvml.device_count().ok()?;
+    let bus_ids = (0..n).map(|i| nvml.device_by_index(i).and_then(|d| d.pci_info()).map(|p| p.bus_id.to_lowercase()).unwrap_or_default()).collect();
+    Some(NvmlSource { nvml, last_seen: vec![0; n as usize], bus_ids })
 }
 
 impl NvmlSource {
-    /// One row per device.
-    pub fn rows(&self) -> Vec<NvidiaRow> {
+    /// One row per device whose bus id passes `awake`.
+    pub fn rows(&self, awake: impl Fn(&str) -> bool) -> Vec<NvidiaRow> {
         let driver = self.nvml.sys_driver_version().unwrap_or_default();
-        (0..self.last_seen.len() as u32)
+        (0..self.bus_ids.len())
+            .filter(|&i| awake(&self.bus_ids[i]))
             .filter_map(|i| {
-                let d = self.nvml.device_by_index(i).ok()?;
+                let d = self.nvml.device_by_index(i as u32).ok()?;
                 let mem = d.memory_info().ok();
                 Some(NvidiaRow {
                     name: d.name().unwrap_or_default(),
@@ -35,17 +39,20 @@ impl NvmlSource {
                     mem_total: mem.as_ref().map_or(0, |m| m.total),
                     temp: d.temperature(TemperatureSensor::Gpu).ok().map(|t| t as f32),
                     driver: driver.clone(),
-                    bus_id: d.pci_info().map(|p| p.bus_id.to_lowercase()).unwrap_or_default(),
+                    bus_id: self.bus_ids[i].clone(),
                 })
             })
             .collect()
     }
 
-    /// Per-process GPU use summed over all devices.
-    pub fn processes(&mut self) -> HashMap<i32, PmonRow> {
+    /// Per-process GPU use summed over the devices whose bus id passes `awake`.
+    pub fn processes(&mut self, awake: impl Fn(&str) -> bool) -> HashMap<i32, PmonRow> {
         let mut samples = Vec::new();
         let mut mem = Vec::new();
         for (i, last) in self.last_seen.iter_mut().enumerate() {
+            if !awake(&self.bus_ids[i]) {
+                continue;
+            }
             let Ok(d) = self.nvml.device_by_index(i as u32) else { continue };
             // NotFound means no new samples since `last`; any error counts as none.
             for s in d.process_utilization_stats(*last).unwrap_or_default() {

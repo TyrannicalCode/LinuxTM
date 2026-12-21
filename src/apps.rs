@@ -4,6 +4,7 @@ use crate::collect::process::ProcSample;
 use crate::parse::desktop::{exec_program, parse_desktop, DesktopEntry};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::SystemTime;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, Window};
 use x11rb::rust_connection::RustConnection;
@@ -130,6 +131,11 @@ pub fn application_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Newest modification time of the dirs that exist (changes when entries are added, removed or renamed).
+pub fn dirs_mtime(dirs: &[PathBuf]) -> Option<SystemTime> {
+    dirs.iter().filter_map(|d| std::fs::metadata(d).ok()?.modified().ok()).max()
+}
+
 pub fn load_entries(dirs: &[PathBuf]) -> Vec<DesktopEntry> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -250,6 +256,22 @@ impl Classifier {
 
     pub fn description(&self, p: &ProcSample) -> Option<String> {
         self.entry(p).map(|e| e.comment.clone().unwrap_or_else(|| e.name.clone()))
+    }
+}
+
+#[cfg(test)]
+mod mtime_tests {
+    use super::*;
+
+    #[test]
+    fn dirs_mtime_changes() {
+        let d = tempfile::tempdir().unwrap();
+        let dirs = vec![d.path().to_path_buf(), d.path().join("missing")];
+        let before = dirs_mtime(&dirs).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(d.path().join("new.desktop"), "").unwrap();
+        assert!(dirs_mtime(&dirs).unwrap() > before);
+        assert_eq!(dirs_mtime(&dirs[1..]), None);
     }
 }
 

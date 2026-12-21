@@ -608,9 +608,13 @@ mod fd_tests {
     fn fd_count_matches_listing() {
         let dir = tempfile::tempdir().unwrap();
         let _files: Vec<_> = (0..3).map(|i| std::fs::File::create(dir.path().join(i.to_string())).unwrap()).collect();
-        let n = fd_count(Path::new("/proc/self")).unwrap() as i64;
-        let listed = std::fs::read_dir("/proc/self/fd").unwrap().count() as i64;
-        assert!((n - listed).abs() <= 1, "{n} vs {listed}");
+        // Other test threads open and close fds meanwhile, so allow a few tries.
+        let close = (0..50).any(|_| {
+            let n = fd_count(Path::new("/proc/self")).unwrap() as i64;
+            let listed = std::fs::read_dir("/proc/self/fd").unwrap().count() as i64;
+            (n - listed).abs() <= 1
+        });
+        assert!(close);
     }
 
     #[test]
