@@ -66,6 +66,64 @@ pub fn set_affinity(pid: i32, cpus: &[usize]) -> io::Result<()> {
     }
 }
 
+/// `flock(2)`: a lock that other processes see, released when `f` is closed.
+/// `Ok(false)` when `wait` is off and someone else holds it.
+pub fn lock_file(f: &std::fs::File, exclusive: bool, wait: bool) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH } | if wait { 0 } else { libc::LOCK_NB };
+    // SAFETY: the descriptor is open for the call.
+    match check(unsafe { libc::flock(f.as_raw_fd(), op) }) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+const WAKE: libc::c_int = libc::SIGUSR1;
+
+fn held_signals() -> libc::sigset_t {
+    // SAFETY: sigset_t is plain data, initialised by sigemptyset.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, WAKE] {
+            libc::sigaddset(&mut set, s);
+        }
+        set
+    }
+}
+
+/// Hold back SIGTERM, SIGINT, SIGHUP and the `wake` signal for `sleep_held`. Call before starting any thread.
+pub fn hold_signals() {
+    // SAFETY: the set lives for the call.
+    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &held_signals(), std::ptr::null_mut()) };
+}
+
+/// Make `sleep_held` return early, from any thread. Only for a process that holds signals.
+pub fn wake() {
+    let _ = kill(std::process::id() as i32, WAKE);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slept {
+    Full,
+    /// `wake` was called.
+    Woken,
+    /// Asked to stop (SIGTERM, SIGINT or SIGHUP).
+    Stop,
+}
+
+/// Sleep for `d`, or until a held signal arrives.
+pub fn sleep_held(d: std::time::Duration) -> Slept {
+    let ts = libc::timespec { tv_sec: d.as_secs() as libc::time_t, tv_nsec: d.subsec_nanos() as _ };
+    // SAFETY: set and timeout live for the call.
+    match unsafe { libc::sigtimedwait(&held_signals(), std::ptr::null_mut(), &ts) } {
+        WAKE => Slept::Woken,
+        s if s > 0 => Slept::Stop,
+        _ => Slept::Full,
+    }
+}
+
 /// Interface addresses: (ifname, address string, is_ipv6).
 pub fn interface_addresses() -> Vec<(String, String, bool)> {
     let mut out = Vec::new();

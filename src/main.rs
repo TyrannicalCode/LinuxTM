@@ -8,6 +8,7 @@ mod icons;
 mod notify_watch;
 mod packages;
 mod parse;
+mod recorder;
 mod services;
 mod settings;
 mod startup;
@@ -17,6 +18,7 @@ mod sys;
 mod ui;
 mod users;
 mod util;
+mod waitchain;
 
 use std::io::{Read, Write};
 use std::os::linux::net::SocketAddrExt;
@@ -95,11 +97,19 @@ fn icon() -> egui::IconData {
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Usage: linuxtm [--page <processes|performance|app-history|startup|users|details|services|settings>] [--new-instance] [--record-startup]");
+        println!("Usage: linuxtm [--page <processes|performance|app-history|startup|users|details|services|settings>] [--new-instance] [--record-startup] [--record-history]");
         return Ok(());
     }
     if args.iter().any(|a| a == "--record-startup") {
+        // The autostart entry: measure sign-in, then stay as the App history recorder.
+        sys::hold_signals();
         startup_impact::run_recorder();
+        recorder::run();
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--record-history") {
+        sys::hold_signals();
+        recorder::run();
         return Ok(());
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {

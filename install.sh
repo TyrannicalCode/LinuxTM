@@ -34,14 +34,15 @@ BIN="${XDG_BIN_HOME:-$HOME/.local/bin}"
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
 
-# Startup impact recorder: runs once at each sign-in, measures startup apps for 60 s, then exits.
+# Background recorder: starts at each sign-in, measures startup apps for 60 s, then keeps App history
+# while the LinuxTM window is closed.
 install_recorder() {
     mkdir -p "$AUTOSTART"
     cat > "$AUTOSTART/linuxtm-startup-recorder.desktop" <<EOD
 [Desktop Entry]
 Type=Application
-Name=LinuxTM startup recorder
-Comment=Measures the startup impact of your startup apps for LinuxTM
+Name=LinuxTM background recorder
+Comment=Measures startup impact and keeps App history while LinuxTM is closed
 Exec=$1 --record-startup
 NoDisplay=true
 Terminal=false

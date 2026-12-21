@@ -48,8 +48,9 @@ pub fn toolbar(ui: &mut egui::Ui, h: &mut AppHistory, out: &mut PageOut) {
 pub fn show(ui: &mut egui::Ui, st: &mut State, h: &AppHistory, snap: &crate::collect::Snapshot, settings: &crate::settings::Settings, q: &str) {
     ui.label(
         RichText::new(format!(
-            "Resource usage since {} for the current user account. LinuxTM records usage while it is running.",
-            util::fmt_unix_local(h.since)
+            "Resource usage since {} for the current user account.{}",
+            util::fmt_unix_local(h.since),
+            if settings.history_in_background { "" } else { " Recording stops while LinuxTM is closed (Settings)." }
         ))
         .small()
         .color(super::muted(ui)),

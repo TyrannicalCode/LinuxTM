@@ -13,6 +13,7 @@ use std::time::Duration;
 pub struct PkgInfo {
     pub package: String,
     pub publisher: Option<String>,
+    pub version: Option<String>,
 }
 
 struct Resolver {
@@ -74,11 +75,11 @@ pub fn sandbox_package(unit: &str) -> Option<PkgInfo> {
     if let Some(rest) = unit.strip_prefix("app-flatpak-") {
         let id = rest.trim_end_matches(".scope");
         let id = id.rsplit_once('-').map(|(a, _)| a).unwrap_or(id);
-        return Some(PkgInfo { package: format!("{id} (Flatpak)"), publisher: None });
+        return Some(PkgInfo { package: format!("{id} (Flatpak)"), ..Default::default() });
     }
     if let Some(rest) = unit.strip_prefix("snap.") {
         let name = rest.split('.').next()?;
-        return Some(PkgInfo { package: format!("{name} (Snap)"), publisher: None });
+        return Some(PkgInfo { package: format!("{name} (Snap)"), ..Default::default() });
     }
     None
 }
@@ -123,23 +124,24 @@ fn resolve_batch(paths: &[PathBuf]) -> HashMap<PathBuf, PkgInfo> {
         let maint = if pkgs.is_empty() {
             HashMap::new()
         } else {
-            let mut a = vec!["-W".to_string(), "-f".to_string(), "${Package}\\t${Maintainer}\\n".to_string()];
+            let mut a = vec!["-W".to_string(), "-f".to_string(), "${Package}\\t${Version}\\t${Maintainer}\\n".to_string()];
             a.extend(pkgs);
             parse_tab_pairs(&stdout_of("dpkg-query", &a))
         };
         for p in paths {
             let pkg = owners.get(p).or_else(|| alt_path(p).and_then(|a| owners.get(&a)));
             if let Some(pkg) = pkg {
-                out.insert(p.clone(), PkgInfo { package: pkg.clone(), publisher: maint.get(pkg).map(|m| publisher_name(m)) });
+                let (version, publisher) = maint.get(pkg).and_then(|m| m.split_once('\t')).map(|(v, m)| (v.to_string(), publisher_name(m))).unzip();
+                out.insert(p.clone(), PkgInfo { package: pkg.clone(), publisher, version });
             }
         }
     } else if have("rpm") {
         for p in paths {
-            let s = stdout_of("rpm", &["-qf".into(), "--qf".into(), "%{NAME}\\t%{VENDOR}\\n".into(), p.display().to_string()]);
-            if let Some((name, vendor)) = s.lines().next().and_then(|l| l.split_once('\t')) {
+            let s = stdout_of("rpm", &["-qf".into(), "--qf".into(), "%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{VENDOR}\\n".into(), p.display().to_string()]);
+            if let Some((name, (version, vendor))) = s.lines().next().and_then(|l| l.split_once('\t')).and_then(|(n, r)| Some((n, r.split_once('\t')?))) {
                 if !name.contains(' ') {
                     let vendor = (vendor != "(none)").then(|| vendor.to_string());
-                    out.insert(p.clone(), PkgInfo { package: name.into(), publisher: vendor });
+                    out.insert(p.clone(), PkgInfo { package: name.into(), publisher: vendor, version: Some(version.into()) });
                 }
             }
         }
@@ -149,8 +151,9 @@ fn resolve_batch(paths: &[PathBuf]) -> HashMap<PathBuf, PkgInfo> {
         for l in stdout_of("pacman", &args).lines() {
             // "/usr/bin/bash is owned by bash 5.2.026-2"
             if let Some((path, rest)) = l.split_once(" is owned by ") {
-                if let Some(pkg) = rest.split_whitespace().next() {
-                    out.insert(PathBuf::from(path), PkgInfo { package: pkg.into(), publisher: None });
+                let mut t = rest.split_whitespace();
+                if let Some(pkg) = t.next() {
+                    out.insert(PathBuf::from(path), PkgInfo { package: pkg.into(), publisher: None, version: t.next().map(Into::into) });
                 }
             }
         }

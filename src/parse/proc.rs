@@ -436,8 +436,8 @@ pub struct DrmFdInfo {
     pub engines: Vec<(String, u64)>,
     /// Bytes in device-local (dedicated) memory.
     pub dedicated: u64,
-    /// Bytes in system memory used by the GPU (shared).
-    pub shared: u64,
+    /// Bytes in system memory used by the GPU (shared); None when the driver has no such key.
+    pub shared: Option<u64>,
 }
 
 fn drm_bytes(v: &str) -> u64 {
@@ -473,7 +473,7 @@ pub fn parse_drm_fdinfo(s: &str) -> Option<DrmFdInfo> {
             o.dedicated += drm_bytes(v);
         } else if k == "drm-memory-gtt" || k.starts_with("drm-resident-system") || k.starts_with("drm-resident-gtt") {
             any = true;
-            o.shared += drm_bytes(v);
+            o.shared = Some(o.shared.unwrap_or(0) + drm_bytes(v));
         }
     }
     any.then_some(o)
@@ -495,7 +495,7 @@ mod drm_tests {
         assert_eq!(d.pdev.as_deref(), Some("0000:03:00.0"));
         assert_eq!(d.engines, vec![("gfx".to_string(), 1000), ("dec".to_string(), 5)]);
         assert_eq!(d.dedicated, 1024 * 1024);
-        assert_eq!(d.shared, 2 * 1024 * 1024);
+        assert_eq!(d.shared, Some(2 * 1024 * 1024));
     }
     #[test]
     fn i915_fdinfo_and_non_gpu() {
@@ -503,7 +503,9 @@ mod drm_tests {
         let d = parse_drm_fdinfo(s).unwrap();
         assert_eq!(d.engines.len(), 2);
         assert_eq!(d.dedicated, 4096);
-        assert_eq!(d.shared, 8192);
+        assert_eq!(d.shared, Some(8192));
+        // Drivers without a system-memory key report nothing, not zero.
+        assert_eq!(parse_drm_fdinfo("drm-engine-gr:\t1 ns\n").unwrap().shared, None);
         assert!(parse_drm_fdinfo("pos:\t0\nflags:\t0\n").is_none());
     }
     #[test]

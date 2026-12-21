@@ -1,11 +1,13 @@
-//! Modal dialogs: confirmations, Run new task, affinity, properties, errors.
+//! Modal dialogs: confirmations, Run new task, affinity, wait chain, errors.
 
 use super::PageOut;
 use crate::actions::Action;
 use crate::collect::Snapshot;
 use crate::settings::Settings;
 use crate::util;
+use crate::waitchain::{self, Node, Report};
 use egui::RichText;
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 /// Result slot for a file chooser running on a helper thread.
@@ -18,7 +20,8 @@ pub enum Dialog {
     SendMessage { user: String, uid: u32, title: String, body: String },
     Affinity { pid: i32, name: String, mask: Vec<bool> },
     Error { title: String, body: String, retry: Option<Vec<String>> },
-    Text { title: String, body: String },
+    Properties(super::properties::Properties),
+    WaitChain { pid: i32, name: String, slot: WaitSlot, report: Option<Report>, checked: BTreeSet<(i32, u64)> },
 }
 
 pub fn run_task() -> Dialog {
@@ -68,57 +71,54 @@ fn start_browse(ctx: &egui::Context, argv: Vec<&'static str>) -> Browse {
     slot
 }
 
-/// Build the Properties dialog for a process.
-pub fn properties(snap: &Snapshot, pid: i32) -> Dialog {
-    let Some(p) = snap.proc(pid) else {
-        return Dialog::Error { title: "Properties".into(), body: "The process is no longer running.".into(), retry: None };
-    };
-    let s = &p.sample;
-    let dir = format!("/proc/{pid}");
-    let cwd = std::fs::read_link(format!("{dir}/cwd")).map(|p| p.display().to_string()).unwrap_or_else(|_| "—".into());
-    let wchan = std::fs::read_to_string(format!("{dir}/wchan")).ok().filter(|w| !w.is_empty() && w != "0").unwrap_or_else(|| "—".into());
-    let env_count = std::fs::read(format!("{dir}/environ")).map(|b| b.split(|c| *c == 0).filter(|x| !x.is_empty()).count().to_string()).unwrap_or_else(|_| "—".into());
-    let start_secs = snap.boot_time + s.starttime / crate::sys::clk_tck();
-    let rows = [
-        ("Name", snap.name_of(pid)),
-        ("Process name", s.info.name.clone()),
-        ("Description", snap.descriptions.get(&pid).cloned().unwrap_or_else(|| "—".into())),
-        ("PID", pid.to_string()),
-        ("Parent PID", s.ppid.to_string()),
-        ("User", snap.user_name(s.uid)),
-        ("Location", s.info.exe.as_ref().map(|e| e.display().to_string()).unwrap_or_else(|| "—".into())),
-        ("Command line", if s.info.cmdline.is_empty() { "—".into() } else { s.info.cmdline.join(" ") }),
-        ("Working directory", cwd),
-        ("Architecture", if s.info.arch.is_empty() { "—".into() } else { s.info.arch.to_string() }),
-        ("Started", util::fmt_unix_local(start_secs)),
-        ("CPU time", util::fmt_hms(p.cpu_time)),
-        ("Threads", s.threads.to_string()),
-        ("Open handles (file descriptors)", s.fds.map(|f| f.to_string()).unwrap_or_else(|| "—".into())),
-        ("Memory (private working set)", util::fmt_bytes(p.private_bytes)),
-        ("Working set (RSS)", util::fmt_bytes(s.mem.vm_rss)),
-        ("Peak working set", util::fmt_bytes(s.mem.vm_hwm)),
-        ("Commit size (virtual)", util::fmt_bytes(s.mem.vm_size)),
-        ("Nice / policy", format!("{} / {}", s.nice, s.policy)),
-        ("Allowed CPUs", if s.mem.cpus_allowed_list.is_empty() { "—".into() } else { s.mem.cpus_allowed_list.clone() }),
-        ("Control group", s.info.cgroup_path.clone().unwrap_or_else(|| "—".into())),
-        ("systemd unit", s.info.cgroup_unit.clone().unwrap_or_else(|| "—".into())),
-        ("Environment variables", env_count),
-        ("Wait channel", wchan),
-    ];
-    let body = rows.iter().map(|(k, v)| format!("{k}\t{v}")).collect::<Vec<_>>().join("\n");
-    Dialog::Text { title: format!("{} properties", snap.name_of(pid)), body }
+/// Result slot of a wait chain analysis running on a helper thread.
+pub type WaitSlot = Arc<Mutex<Option<Report>>>;
+
+fn start_analysis(ctx: &egui::Context, pid: i32) -> WaitSlot {
+    let slot = WaitSlot::default();
+    let (s2, ctx) = (slot.clone(), ctx.clone());
+    std::thread::spawn(move || {
+        crate::sys::raise_thread_caps();
+        let r = waitchain::analyze(pid);
+        if let Ok(mut g) = s2.lock() {
+            *g = Some(r);
+        }
+        ctx.request_repaint();
+    });
+    slot
 }
 
-fn kv_grid(ui: &mut egui::Ui, body: &str) {
-    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-        egui::Grid::new("kv").num_columns(2).striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
-            for line in body.lines() {
-                let (k, v) = line.split_once('\t').unwrap_or((line, ""));
-                ui.label(RichText::new(k).color(ui.visuals().weak_text_color()));
-                ui.add(egui::Label::new(v).wrap());
-                ui.end_row();
+pub fn wait_chain(ctx: &egui::Context, snap: &Snapshot, pid: i32) -> Dialog {
+    Dialog::WaitChain { pid, name: snap.name_of(pid), slot: start_analysis(ctx, pid), report: None, checked: BTreeSet::new() }
+}
+
+fn wait_node(ui: &mut egui::Ui, n: &Node, depth: usize, checked: &mut BTreeSet<(i32, u64)>) {
+    ui.horizontal(|ui| {
+        ui.add_space(depth as f32 * 22.0);
+        let key = (n.pid, n.starttime);
+        let mut on = checked.contains(&key);
+        let label = if n.cycle { RichText::new(n.label()).color(super::theme::WARN) } else { RichText::new(n.label()) };
+        // An ended process has no start time and nothing to end.
+        if ui.add_enabled(n.starttime > 0, egui::Checkbox::new(&mut on, label)).changed() {
+            if on {
+                checked.insert(key);
+            } else {
+                checked.remove(&key);
             }
-        });
+        }
+    });
+    for c in &n.children {
+        wait_node(ui, c, depth + 1, checked);
+    }
+}
+
+pub fn kv_grid(ui: &mut egui::Ui, rows: &[(String, String)]) {
+    egui::Grid::new("kv").num_columns(2).striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
+        for (k, v) in rows {
+            ui.label(RichText::new(k).color(ui.visuals().weak_text_color()));
+            ui.add(egui::Label::new(v).wrap());
+            ui.end_row();
+        }
     });
 }
 
@@ -291,14 +291,58 @@ pub fn show(ctx: &egui::Context, stack: &mut Vec<Dialog>, _snap: &Snapshot, sett
                     }
                 });
             }
-            Dialog::Text { title, body } => {
-                ui.label(RichText::new(title.as_str()).size(17.0).strong());
+            Dialog::Properties(p) => close = p.show(ui),
+            Dialog::WaitChain { pid, name, slot, report, checked } => {
+                ui.set_max_width(680.0);
+                ui.set_min_width(680.0);
+                if let Some(r) = slot.lock().ok().and_then(|mut g| g.take()) {
+                    *report = Some(r);
+                }
+                ui.label(RichText::new(format!("Analyze wait chain: {name}")).size(17.0).strong());
                 ui.add_space(6.0);
-                kv_grid(ui, body);
+                match report {
+                    None => {
+                        ui.spinner();
+                    }
+                    Some(r) if r.threads.is_empty() => {
+                        ui.label("The process is no longer running.");
+                    }
+                    Some(r) => {
+                        if r.root.has_cycle() {
+                            ui.label(RichText::new("⚠ The chain comes back to itself. These may be stuck waiting for each other.").color(super::theme::WARN));
+                        } else if r.root.children.is_empty() {
+                            ui.label(format!("{name} is not waiting for another process or thread, as far as Linux shows."));
+                        } else {
+                            ui.label("Each item waits for the ones indented below it. Ending a process lets those above it go on.");
+                        }
+                        if r.limited {
+                            ui.label(RichText::new("Mutex and pipe waits of this process can't be read without the extra permissions (Settings).").small().color(super::muted(ui)));
+                        }
+                        ui.add_space(6.0);
+                        egui::ScrollArea::both().max_height(360.0).show(ui, |ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            wait_node(ui, &r.root, 0, checked);
+                            ui.add_space(6.0);
+                            ui.collapsing(format!("Threads ({})", r.threads.len()), |ui| kv_grid(ui, &r.threads));
+                        });
+                    }
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Copy").clicked() {
-                        ui.ctx().copy_text(body.replace('\t', ": "));
+                    if ui.add_enabled(!checked.is_empty(), egui::Button::new("End process")).on_disabled_hover_text("Tick the processes to end").clicked() {
+                        out.actions.extend(checked.iter().map(|&(pid, starttime)| Action::EndTask { pid, starttime }));
+                        close = true;
+                    }
+                    if ui.button("Refresh").clicked() {
+                        *slot = start_analysis(ui.ctx(), *pid);
+                        *report = None;
+                        checked.clear();
+                    }
+                    if let Some(r) = report {
+                        if ui.button("Copy").clicked() {
+                            let threads: Vec<String> = r.threads.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+                            ui.ctx().copy_text(format!("{}\n\n{}", r.root.text(0), threads.join("\n")));
+                        }
                     }
                     if ui.button("Close").clicked() {
                         close = true;

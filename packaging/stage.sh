@@ -24,13 +24,14 @@ sed -e 's|/usr/local/libexec/linuxtm-netd|/usr/lib/linuxtm/linuxtm-netd|' \
     -e 's|/usr/local/share/doc/linuxtm|/usr/share/doc/linuxtm|' \
     assets/linuxtm-netd.service > "$DEST/usr/lib/systemd/system/linuxtm-netd.service"
 
-# The startup impact recorder, for every user (install.sh puts the same file in ~/.config/autostart).
+# The background recorder (startup impact, then App history), for every user (install.sh puts the same
+# file in ~/.config/autostart).
 install -d "$DEST/etc/xdg/autostart"
 cat > "$DEST/etc/xdg/autostart/linuxtm-startup-recorder.desktop" <<EOD
 [Desktop Entry]
 Type=Application
-Name=LinuxTM startup recorder
-Comment=Measures the startup impact of your startup apps for LinuxTM
+Name=LinuxTM background recorder
+Comment=Measures startup impact and keeps App history while LinuxTM is closed
 Exec=/usr/bin/linuxtm --record-startup
 NoDisplay=true
 Terminal=false

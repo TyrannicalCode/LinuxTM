@@ -100,6 +100,8 @@ pub struct CpuState {
     pub uptime: Duration,
     /// Average utilisation per NUMA node (same order as `CpuStatic::numa`).
     pub per_node: Vec<Ring>,
+    /// Average kernel time per NUMA node.
+    pub per_node_kernel: Vec<Ring>,
 }
 
 fn pct(busy: u64, total: u64) -> f32 {
@@ -130,11 +132,12 @@ impl CpuState {
 
     /// Push one sample per NUMA node: the average of its CPUs' latest values.
     pub fn update_nodes(&mut self, numa: &[(u32, Vec<usize>)]) {
-        self.per_node.resize(numa.len(), Ring::default());
-        for (i, (_, cpus)) in numa.iter().enumerate() {
-            let vals: Vec<f32> = cpus.iter().filter_map(|c| self.per_core.get(*c)).map(|r| r.last()).collect();
-            let avg = if vals.is_empty() { 0.0 } else { vals.iter().sum::<f32>() / vals.len() as f32 };
-            self.per_node[i].push(avg);
+        for (nodes, cores) in [(&mut self.per_node, &self.per_core), (&mut self.per_node_kernel, &self.per_core_kernel)] {
+            nodes.resize(numa.len(), Ring::default());
+            for (node, (_, cpus)) in nodes.iter_mut().zip(numa) {
+                let vals: Vec<f32> = cpus.iter().filter_map(|c| cores.get(*c)).map(|r| r.last()).collect();
+                node.push(if vals.is_empty() { 0.0 } else { vals.iter().sum::<f32>() / vals.len() as f32 });
+            }
         }
     }
 

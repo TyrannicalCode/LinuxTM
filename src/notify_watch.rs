@@ -2,8 +2,9 @@
 //! (`dbus-monitor`, which uses BecomeMonitor and needs no extra rights for your own session).
 
 use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
 
 /// Line-by-line parser: after a `member=Notify` method call, the first `string "…"` argument is the
 /// app name.
@@ -29,8 +30,24 @@ impl NotifyParser {
     }
 }
 
-/// Start the watcher. None when dbus-monitor is missing or there is no session bus.
-pub fn spawn(ctx: egui::Context) -> Option<Receiver<String>> {
+/// A running watcher; dropping it stops `dbus-monitor`.
+pub struct Watcher {
+    /// App name of each notification.
+    pub rx: Receiver<String>,
+    child: Arc<Mutex<Child>>,
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// Start the watcher; `wake` runs after each notification. None when dbus-monitor is missing or there is no session bus.
+pub fn spawn(wake: impl Fn() + Send + 'static) -> Option<Watcher> {
     std::env::var_os("DBUS_SESSION_BUS_ADDRESS")?;
     crate::util::which("dbus-monitor")?;
     let mut child = Command::new("dbus-monitor")
@@ -42,6 +59,8 @@ pub fn spawn(ctx: egui::Context) -> Option<Receiver<String>> {
         .ok()?;
     let out = child.stdout.take()?;
     let (tx, rx) = channel();
+    let child = Arc::new(Mutex::new(child));
+    let watcher = Watcher { rx, child: child.clone() };
     std::thread::Builder::new()
         .name("linuxtm-notify".into())
         .spawn(move || {
@@ -51,14 +70,17 @@ pub fn spawn(ctx: egui::Context) -> Option<Receiver<String>> {
                     if tx.send(app).is_err() {
                         break;
                     }
-                    ctx.request_repaint();
+                    wake();
                 }
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            // It ended by itself, or was killed on drop.
+            if let Ok(mut c) = child.lock() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
         })
         .ok()?;
-    Some(rx)
+    Some(watcher)
 }
 
 #[cfg(test)]

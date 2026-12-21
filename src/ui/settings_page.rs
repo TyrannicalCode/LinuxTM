@@ -49,10 +49,16 @@ pub fn show(ui: &mut egui::Ui, s: &mut Settings, snap: &crate::collect::Snapshot
             ui.checkbox(&mut s.confirm_end_task, "Ask before ending a process from Details or Users (End task on Processes acts at once)");
             ui.checkbox(&mut s.group_by_type, "Group processes by type");
             ui.checkbox(&mut s.show_kernel_times, "Show kernel times on CPU graphs");
-            ui.checkbox(&mut s.values_as_percent, "Show memory as a percentage");
+            ui.horizontal(|ui| {
+                ui.label("Show as a percentage:");
+                ui.checkbox(&mut s.values_as_percent, "Memory");
+                ui.checkbox(&mut s.disk_as_percent, "Disk");
+                ui.checkbox(&mut s.network_as_percent, "Network");
+            });
             ui.checkbox(&mut s.confirm_efficiency, "Ask before turning on Efficiency mode");
             ui.checkbox(&mut s.show_full_name, "Show full account name on the Users page");
             ui.checkbox(&mut s.history_all_processes, "Show history for all processes (App history)");
+            ui.checkbox(&mut s.history_in_background, "Keep recording App history while LinuxTM is closed");
         });
         section(ui, "Keyboard shortcuts", |ui| {
             egui::Grid::new("keys").num_columns(2).spacing([24.0, 2.0]).show(ui, |ui| {

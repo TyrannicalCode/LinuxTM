@@ -19,7 +19,7 @@ The same system parts as `./install.sh`, in the standard system paths:
 
 - `/usr/bin/linuxtm`, with `cap_sys_ptrace,cap_sys_nice+p` set by the post-install step (needs `setcap`).
 - `/usr/lib/linuxtm/linuxtm-netd` and the `linuxtm-netd.service` systemd unit, enabled and started.
-- The desktop entry, icon, and the startup recorder in `/etc/xdg/autostart` for every user.
+- The desktop entry, icon, and the background recorder (startup impact, App history) in `/etc/xdg/autostart` for every user.
 
 If an earlier `./install.sh` put LinuxTM in `/usr/local`, the package removes its network helper and
 turns `/usr/local/bin/linuxtm` into a link to the packaged program, so old menu entries keep working.

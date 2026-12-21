@@ -309,10 +309,7 @@ pub fn toolbar(ui: &mut egui::Ui, st: &mut State, settings: &mut Settings, out: 
             ui.close();
         }
         ui.separator();
-        ui.label(RichText::new("Memory values").small());
-        if ui.radio_value(&mut settings.values_as_percent, false, "Values").clicked() || ui.radio_value(&mut settings.values_as_percent, true, "Percents").clicked() {
-            out.settings_changed = true;
-        }
+        ui.menu_button("Resource values", |ui| super::resource_values_menu(ui, settings, out));
     });
 }
 
@@ -338,14 +335,7 @@ fn row_menu(ui: &mut egui::Ui, r: &Row, st: &mut State, snap: &Snapshot, setting
             ui.close();
         }
     }
-    ui.menu_button("Resource values", |ui| {
-        ui.menu_button("Memory", |ui| {
-            if ui.radio_value(&mut settings.values_as_percent, false, "Values").clicked() || ui.radio_value(&mut settings.values_as_percent, true, "Percents").clicked() {
-                out.settings_changed = true;
-                ui.close();
-            }
-        });
-    });
+    ui.menu_button("Resource values", |ui| super::resource_values_menu(ui, settings, out));
     if let Some(p) = p {
         let on = p.efficiency;
         if ui.add(egui::Button::new("Efficiency mode").selected(on)).clicked() {
@@ -384,7 +374,7 @@ fn row_menu(ui: &mut egui::Ui, r: &Row, st: &mut State, snap: &Snapshot, setting
         ui.close();
     }
     if ui.button("Properties").clicked() {
-        out.dialogs.push(super::dialogs::properties(snap, pid));
+        out.dialogs.push(super::properties::process(snap, pid));
         ui.close();
     }
 }
@@ -425,7 +415,8 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
     let dark = ui.visuals().dark_mode;
     let mem_total = snap.mem.info.total.max(1) as f32;
     let net_total: f32 = snap.nets.iter().map(|n| n.send.last() + n.recv.last()).sum();
-    let net_cap: f32 = snap.nets.iter().filter_map(|n| n.link_mbps).map(|m| m as f32 * 125_000.0).sum();
+    let usage = super::Usage::new(snap, settings);
+    let net_cap = usage.net_cap as f32;
     let totals: HashMap<&str, String> = [
         ("cpu", format!("{:.0}%", snap.cpu.total.last())),
         ("memory", format!("{:.0}%", snap.mem.used.last())),
@@ -510,7 +501,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
             };
             row.set_selected(is_sel);
             for c in &cols {
-                row.col(|ui| cell(ui, c, r, snap, settings, st, dark, mem_total));
+                row.col(|ui| cell(ui, c, r, snap, &usage, st, dark, mem_total));
             }
             let resp = row.response();
             if resp.clicked() || resp.secondary_clicked() {
@@ -549,7 +540,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cell(ui: &mut egui::Ui, c: &ColumnDef, r: &Row, snap: &Snapshot, settings: &Settings, st: &mut State, dark: bool, mem_total: f32) {
+fn cell(ui: &mut egui::Ui, c: &ColumnDef, r: &Row, snap: &Snapshot, usage: &super::Usage, st: &mut State, dark: bool, mem_total: f32) {
     if let RowKind::Group(..) = r.kind {
         if c.id == "name" {
             let arrow = if r.expanded { "⏷" } else { "⏵" };
@@ -598,17 +589,16 @@ fn cell(ui: &mut egui::Ui, c: &ColumnDef, r: &Row, snap: &Snapshot, settings: &S
         }
         "memory" => {
             table::heat_bg(ui, r.mem as f32 / mem_total * 4.0);
-            let t = if settings.values_as_percent { format!("{:.1}%", r.mem as f32 / mem_total * 100.0) } else { util::fmt_bytes(r.mem) };
-            table::cell_text(ui, true, t);
+            table::cell_text(ui, true, usage.mem(r.mem));
         }
         "disk" => {
             table::heat_bg(ui, (r.disk / (100.0 * 1024.0 * 1024.0)) as f32);
-            table::cell_text(ui, true, util::fmt_rate(r.disk));
+            table::cell_text(ui, true, usage.disk(r.disk));
         }
         "network" => match r.net {
             Some(n) => {
                 table::heat_bg(ui, (n / (10.0 * 1024.0 * 1024.0)) as f32);
-                table::cell_text(ui, true, util::fmt_mbps(n));
+                table::cell_text(ui, true, usage.net(n));
             }
             None => {
                 table::cell_text(ui, true, RichText::new("—").color(super::muted(ui)));

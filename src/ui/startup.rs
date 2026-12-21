@@ -133,7 +133,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, q: &str, out: &mut PageOut) {
                     "impact" => {
                         table::cell_text(ui, false, it.impact.label());
                         if it.measured.is_none() && it.impact == crate::startup::Impact::NotMeasured {
-                            ui.response().on_hover_text("Measured at your next sign-in by LinuxTM's startup recorder (installed by install.sh).");
+                            ui.response().on_hover_text("Measured at your next sign-in by LinuxTM's background recorder (installed with LinuxTM).");
                         }
                     }
                     "running" => table::cell_text(ui, false, if it.running { "Running" } else { "" }),
@@ -165,24 +165,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, q: &str, out: &mut PageOut) {
                     ui.close();
                 }
                 if ui.button("Properties").clicked() {
-                    let body = [
-                        ("Name", it.name.clone()),
-                        ("Description", it.comment.clone().unwrap_or_else(|| "—".into())),
-                        ("Publisher", it.publisher.clone().unwrap_or_else(|| "—".into())),
-                        ("Status", (if it.enabled { "Enabled" } else { "Disabled" }).into()),
-                        ("Startup impact", it.impact.label().into()),
-                        ("CPU at startup", it.measured.map(|m| format!("{} ms", m.cpu_ms)).unwrap_or_else(|| "—".into())),
-                        ("Disk I/O at startup", it.measured.map(|m| crate::util::fmt_bytes(m.disk_bytes)).unwrap_or_else(|| "—".into())),
-                        ("Running now", (if it.running { "Yes" } else { "No" }).into()),
-                        ("Source", it.source_label().into()),
-                        ("Command", it.command.clone()),
-                        ("File", it.file.as_ref().map(|f| f.display().to_string()).unwrap_or_else(|| "—".into())),
-                    ]
-                    .iter()
-                    .map(|(k, v)| format!("{k}\t{v}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                    out.dialogs.push(super::dialogs::Dialog::Text { title: format!("{} properties", it.name), body });
+                    out.dialogs.push(super::properties::startup_item(it));
                     ui.close();
                 }
             });

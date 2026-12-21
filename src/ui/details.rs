@@ -228,7 +228,7 @@ pub fn process_menu(ui: &mut egui::Ui, p: &ProcessInfo, snap: &Snapshot, setting
     }
     ui.separator();
     if item(ui, "Analyze wait chain") {
-        out.dialogs.push(wait_chain(snap, pid));
+        out.dialogs.push(super::dialogs::wait_chain(ui.ctx(), snap, pid));
     }
     if p.sample.state == 'T' {
         if item(ui, "Resume process") {
@@ -253,7 +253,7 @@ pub fn process_menu(ui: &mut egui::Ui, p: &ProcessInfo, snap: &Snapshot, setting
         out.actions.push(Action::SearchOnline(format!("{name} linux process")));
     }
     if item(ui, "Properties") {
-        out.dialogs.push(super::dialogs::properties(snap, pid));
+        out.dialogs.push(super::properties::process(snap, pid));
     }
     if let Some(unit) = p.sample.info.cgroup_unit.clone().filter(|u| u.ends_with(".service")) {
         if item(ui, "Go to service(s)") {
@@ -261,27 +261,6 @@ pub fn process_menu(ui: &mut egui::Ui, p: &ProcessInfo, snap: &Snapshot, setting
             out.select_service = Some((unit, user));
         }
     }
-}
-
-/// What each thread of a process is waiting on (kernel wait channel), like a wait-chain view.
-fn wait_chain(snap: &Snapshot, pid: i32) -> super::dialogs::Dialog {
-    let mut lines = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/task")) {
-        let mut tids: Vec<i32> = rd.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
-        tids.sort();
-        for tid in tids.into_iter().take(200) {
-            let base = format!("/proc/{pid}/task/{tid}");
-            let comm = std::fs::read_to_string(format!("{base}/comm")).unwrap_or_default().trim().to_string();
-            let stat = std::fs::read_to_string(format!("{base}/stat")).ok().and_then(|s| crate::parse::proc::parse_pid_stat(&s));
-            let state = stat.map(|s| status_text(s.state)).unwrap_or("?");
-            let wchan = std::fs::read_to_string(format!("{base}/wchan")).ok().filter(|w| !w.is_empty() && w != "0").unwrap_or_else(|| "—".into());
-            lines.push(format!("Thread {tid} ({comm})\t{state}, waiting in {wchan}"));
-        }
-    }
-    if lines.is_empty() {
-        lines.push("Threads\tNot readable (the process belongs to another user or has exited)".into());
-    }
-    super::dialogs::Dialog::Text { title: format!("Analyze wait chain: {}", snap.name_of(pid)), body: lines.join("\n") }
 }
 
 pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut Settings, q: &str, selected: &mut Option<i32>, out: &mut PageOut) {
@@ -322,7 +301,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
         }
         if enter {
             if let Some(pid) = *selected {
-                out.dialogs.push(super::dialogs::properties(snap, pid));
+                out.dialogs.push(super::properties::process(snap, pid));
             }
         }
     }
@@ -367,7 +346,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
                 *selected = Some(p.pid());
             }
             if r.double_clicked() {
-                out.dialogs.push(super::dialogs::properties(snap, p.pid()));
+                out.dialogs.push(super::properties::process(snap, p.pid()));
             }
             r.context_menu(|ui| process_menu(ui, p, snap, settings, out));
         });

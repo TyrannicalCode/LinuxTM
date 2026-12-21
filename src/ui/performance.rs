@@ -272,7 +272,7 @@ fn gpu_info_rows(g: &crate::collect::gpu::GpuState) -> Vec<(&'static str, String
     vec![("Driver date:", or(&g.driver_date)), ("OpenGL version:", or(&g.gl_version)), ("Vulkan version:", or(&g.vulkan_version))]
 }
 
-fn graph_menu(r: &egui::Response, st: &mut State, snap: &Snapshot) {
+fn graph_menu(r: &egui::Response, st: &mut State, snap: &Snapshot, settings: &mut Settings, out: &mut PageOut) {
     if r.double_clicked() {
         st.summary = !st.summary;
     }
@@ -290,6 +290,11 @@ fn graph_menu(r: &egui::Response, st: &mut State, snap: &Snapshot) {
                     }
                 }
             });
+            if ui.checkbox(&mut settings.show_kernel_times, "Show kernel times").changed() {
+                out.settings_changed = true;
+                ui.close();
+            }
+            ui.separator();
         }
         if ui.button(if st.summary { "Close graph summary view" } else { "Graph summary view" }).clicked() {
             st.summary = !st.summary;
@@ -320,7 +325,7 @@ fn axis_labels(ui: &mut Ui, left: &str, right: &str) {
     });
 }
 
-fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings) {
+fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &mut Settings, out: &mut PageOut) {
     let w = ui.available_width();
     let secs = (snap.interval.as_secs_f32() * 60.0).round() as u32;
     match st.device {
@@ -337,41 +342,47 @@ fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings) {
                 let rows = n.div_ceil(cols);
                 let cw = (w - 6.0 * (cols as f32 - 1.0)) / cols as f32;
                 let ch = (h - 6.0 * (rows as f32 - 1.0)) / rows as f32;
-                let resp = ui
-                    .vertical(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                        for r in 0..rows {
-                            ui.horizontal(|ui| {
-                                for k in 0..cols {
-                                    let i = r * cols + k;
-                                    if i < n {
-                                        ui.vertical(|ui| {
-                                            if numa {
-                                                ui.label(RichText::new(format!("Node {}", snap.cpu_static.numa.get(i).map(|x| x.0).unwrap_or(i as u32))).small().color(super::muted(ui)));
-                                            }
-                                            let gh = if numa { ch - 18.0 } else { ch };
-                                            let mut g = Graph::new(egui::vec2(cw, gh), 100.0, theme::CPU).line(&rings[i], theme::CPU, true);
-                                            if settings.show_kernel_times && !numa {
-                                                g = g.line(&snap.cpu.per_core_kernel[i], theme::KERNEL, true);
-                                            }
-                                            g.grid = gh > 60.0;
-                                            g.show(ui);
+                // The graphs take the clicks, so the menu hangs on all of them together.
+                let mut resp: Option<egui::Response> = None;
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    for r in 0..rows {
+                        ui.horizontal(|ui| {
+                            for k in 0..cols {
+                                let i = r * cols + k;
+                                if i < n {
+                                    ui.vertical(|ui| {
+                                        if numa {
+                                            ui.label(RichText::new(format!("Node {}", snap.cpu_static.numa.get(i).map(|x| x.0).unwrap_or(i as u32))).small().color(super::muted(ui)));
+                                        }
+                                        let gh = if numa { ch - 18.0 } else { ch };
+                                        let mut g = Graph::new(egui::vec2(cw, gh), 100.0, theme::CPU).line(&rings[i], theme::CPU, true);
+                                        if settings.show_kernel_times {
+                                            let kernel = if numa { &snap.cpu.per_node_kernel } else { &snap.cpu.per_core_kernel };
+                                            g = g.line(&kernel[i], theme::KERNEL, true);
+                                        }
+                                        g.grid = gh > 60.0;
+                                        let r = g.show(ui);
+                                        resp = Some(match resp.take() {
+                                            Some(all) => all | r,
+                                            None => r,
                                         });
-                                    }
+                                    });
                                 }
-                            });
-                        }
-                    })
-                    .response
-                    .interact(egui::Sense::click());
-                graph_menu(&resp, st, snap);
+                            }
+                        });
+                    }
+                });
+                if let Some(r) = resp {
+                    graph_menu(&r, st, snap, settings, out);
+                }
             } else {
                 let mut g = Graph::new(egui::vec2(w, h), 100.0, theme::CPU).line(&snap.cpu.total, theme::CPU, true);
                 if settings.show_kernel_times {
                     g = g.line(&snap.cpu.kernel, theme::KERNEL, true);
                 }
                 let r = g.show(ui);
-                graph_menu(&r, st, snap);
+                graph_menu(&r, st, snap, settings, out);
             }
             axis_labels(ui, "", "0");
             ui.add_space(6.0);
@@ -415,7 +426,7 @@ fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings) {
             axis_labels(ui, "Memory usage", &short_gb(m.info.total));
             let h = (ui.available_height() - 300.0).max(130.0);
             let r = Graph::new(egui::vec2(w, h), 100.0, theme::MEMORY).line(&m.used, theme::MEMORY, true).show(ui);
-            graph_menu(&r, st, snap);
+            graph_menu(&r, st, snap, settings, out);
             ui.add_space(6.0);
             ui.label(RichText::new("Memory composition").small().color(super::muted(ui)));
             composition_bar(ui, snap, w);
@@ -457,11 +468,11 @@ fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings) {
             axis_labels(ui, "Active time", "100%");
             let h = ((ui.available_height() - 300.0) / 2.0).max(80.0);
             let r = Graph::new(egui::vec2(w, h), 100.0, theme::DISK).line(&d.active, theme::DISK, true).show(ui);
-            graph_menu(&r, st, snap);
+            graph_menu(&r, st, snap, settings, out);
             let m = nice_scale(d.read.max().max(d.write.max()));
             axis_labels(ui, "Disk transfer rate", &fmt_rate_auto(m as f64));
             let r = Graph::new(egui::vec2(w, h), m, theme::DISK).line(&d.read, theme::DISK, true).dashed(&d.write, theme::SECONDARY).show(ui);
-            graph_menu(&r, st, snap);
+            graph_menu(&r, st, snap, settings, out);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("━ Read").small().color(theme::DISK));
                 ui.label(RichText::new("┅ Write").small().color(theme::SECONDARY));
@@ -496,7 +507,7 @@ fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings) {
             axis_labels(ui, "Throughput", &fmt_bits(m as f64));
             let h = (ui.available_height() - 280.0).max(130.0);
             let r = Graph::new(egui::vec2(w, h), m, theme::NET).line(&n.recv, theme::NET, true).dashed(&n.send, theme::SECONDARY).show(ui);
-            graph_menu(&r, st, snap);
+            graph_menu(&r, st, snap, settings, out);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("━ Receive").small().color(theme::NET));
                 ui.label(RichText::new("┅ Send").small().color(theme::SECONDARY));
@@ -559,7 +570,7 @@ fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings) {
                                 let mut gr = Graph::new(egui::vec2(gw, gh), 100.0, theme::GPU).line(&r.1, theme::GPU, true);
                                 gr.grid = false;
                                 let resp = gr.show(ui);
-                                graph_menu(&resp, st, snap);
+                                graph_menu(&resp, st, snap, settings, out);
                             }
                         });
                     }
@@ -568,10 +579,18 @@ fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings) {
             let mh = 60.0;
             axis_labels(ui, "Dedicated GPU memory usage", &fmt_bytes(g.mem_total));
             let r = Graph::new(egui::vec2(w, mh), 100.0, theme::GPU).line(&g.mem, theme::GPU, true).show(ui);
-            graph_menu(&r, st, snap);
+            graph_menu(&r, st, snap, settings, out);
             axis_labels(ui, "Shared GPU memory usage", &fmt_bytes(g.shared_total.unwrap_or(0)));
-            let r = Graph::new(egui::vec2(w, mh), 100.0, theme::GPU).line(&g.shared_ring, theme::GPU, true).show(ui);
-            graph_menu(&r, st, snap);
+            let mut gr = Graph::new(egui::vec2(w, mh), 100.0, theme::GPU);
+            // An unreported value is not a zero: leave the graph empty and say so.
+            if g.shared_used.is_some() {
+                gr = gr.line(&g.shared_ring, theme::GPU, true);
+            }
+            let r = gr.show(ui);
+            if g.shared_used.is_none() {
+                ui.painter().text(r.rect.center(), egui::Align2::CENTER_CENTER, "Not reported by this driver", egui::FontId::proportional(12.0), super::muted(ui));
+            }
+            graph_menu(&r, st, snap, settings, out);
             ui.horizontal_top(|ui| {
                 egui::Grid::new("gpu-big").num_columns(2).spacing([28.0, 8.0]).show(ui, |ui| {
                     stat(ui, "Utilisation", format!("{:.0}%", g.util.last()), true);
@@ -610,7 +629,7 @@ fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings) {
                     axis_labels(ui, "Utilisation", "100%");
                     let h = (ui.available_height() - 200.0).max(130.0);
                     let r = Graph::new(egui::vec2(w, h), 100.0, theme::NPU).line(u, theme::NPU, true).show(ui);
-                    graph_menu(&r, st, snap);
+                    graph_menu(&r, st, snap, settings, out);
                 }
                 None => {
                     ui.label(RichText::new("This driver does not report NPU utilisation.").color(super::muted(ui)));
@@ -661,7 +680,7 @@ fn composition_bar(ui: &mut Ui, snap: &Snapshot, w: f32) {
     resp.on_hover_text(tip.trim_end());
 }
 
-pub fn show(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings, out: &mut PageOut) {
+pub fn show(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &mut Settings, out: &mut PageOut) {
     let devs = devices(snap);
     if !devs.contains(&st.device) {
         st.device = Device::Cpu;
@@ -676,13 +695,13 @@ pub fn show(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings, o
         egui::ScrollArea::vertical().show(ui, |ui| device_list(ui, st, snap, false));
     });
     egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 8, top: 4, bottom: 4 })).show(ui, |ui| {
-        egui::ScrollArea::vertical().show(ui, |ui| detail(ui, st, snap, settings));
+        egui::ScrollArea::vertical().show(ui, |ui| detail(ui, st, snap, settings, out));
     });
 }
 
 /// Graph summary view: only the device list and the selected graph, no navigation or header.
 /// Double-click a graph or press Esc to go back.
-pub fn summary(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings) {
+pub fn summary(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &mut Settings, out: &mut PageOut) {
     egui::Panel::left("perf-summary-list").resizable(false).exact_size(230.0).frame(egui::Frame::new()).show(ui, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| device_list(ui, st, snap, true));
     });
@@ -709,7 +728,7 @@ pub fn summary(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &Settings
                 None => ui.label("No utilisation data"),
             },
         };
-        graph_menu(&r, st, snap);
+        graph_menu(&r, st, snap, settings, out);
         r.on_hover_text("Double-click or press Esc to return");
     });
 }

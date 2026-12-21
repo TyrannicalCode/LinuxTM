@@ -6,6 +6,7 @@ pub mod dialogs;
 pub mod graph;
 pub mod performance;
 pub mod processes;
+pub mod properties;
 pub mod services;
 pub mod settings_page;
 pub mod startup;
@@ -135,7 +136,9 @@ pub struct LinuxTmApp {
     frozen: Option<std::sync::Arc<Snapshot>>,
     raise_rx: Option<Receiver<Option<Page>>>,
     tray: Option<crate::tray::TrayHandle>,
-    notify_rx: Option<Receiver<String>>,
+    notify: Option<crate::notify_watch::Watcher>,
+    /// Held while the window is open: tells the background recorder to pause.
+    _history_lock: Option<std::fs::File>,
     /// True while the window is minimized and hidden from the taskbar.
     hidden_from_taskbar: bool,
     applied_on_top: Option<bool>,
@@ -160,6 +163,11 @@ impl LinuxTmApp {
             let mut m = t.meter();
             Box::new(move |s: &Snapshot| m.set(s.cpu.total.last(), s.mem.used.last())) as _
         }));
+        // Before the history is loaded, so the recorder has written its last numbers.
+        let history_lock = crate::recorder::pause();
+        if settings.history_in_background {
+            crate::recorder::ensure_running();
+        }
         LinuxTmApp {
             page: start.unwrap_or(settings.start_page),
             collector,
@@ -177,7 +185,11 @@ impl LinuxTmApp {
             raise_rx,
             tray,
             hidden_from_taskbar: false,
-            notify_rx: crate::notify_watch::spawn(cc.egui_ctx.clone()),
+            notify: {
+                let ctx = cc.egui_ctx.clone();
+                crate::notify_watch::spawn(move || ctx.request_repaint())
+            },
+            _history_lock: history_lock,
             applied_on_top: None,
             cmd_width: 0.0,
             processes: Default::default(),
@@ -260,6 +272,9 @@ impl LinuxTmApp {
             self.collector.set_speed(self.settings.update_speed);
             theme::apply(ctx, self.settings.theme);
             self.save_settings();
+            if self.settings.history_in_background {
+                crate::recorder::ensure_running();
+            }
         }
         if let Some(t) = out.toast {
             self.toasts.push((t, Instant::now(), false));
@@ -618,8 +633,8 @@ impl eframe::App for LinuxTmApp {
             let classify = processes::app_owner_fn(&live);
             self.history.record(&live, &classify, self.settings.history_all_processes);
         }
-        if let Some(rx) = &self.notify_rx {
-            for app in rx.try_iter() {
+        if let Some(w) = &self.notify {
+            for app in w.rx.try_iter() {
                 self.history.add_notification(&app);
             }
         }
@@ -661,7 +676,7 @@ impl eframe::App for LinuxTmApp {
         } else {
             if self.page == Page::Performance && self.perf.summary {
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(8)).show(ui, |ui| {
-                    performance::summary(ui, &mut self.perf, &snap, &self.settings);
+                    performance::summary(ui, &mut self.perf, &snap, &mut self.settings, &mut out);
                 });
             } else {
             self.title_strip(ui);
@@ -675,7 +690,7 @@ impl eframe::App for LinuxTmApp {
                 let search = self.search.trim().to_lowercase();
                 match self.page {
                     Page::Processes => processes::show(ui, &mut self.processes, &snap, &mut self.settings, &search, &mut self.selected, &mut out),
-                    Page::Performance => performance::show(ui, &mut self.perf, &snap, &self.settings, &mut out),
+                    Page::Performance => performance::show(ui, &mut self.perf, &snap, &mut self.settings, &mut out),
                     Page::AppHistory => app_history::show(ui, &mut self.app_hist, &self.history, &snap, &self.settings, &search),
                     Page::Startup => startup::show(ui, &mut self.startup, &search, &mut out),
                     Page::Users => users::show(ui, &mut self.users, &snap, &self.settings, &search, &mut self.selected, &mut out),
@@ -717,6 +732,59 @@ pub fn keys_free(ctx: &egui::Context) -> bool {
 
 pub fn muted(ui: &egui::Ui) -> Color32 {
     ui.visuals().weak_text_color()
+}
+
+/// Turns usage into cell text, as values or percents as chosen under "Resource values".
+/// Percents add up to the column's header total: memory of installed RAM, disk of active time,
+/// network of the link speed.
+pub struct Usage {
+    mem_total: f64,
+    disk_pct_per_bps: f64,
+    /// Bytes per second all links can carry; 0 when no adapter reports its speed.
+    pub net_cap: f64,
+    mem_pct: bool,
+    disk_pct: bool,
+    net_pct: bool,
+}
+
+impl Usage {
+    pub fn new(snap: &crate::collect::Snapshot, s: &Settings) -> Usage {
+        // Each process gets the share of the busiest disk's active time that its bytes have in all disk traffic.
+        let active = snap.disks.iter().map(|d| d.active.last()).fold(0.0, f32::max) as f64;
+        let device_bps: f64 = snap.disks.iter().map(|d| (d.read.last() + d.write.last()) as f64).sum();
+        let procs_bps: f64 = snap.processes.iter().map(|p| p.disk_bps()).sum();
+        let bps = device_bps.max(procs_bps);
+        Usage {
+            mem_total: snap.mem.info.total.max(1) as f64,
+            disk_pct_per_bps: if bps > 0.0 { active / bps } else { 0.0 },
+            net_cap: snap.nets.iter().filter_map(|n| n.link_mbps).map(|m| m as f64 * 125_000.0).sum(),
+            mem_pct: s.values_as_percent,
+            disk_pct: s.disk_as_percent,
+            net_pct: s.network_as_percent,
+        }
+    }
+    pub fn mem(&self, bytes: u64) -> String {
+        if self.mem_pct { format!("{:.1}%", bytes as f64 / self.mem_total * 100.0) } else { crate::util::fmt_bytes(bytes) }
+    }
+    pub fn disk(&self, bps: f64) -> String {
+        if self.disk_pct { format!("{:.1}%", bps * self.disk_pct_per_bps) } else { crate::util::fmt_rate(bps) }
+    }
+    /// Stays in Mbps when no adapter reports a link speed.
+    pub fn net(&self, bps: f64) -> String {
+        if self.net_pct && self.net_cap > 0.0 { format!("{:.1}%", (bps / self.net_cap * 100.0).min(100.0)) } else { crate::util::fmt_mbps(bps) }
+    }
+}
+
+/// The "Resource values" submenus: Memory, Disk and Network, each as Values or Percents.
+pub fn resource_values_menu(ui: &mut egui::Ui, s: &mut Settings, out: &mut PageOut) {
+    for (label, on) in [("Memory", &mut s.values_as_percent), ("Disk", &mut s.disk_as_percent), ("Network", &mut s.network_as_percent)] {
+        ui.menu_button(label, |ui| {
+            if ui.radio_value(on, false, "Values").clicked() || ui.radio_value(on, true, "Percents").clicked() {
+                out.settings_changed = true;
+                ui.close();
+            }
+        });
+    }
 }
 
 /// Tooltip for a "—" in a per-process network cell.
@@ -764,6 +832,28 @@ mod tests {
             assert!(!is_static_view(p, true, false, false), "{p:?} compact");
             assert!(!is_static_view(p, false, false, true), "{p:?} dialog");
         }
+    }
+
+    #[test]
+    fn usage_as_percent() {
+        let mut snap = Snapshot::default();
+        snap.mem.info.total = 1000 * 1024 * 1024;
+        let mut disk = crate::collect::disk::DiskState::new("sda");
+        disk.active.push(50.0);
+        disk.read.push(3_000_000.0);
+        disk.write.push(1_000_000.0);
+        snap.disks.push(disk);
+        let mut s = Settings::default();
+        let u = Usage::new(&snap, &s);
+        assert_eq!((u.mem(1024 * 1024), u.disk(1_048_576.0), u.net(1_250_000.0)), ("1.0 MB".into(), "1.0 MB/s".into(), "10.0 Mbps".into()));
+        (s.values_as_percent, s.disk_as_percent, s.network_as_percent) = (true, true, true);
+        let mut u = Usage::new(&snap, &s);
+        assert_eq!(u.mem(100 * 1024 * 1024), "10.0%");
+        assert_eq!(u.disk(4_000_000.0), "50.0%", "all traffic = the whole active time");
+        assert_eq!(u.disk(1_000_000.0), "12.5%");
+        assert_eq!(u.net(1_250_000.0), "10.0 Mbps", "no link speed known");
+        u.net_cap = 125_000_000.0;
+        assert_eq!(u.net(1_250_000.0), "1.0%");
     }
 
     #[test]

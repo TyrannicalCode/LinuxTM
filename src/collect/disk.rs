@@ -42,6 +42,26 @@ pub struct DiskState {
     pub avg_response_ms: f32,
 }
 
+impl DiskState {
+    pub fn new(name: &str) -> DiskState {
+        DiskState {
+            index: 0,
+            name: name.to_string(),
+            model: String::new(),
+            kind: DiskKind::Unknown,
+            capacity: 0,
+            formatted: 0,
+            mounts: vec![],
+            system_disk: false,
+            page_file: false,
+            active: Ring::default(),
+            read: Ring::default(),
+            write: Ring::default(),
+            avg_response_ms: 0.0,
+        }
+    }
+}
+
 fn rd(p: impl AsRef<Path>) -> String {
     std::fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default()
 }
@@ -144,21 +164,7 @@ impl DiskTracker {
             if model.is_empty() {
                 model = rd(sys.join("device/name"));
             }
-            let mut d = old.get(&name).cloned().unwrap_or(DiskState {
-                index: i,
-                name: name.clone(),
-                model: String::new(),
-                kind,
-                capacity: 0,
-                formatted: 0,
-                mounts: vec![],
-                system_disk: false,
-                page_file: false,
-                active: Ring::default(),
-                read: Ring::default(),
-                write: Ring::default(),
-                avg_response_ms: 0.0,
-            });
+            let mut d = old.get(&name).cloned().unwrap_or_else(|| DiskState::new(&name));
             d.index = i;
             d.model = model;
             d.kind = kind;

@@ -83,6 +83,17 @@ pub fn read_netstats(path: &Path) -> (NetHelper, HashMap<i32, (u64, u64)>) {
     }
 }
 
+/// Fill in each process's network counters from the helper, if it is running.
+pub fn add_net(samples: &mut [process::ProcSample]) -> NetHelper {
+    let (helper, netstats) = read_netstats(Path::new(NETSTATS_PATH));
+    if helper == NetHelper::Running {
+        for s in samples.iter_mut().filter(|s| !s.info.kernel_thread) {
+            s.net = Some(netstats.get(&s.pid).copied().unwrap_or((0, 0)));
+        }
+    }
+    helper
+}
+
 impl Snapshot {
     pub fn user_name(&self, uid: u32) -> String {
         self.users.get(&uid).cloned().unwrap_or_else(|| uid.to_string())
@@ -177,6 +188,18 @@ pub fn parse_nm_metered(s: &str) -> Option<bool> {
     }
 }
 
+/// Ask NetworkManager (through `gdbus`) whether the connection is metered.
+pub fn read_metered() -> Option<bool> {
+    crate::util::run_capture(
+        "gdbus",
+        &[
+            "call", "--system", "--dest", "org.freedesktop.NetworkManager", "--object-path", "/org/freedesktop/NetworkManager", "--method",
+            "org.freedesktop.DBus.Properties.Get", "org.freedesktop.NetworkManager", "Metered",
+        ],
+    )
+    .and_then(|s| parse_nm_metered(&s))
+}
+
 /// GPU rows and per-process use from `nvidia-smi` (the fallback without NVML).
 fn nvidia_smi(on: bool) -> (Vec<NvidiaRow>, Option<HashMap<i32, gpu::PmonRow>>) {
     if !on {
@@ -253,14 +276,7 @@ fn slow_loop(slow: Arc<Mutex<SlowData>>, want_nv: bool, flags: Arc<CollectorFlag
         // Also while quiet: App history splits traffic by it.
         if gdbus && due(t_metered, 30) {
             t_metered = Some(Instant::now());
-            d.metered = crate::util::run_capture(
-                "gdbus",
-                &[
-                    "call", "--system", "--dest", "org.freedesktop.NetworkManager", "--object-path", "/org/freedesktop/NetworkManager", "--method",
-                    "org.freedesktop.DBus.Properties.Get", "org.freedesktop.NetworkManager", "Metered",
-                ],
-            )
-            .and_then(|s| parse_nm_metered(&s));
+            d.metered = read_metered();
         }
         if !versions_done && flags.want_gpu_versions.load(Ordering::Relaxed) {
             versions_done = true;
@@ -508,16 +524,9 @@ impl Collector {
             .unwrap_or_default();
         // Processes
         if full {
-            let opts = process::SampleOpts { cycles: self.flags.want_cycles.load(Ordering::Relaxed), drm: !self.flags.quiet() && !self.gpu_devs.is_empty() };
+            let opts = process::SampleOpts { cycles: self.flags.want_cycles.load(Ordering::Relaxed), drm: !self.flags.quiet() && !self.gpu_devs.is_empty(), only_uid: None };
             let mut samples = self.procs.sample_all(Path::new("/proc"), opts);
-            let (net_helper, netstats) = read_netstats(Path::new(NETSTATS_PATH));
-            if net_helper == NetHelper::Running {
-                for s in &mut samples {
-                    if !s.info.kernel_thread {
-                        s.net = Some(netstats.get(&s.pid).copied().unwrap_or((0, 0)));
-                    }
-                }
-            }
+            let net_helper = add_net(&mut samples);
             let mut processes = self.procs.update(samples, now, self.cpu.per_core.len().max(1));
             self.cpu.processes = processes.iter().filter(|p| !p.sample.info.kernel_thread).count() as u32;
             self.cpu.threads = processes.iter().map(|p| p.sample.threads).sum();
@@ -544,7 +553,13 @@ impl Collector {
         };
         let single = self.gpu_devs.len() == 1;
         for (st, dev) in self.gpus.iter_mut().zip(&self.gpu_devs) {
-            st.update(dev, &nv, if single { fd_sum } else { None });
+            let slot = st.pci_slot.to_lowercase();
+            let fd_shared = processes
+                .iter()
+                .filter(|p| single || p.gpu_pdev.as_deref().is_some_and(|d| d.ends_with(&slot)))
+                .filter_map(|p| p.gpu_shared)
+                .reduce(|a, b| a + b);
+            st.update(dev, &nv, if single { fd_sum } else { None }, fd_shared);
             // Device engine use = sum over the processes on this GPU.
             let mut eng: Vec<(&'static str, f32)> = Vec::new();
             for p in processes.iter().filter(|p| single || p.gpu_pdev.as_deref().is_some_and(|d| d.ends_with(&st.pci_slot.to_lowercase()))) {
