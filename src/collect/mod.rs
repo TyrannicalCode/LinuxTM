@@ -7,6 +7,7 @@ pub mod history;
 pub mod memory;
 pub mod net;
 pub mod npu;
+pub mod nvml;
 pub mod process;
 
 use crate::apps::{Classifier, ProcKind, X11};
@@ -126,25 +127,35 @@ pub fn parse_nm_metered(s: &str) -> Option<bool> {
     }
 }
 
+/// GPU rows and per-process use from `nvidia-smi` (the fallback without NVML).
+fn nvidia_smi(on: bool) -> (Vec<NvidiaRow>, Option<HashMap<i32, gpu::PmonRow>>) {
+    if !on {
+        return (vec![], None);
+    }
+    let nv = crate::util::run_capture(
+        "nvidia-smi",
+        &["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,driver_version,pci.bus_id", "--format=csv,noheader,nounits"],
+    )
+    .map(|s| gpu::parse_nvidia_smi(&s))
+    .unwrap_or_default();
+    let pmon = crate::util::run_capture("nvidia-smi", &["pmon", "-c", "1", "-s", "um"]).and_then(|s| gpu::parse_nvidia_pmon(&s));
+    (nv, pmon)
+}
+
 fn slow_loop(slow: Arc<Mutex<SlowData>>, want_nv: bool) {
     crate::sys::raise_thread_caps();
     let have = |c: &str| crate::util::which(c).is_some();
     let (nmcli, gdbus) = (have("nmcli"), have("gdbus"));
     let gl = if have("glxinfo") { crate::util::run_capture("glxinfo", &["-B"]).and_then(|s| gpu::parse_glxinfo_version(&s)) } else { None };
     let vk = if have("vulkaninfo") { crate::util::run_capture("vulkaninfo", &["--summary"]).and_then(|s| gpu::parse_vulkan_version(&s)) } else { None };
+    let mut nvml = if want_nv { nvml::open() } else { None };
+    let smi = want_nv && nvml.is_none() && have("nvidia-smi");
     let mut n = 0u64;
     loop {
-        let nv = if want_nv {
-            crate::util::run_capture(
-                "nvidia-smi",
-                &["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,driver_version,pci.bus_id", "--format=csv,noheader,nounits"],
-            )
-            .map(|s| gpu::parse_nvidia_smi(&s))
-            .unwrap_or_default()
-        } else {
-            vec![]
+        let (nv, pmon) = match nvml.as_mut() {
+            Some(src) => (src.rows(), Some(src.processes())),
+            None => nvidia_smi(smi),
         };
-        let pmon = if want_nv { crate::util::run_capture("nvidia-smi", &["pmon", "-c", "1", "-s", "um"]).and_then(|s| gpu::parse_nvidia_pmon(&s)) } else { None };
         let mut extra = net::NetExtra { resolv_domain: net::parse_resolv_domain(&read("/etc/resolv.conf")), ..Default::default() };
         if nmcli {
             extra.wifi = crate::util::run_capture("nmcli", &["-t", "-f", "active,ssid,signal", "dev", "wifi"]).and_then(|s| net::parse_nmcli_wifi(&s));
@@ -226,7 +237,7 @@ impl Collector {
         let gpu_devs = gpu::detect_gpus(Path::new("/sys"));
         let gpus = gpu_devs.iter().enumerate().map(|(i, d)| GpuState::new(i, d)).collect();
         let slow = Arc::new(Mutex::new(SlowData::default()));
-        let want_nv = gpu_devs.iter().any(|d| d.vendor == gpu::GpuVendor::Nvidia) && crate::util::which("nvidia-smi").is_some();
+        let want_nv = gpu_devs.iter().any(|d| d.vendor == gpu::GpuVendor::Nvidia);
         {
             let slow = slow.clone();
             std::thread::Builder::new().name("linuxtm-slow".into()).spawn(move || slow_loop(slow, want_nv)).ok();
