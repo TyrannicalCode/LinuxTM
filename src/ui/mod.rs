@@ -142,6 +142,11 @@ impl LinuxTmApp {
         theme::apply(&cc.egui_ctx, settings.theme);
         let collector = CollectorHandle::spawn(cc.egui_ctx.clone(), settings.update_speed);
         let worker = Worker::spawn(cc.egui_ctx.clone());
+        let tray = if settings.tray_icon { crate::tray::TrayHandle::spawn(&cc.egui_ctx, settings.always_on_top) } else { None };
+        collector.set_on_sample(tray.as_ref().map(|t| {
+            let mut m = t.meter();
+            Box::new(move |s: &Snapshot| m.set(s.cpu.total.last(), s.mem.used.last())) as _
+        }));
         LinuxTmApp {
             page: start.unwrap_or(settings.start_page),
             collector,
@@ -156,7 +161,7 @@ impl LinuxTmApp {
             hist_proc_seq: 0,
             frozen: None,
             raise_rx,
-            tray: if settings.tray_icon { crate::tray::TrayHandle::spawn(&cc.egui_ctx, settings.always_on_top) } else { None },
+            tray,
             hidden_from_taskbar: false,
             notify_rx: crate::notify_watch::spawn(cc.egui_ctx.clone()),
             applied_on_top: None,
@@ -530,10 +535,10 @@ impl LinuxTmApp {
 }
 
 impl LinuxTmApp {
-    /// Tray icon: refresh the meter, run menu commands, and hide from the taskbar when minimized.
-    fn tray_tick(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+    /// Tray icon: run menu commands, and hide from the taskbar when minimized.
+    fn tray_tick(&mut self, ctx: &egui::Context) {
         let Some(tray) = &mut self.tray else { return };
-        tray.set(snap.cpu.total.last(), snap.mem.used.last(), self.settings.always_on_top);
+        tray.set_on_top(self.settings.always_on_top);
         let cmds: Vec<_> = tray.rx.try_iter().collect();
         for c in cmds {
             match c {
@@ -563,7 +568,7 @@ impl LinuxTmApp {
 
 impl eframe::App for LinuxTmApp {
     /// Work that does not draw. eframe also calls this while the window is minimized (when `ui` is not),
-    /// woken by the collector's repaint request on each snapshot, so the tray and App history keep going.
+    /// woken by the collector's repaint requests, so App history keeps going.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(rx) = &self.raise_rx {
             if let Ok(page) = rx.try_recv() {
@@ -589,7 +594,7 @@ impl eframe::App for LinuxTmApp {
         }
         self.handle_results();
         let live = self.collector.snapshot();
-        self.tray_tick(ctx, &live);
+        self.tray_tick(ctx);
         if live.proc_seq != self.hist_proc_seq {
             self.hist_proc_seq = live.proc_seq;
             let classify = processes::app_owner_fn(&live);

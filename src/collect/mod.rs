@@ -555,11 +555,15 @@ impl Collector {
 
 }
 
+/// Called on the collector thread with every snapshot (the tray meter).
+pub type SampleHook = Box<dyn FnMut(&Snapshot) + Send>;
+
 #[derive(Clone)]
 pub struct CollectorHandle {
     latest: Arc<Mutex<Arc<Snapshot>>>,
     ctl: Sender<CollectorCmd>,
     flags: Arc<CollectorFlags>,
+    on_sample: Arc<Mutex<Option<SampleHook>>>,
 }
 
 /// While quiet, full per-process passes run only this often; light ticks fill the gaps.
@@ -570,7 +574,8 @@ impl CollectorHandle {
         let latest = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
         let flags = Arc::new(CollectorFlags::default());
         let (tx, rx): (Sender<CollectorCmd>, Receiver<CollectorCmd>) = channel();
-        let (l2, f2) = (latest.clone(), flags.clone());
+        let on_sample: Arc<Mutex<Option<SampleHook>>> = Arc::default();
+        let (l2, f2, h2) = (latest.clone(), flags.clone(), on_sample.clone());
         std::thread::Builder::new()
             .name("linuxtm-collector".into())
             .spawn(move || {
@@ -592,7 +597,11 @@ impl CollectorHandle {
                     } else {
                         c.sample_light()
                     };
-                    *l2.lock().unwrap() = Arc::new(s);
+                    let s = Arc::new(s);
+                    *l2.lock().unwrap() = s.clone();
+                    if let Some(hook) = h2.lock().ok().as_mut().and_then(|g| g.as_mut()) {
+                        hook(&s);
+                    }
                     if wants_repaint(quiet, full) {
                         // A zero delay makes egui paint twice per request; any non-zero delay paints once.
                         ctx.request_repaint_after(Duration::from_millis(1));
@@ -615,14 +624,14 @@ impl CollectorHandle {
                 }
             })
             .expect("spawn collector");
-        CollectorHandle { latest, ctl: tx, flags }
+        CollectorHandle { latest, ctl: tx, flags, on_sample }
     }
 
     /// A handle with no collector thread, and the receiving end of its commands.
     #[cfg(test)]
     pub fn test_handle() -> (CollectorHandle, Receiver<CollectorCmd>) {
         let (tx, rx) = channel();
-        (CollectorHandle { latest: Default::default(), ctl: tx, flags: Default::default() }, rx)
+        (CollectorHandle { latest: Default::default(), ctl: tx, flags: Default::default(), on_sample: Default::default() }, rx)
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
@@ -642,6 +651,12 @@ impl CollectorHandle {
         self.flags.static_page.store(static_page, Ordering::Relaxed);
         if was && !self.flags.quiet() {
             self.refresh_now();
+        }
+    }
+    /// Run `hook` after every sample, light or full, on the collector thread.
+    pub fn set_on_sample(&self, hook: Option<SampleHook>) {
+        if let Ok(mut g) = self.on_sample.lock() {
+            *g = hook;
         }
     }
     pub fn set_want_cycles(&self, on: bool) {
@@ -704,6 +719,22 @@ mod tests {
         assert!(wants_repaint(false, false));
         assert!(wants_repaint(true, true));
         assert!(!wants_repaint(true, false));
+    }
+
+    #[test]
+    fn on_sample_hook_runs_each_tick() {
+        use std::sync::atomic::AtomicUsize;
+        let h = CollectorHandle::spawn(egui::Context::default(), UpdateSpeed::Normal);
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = n.clone();
+        h.set_on_sample(Some(Box::new(move |_: &Snapshot| {
+            n2.fetch_add(1, Ordering::Relaxed);
+        })));
+        let t = Instant::now();
+        while n.load(Ordering::Relaxed) < 2 && t.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(n.load(Ordering::Relaxed) >= 2);
     }
 
     #[test]
