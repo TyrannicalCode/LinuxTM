@@ -617,22 +617,19 @@ impl CollectorHandle {
     }
     /// Tell the collector whether the window is visible. Becoming visible refreshes at once,
     /// so the process list is not up to 5 s old.
-    #[allow(dead_code)] // wired to the UI in the next commit
     pub fn set_hidden(&self, hidden: bool) {
         if self.flags.hidden.swap(hidden, Ordering::Relaxed) && !hidden {
             self.refresh_now();
         }
     }
-    #[allow(dead_code)] // wired to the UI in the next commit
     pub fn set_want_cycles(&self, on: bool) {
         self.flags.want_cycles.store(on, Ordering::Relaxed);
     }
     /// Ask once for the OpenGL/Vulkan versions (read on the next slow-loop round).
-    #[allow(dead_code)] // wired to the UI in the next commit
     pub fn want_gpu_versions(&self) {
         self.flags.want_gpu_versions.store(true, Ordering::Relaxed);
     }
-    #[allow(dead_code)] // wired to the UI in the next commit
+    #[cfg(test)]
     pub fn flags(&self) -> &CollectorFlags {
         &self.flags
     }
