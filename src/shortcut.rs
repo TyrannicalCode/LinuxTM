@@ -1,7 +1,7 @@
 //! Opens LinuxTM with Ctrl+Shift+Esc, through the desktop's own keyboard shortcut settings.
 //!
-//! Cinnamon, GNOME, Budgie and MATE keep custom shortcuts in gsettings, Xfce in xfconf. Other desktops
-//! are left to their settings program.
+//! Cinnamon, GNOME, Budgie and MATE keep custom shortcuts in gsettings, Xfce in xfconf. KDE's
+//! shortcut service is asked over D-Bus. Other desktops are left to their settings program.
 
 use crate::util::{own_command, run_capture, which};
 
@@ -180,20 +180,98 @@ impl Desktop {
     }
 }
 
+/// KDE Plasma 5 and 6. Its shortcut service starts apps by their .desktop file.
+mod kde {
+    use super::{run, strings, State};
+    use crate::util::{run_capture, which};
+
+    const APP: &str = "linuxtm.desktop";
+    /// Ctrl+Shift+Esc as a Qt key sequence.
+    const KEYS: &str = "([117440512, 0, 0, 0],)";
+
+    fn args<'a>(method: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
+        [&["call", "--session", "--dest", "org.kde.kglobalaccel", "--object-path", "/kglobalaccel", "--method", method], rest].concat()
+    }
+
+    /// Whether this is KDE, and it can find LinuxTM's .desktop file.
+    pub fn is_current() -> bool {
+        let kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|d| d.eq_ignore_ascii_case("kde")));
+        kde && which("gdbus").is_some() && crate::apps::application_dirs().iter().any(|d| d.join(APP).is_file())
+    }
+
+    /// The shortcut that has the keys: its component, its name, and both as shown to people.
+    fn holder() -> Option<Vec<String>> {
+        let out = run_capture("gdbus", &args("org.kde.KGlobalAccel.actionList", &[KEYS]))?;
+        Some(strings(&out)).filter(|v| v.len() == 4)
+    }
+
+    /// Give the shortcut `id` these keys and no others.
+    fn set_keys(id: &[String], keys: &str) -> Result<(), String> {
+        run("gdbus", &args("org.kde.KGlobalAccel.setForeignShortcutKeys", &[&super::array(id), keys]))
+    }
+
+    pub fn state() -> State {
+        match holder() {
+            None => State::Free,
+            Some(h) if h[0] == APP => State::Ours,
+            // An app or a command the user has set up.
+            Some(h) if h[0].ends_with(".desktop") => State::Custom(h[2].clone()),
+            Some(h) => State::Desktop(h[3].clone()),
+        }
+    }
+
+    pub fn turn_on() -> Result<(), String> {
+        if let Some(old) = holder() {
+            // Its other keys stay.
+            let keys = run_capture("gdbus", &args("org.kde.KGlobalAccel.shortcutKeys", &[&super::array(&old)])).ok_or("KDE's shortcut service did not answer.")?;
+            set_keys(&old, &without_ours(&keys))?;
+        }
+        let id = [APP, "_launch", "LinuxTM", "LinuxTM"].map(String::from);
+        // An empty action, taken away at once, makes the service read the .desktop file, which has the real
+        // one. KDE's settings do the same. Registering "_launch" itself would replace it by one that does nothing.
+        let empty = [APP, "", "LinuxTM", ""].map(String::from);
+        run("gdbus", &args("org.kde.KGlobalAccel.doRegister", &[&super::array(&empty)]))?;
+        run("gdbus", &args("org.kde.KGlobalAccel.unregister", &[APP, ""]))?;
+        set_keys(&id, &format!("[{KEYS}]"))
+    }
+
+    pub fn turn_off() -> Result<(), String> {
+        holder().filter(|h| h[0] == APP).map_or(Ok(()), |h| set_keys(&h, "@a(ai) []"))
+    }
+
+    /// The key sequences in an answer like `([([117440512, 0, 0, 0],), ([16777249, 0, 0, 0],)],)`, but not ours.
+    pub fn without_ours(answer: &str) -> String {
+        let rest: Vec<String> = answer
+            .split(['[', ']'])
+            .map(str::trim)
+            .filter(|s| s.starts_with(|c: char| c.is_ascii_digit() || c == '-') && !s.starts_with("117440512, 0"))
+            .map(|s| format!("([{s}],)"))
+            .collect();
+        format!("@a(ai) [{}]", rest.join(", "))
+    }
+}
+
 /// Who has Ctrl+Shift+Esc now. Runs a few programs, so not for the UI thread.
 pub fn state() -> State {
+    if kde::is_current() {
+        return kde::state();
+    }
     Desktop::current().map_or(State::Unsupported, Desktop::state)
 }
 
 /// Give Ctrl+Shift+Esc to LinuxTM, or take it away again.
 pub fn set(on: bool) -> Result<String, String> {
-    let d = Desktop::current().ok_or("This desktop's shortcuts can't be changed from here.")?;
-    if on {
-        d.turn_on(&own_command().ok_or("LinuxTM's program file was not found.")?)?;
+    if kde::is_current() {
+        if on { kde::turn_on() } else { kde::turn_off() }?;
     } else {
-        d.turn_off()?;
+        let d = Desktop::current().ok_or("This desktop's shortcuts can't be changed from here.")?;
+        if on {
+            d.turn_on(&own_command().ok_or("LinuxTM's program file was not found.")?)?;
+        } else {
+            d.turn_off()?;
+        }
     }
-    if (d.state() == State::Ours) != on {
+    if (state() == State::Ours) != on {
         return Err("The desktop did not keep the new shortcut.".into());
     }
     Ok(if on { "Ctrl+Shift+Esc opens LinuxTM" } else { "Shortcut removed" }.into())
@@ -299,6 +377,13 @@ mod tests {
             assert!(opens_linuxtm(c), "{c}");
         }
         assert!(!opens_linuxtm("xfce4-taskmanager") && !opens_linuxtm(""));
+    }
+
+    #[test]
+    fn kde_keeps_the_other_keys() {
+        assert_eq!(kde::without_ours("([([117440512, 0, 0, 0],), ([16777249, 0, 0, 0],)],)"), "@a(ai) [([16777249, 0, 0, 0],)]");
+        assert_eq!(kde::without_ours("([([117440512, 0, 0, 0],)],)"), "@a(ai) []");
+        assert_eq!(kde::without_ours("(@a(ai) [],)"), "@a(ai) []");
     }
 
     #[test]

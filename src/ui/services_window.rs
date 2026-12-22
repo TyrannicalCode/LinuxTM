@@ -150,7 +150,7 @@ impl ServicesWindow {
             let running = matches!(status(info), ServiceStatus::Running | ServiceStatus::Starting);
             let mut act = |ui: &mut egui::Ui, label: &str, verb: ServiceVerb, on: bool| {
                 if ui.add_enabled(on, egui::Button::new(label)).clicked() {
-                    out.actions.push(Action::Service { unit: id.0.clone(), verb, user: id.1 });
+                    services::request(&id.0, verb, id.1, out);
                 }
             };
             ui.horizontal(|ui| {

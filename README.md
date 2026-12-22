@@ -163,8 +163,8 @@ Then open **LinuxTM** from your app menu, or run `linuxtm`.
 ## Usage
 
 **Open it with Ctrl+Shift+Esc:** press **Settings → Keyboard shortcuts → Open LinuxTM with
-Ctrl+Shift+Esc**. This works on Cinnamon, GNOME, Budgie, MATE and Xfce. On other desktops, add a custom
-shortcut for the command `linuxtm` in the keyboard settings. If LinuxTM is already open, the shortcut
+Ctrl+Shift+Esc**. This works on Cinnamon, KDE Plasma, GNOME, Budgie, MATE and Xfce. On other
+desktops, and with the AppImage on KDE, add a custom shortcut for LinuxTM in the keyboard settings. If LinuxTM is already open, the shortcut
 brings its window to the front.
 
 | Key | Action |

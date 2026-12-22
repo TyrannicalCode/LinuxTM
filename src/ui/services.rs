@@ -1,6 +1,7 @@
 //! Services page (systemd units).
 
 use super::table::{self, col, ColumnDef, SortState};
+use super::dialogs::Dialog;
 use super::{theme, Loader, PageOut};
 use crate::actions::{Action, ServiceVerb};
 use crate::collect::Snapshot;
@@ -105,10 +106,26 @@ fn unit_pids(snap: &Snapshot, user: bool) -> HashMap<String, i32> {
     m
 }
 
+/// Do `verb`, but ask first when it would keep the service from starting at the next boot.
+pub fn request(unit: &str, verb: ServiceVerb, user: bool, out: &mut PageOut) {
+    let action = Action::Service { unit: unit.into(), verb, user };
+    if verb != ServiceVerb::Disable {
+        out.actions.push(action);
+        return;
+    }
+    let name = unit.trim_end_matches(".service");
+    out.dialogs.push(Dialog::Confirm {
+        title: format!("Do you want to disable {name} at boot?"),
+        body: "It will no longer start by itself, and what depends on it may stop working after the next restart. If it is running now, it keeps running.".into(),
+        yes: "Disable at boot".into(),
+        action,
+    });
+}
+
 fn menu(ui: &mut egui::Ui, s: &Service, user: bool, in_window: bool, out: &mut PageOut) {
     let mut act = |ui: &mut egui::Ui, label: &str, verb: ServiceVerb, enabled: bool| {
         if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-            out.actions.push(Action::Service { unit: s.unit.clone(), verb, user });
+            request(&s.unit, verb, user, out);
             ui.close();
         }
     };
