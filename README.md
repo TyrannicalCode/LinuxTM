@@ -215,12 +215,12 @@ through `pkexec`.
 
 | Page | What you get | Where the data comes from |
 |---|---|---|
-| **Processes** | Apps / Background / System groups, apps expand to their child processes and window titles; CPU, Memory, Disk, Network, GPU, Power usage and Power usage trend with heat shading; header totals; End task, End process tree, Efficiency mode, Suspend/Resume, Switch to, Go to details, Open file location, Search online, Create dump file, Properties | `/proc`, X11 `_NET_CLIENT_LIST` + `_NET_WM_PID`, `.desktop` entries |
+| **Processes** | Apps / Background / System groups, apps expand to their child processes and window titles; CPU, Memory, Disk, Network, GPU, Power usage and Power usage trend with heat shading; optional NPU, NPU engine and Isolation columns; header totals; End task, End process tree, Efficiency mode, Suspend/Resume, Switch to, Go to details, Open file location, Search online, Create dump file, Properties | `/proc`, X11 `_NET_CLIENT_LIST` + `_NET_WM_PID`, `.desktop` entries |
 | **Performance** | CPU (overall, NUMA nodes or per logical processor, kernel time shading), Memory (composition bar, committed, cached, swap, speed, slots used, form factor, hardware reserved), each Disk (active time, transfer rate, response time, capacity, system disk, swap), each network adapter (send/receive, IPv4/IPv6, link speed, SSID, signal strength, DNS name), each GPU (four engine graphs with pickers, dedicated and shared memory, temperature, driver version and date, OpenGL and Vulkan versions), NPUs; graph summary window; Copy (Ctrl+C) | `/proc/stat`, `/proc/meminfo`, `/proc/diskstats`, `/proc/net/dev`, `/sys`, SMBIOS (via the helper), NetworkManager, NVML (or `nvidia-smi`), amdgpu sysfs, DRM fdinfo, `/sys/class/accel` |
 | **App history** | CPU time, network, metered and non-metered network, downloads, uploads, notifications, disk I/O and launches per app since a date; optionally every process; Delete usage history | Recorded by the window while open and by the background recorder while closed, saved in `~/.local/share/linuxtm/app_history.json` |
 | **Startup apps** | Name, publisher (owning package), status, measured startup impact, CPU and disk I/O at startup, running now, disabled time, source, command; Enable/Disable; last firmware (BIOS) time | XDG autostart folders, `systemctl --user`, `systemd-analyze`, the background recorder |
-| **Users** | One row per signed-in user with client name, CPU/memory/disk/network/GPU totals and GPU engine, expandable to their processes; Connect, Disconnect (lock), Sign out, Send message, Manage user accounts; full account names | `loginctl`, `/etc/passwd`, `/proc` |
-| **Details** | Every process with 30+ selectable columns (PID, status, user, CPU, private working set, architecture, description, CPU time, threads, handles, base priority, commit size, page faults, I/O counters, network rate and bytes, cgroup, systemd unit, start time, elevated, publisher, package name, GPU engine and memory, and more); Set priority, Set affinity, Analyze wait chain, Suspend, Kill, Go to service(s) | `/proc` |
+| **Users** | One row per signed-in user with client name, CPU/memory/disk/network/GPU/NPU totals and engines, expandable to their processes; Connect, Disconnect (lock), Sign out, Send message, Manage user accounts; full account names | `loginctl`, `/etc/passwd`, `/proc` |
+| **Details** | Every process with 30+ selectable columns (PID, status, user, CPU, private working set, architecture, description, CPU time, threads, handles, base priority, commit size, page faults, I/O counters, network rate and bytes, cgroup, systemd unit, start time, elevated, publisher, package name, isolation, GPU and NPU engine and memory, and more); Set priority, Set affinity, Analyze wait chain, Suspend, Kill, Go to service(s) | `/proc` |
 | **Services** | System or per-user systemd services: name, PID, description, status, startup type; Start, Stop, Restart, Enable, Disable, open status in a terminal, Go to details | `systemctl` (polkit asks for your password when needed) |
 | **Settings** | Theme (system/light/dark), default start page, update speed (High 0.5 s, Normal 1 s, Low 4 s, Paused), always on top, minimize on use, compact mode, tray icon, hide when minimized, confirm before ending, ask before Efficiency mode, full account names, history for all processes | `~/.config/linuxtm/settings.json` |
 </details>
@@ -248,7 +248,13 @@ through `pkexec`.
   not followed.
 - **Quiet redraws:** LinuxTM redraws only when something on screen changes: static pages, and
   windows that are covered, minimized or on another workspace, update every 5 s.
-- **NPU** usage is shown for Intel NPUs (`intel_vpu`); other NPUs are listed without a graph.
+- **NPU** graphs work for Intel NPUs (`intel_vpu`); other NPUs are listed without a graph. NPU use per
+  process works the other way round: AMD's driver (`amdxdna`) reports time and memory, Intel's only
+  memory, and only on new kernels, so NPU % shows "—" there. On a PC without an NPU these columns are
+  greyed out. They were tested with simulated driver output, not on a real NPU.
+- **Isolation** shows Flatpak, Snap, Container, or Sandbox for a process that shut itself in (its own
+  PID namespace, or its own user namespace with a system call filter). It does not show AppArmor or
+  systemd restrictions of ordinary programs.
 - **Cycle** (Details) is each process's share of scheduler run time, since Linux has no per-process
   cycle counter without `perf`.
 - **Send message** to another user needs an administrator password, **Browse…** in Run new task

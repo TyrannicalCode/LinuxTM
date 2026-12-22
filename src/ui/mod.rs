@@ -825,6 +825,23 @@ pub fn gpu_engine_text<'a>(snap: &crate::collect::Snapshot, procs: impl Iterator
     Some(format!("GPU {idx} - {label}"))
 }
 
+/// NPU % of several processes together; None when none of them has a known value.
+pub fn npu_sum<'a>(procs: impl Iterator<Item = &'a crate::collect::process::ProcessInfo>) -> Option<f32> {
+    procs.filter_map(|p| p.npu_pct).reduce(|a, b| a + b).map(|v| v.min(100.0))
+}
+
+/// NPU % of the whole PC: the busiest NPU that reports it, or else the sum over the processes.
+pub fn npu_total(snap: &crate::collect::Snapshot) -> Option<f32> {
+    snap.npus.iter().filter_map(|n| n.util.as_ref()).map(|u| u.last()).reduce(f32::max).or_else(|| npu_sum(snap.processes.iter()))
+}
+
+/// "NPU 0 - Compute" for the busiest NPU user among `procs`; "NPU 0" when the driver gives no engine time.
+pub fn npu_engine_text<'a>(snap: &crate::collect::Snapshot, procs: impl Iterator<Item = &'a crate::collect::process::ProcessInfo>) -> Option<String> {
+    let (_, n) = procs.filter_map(|p| Some((p.npu_pct.unwrap_or(-1.0), p.sample.npu.as_ref()?))).reduce(|a, b| if b.0 > a.0 { b } else { a })?;
+    let idx = n.pdev.as_deref().and_then(|d| snap.npus.iter().position(|x| x.pci_slot.eq_ignore_ascii_case(d))).unwrap_or(0);
+    Some(format!("NPU {idx}{}", if n.busy_ns.is_some() { " - Compute" } else { "" }))
+}
+
 /// Publisher (package maintainer or vendor) of a process's executable.
 pub fn publisher_of(p: &crate::collect::process::ProcessInfo) -> Option<String> {
     crate::packages::for_process(p.sample.info.exe.as_deref(), p.sample.info.cgroup_unit.as_deref()).and_then(|i| i.publisher)

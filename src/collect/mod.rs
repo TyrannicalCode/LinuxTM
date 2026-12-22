@@ -531,7 +531,7 @@ impl Collector {
             .unwrap_or_default();
         // Processes
         if full {
-            let opts = process::SampleOpts { cycles: self.flags.want_cycles.load(Ordering::Relaxed), drm: !self.flags.quiet() && !self.gpu_devs.is_empty(), only_uid: None };
+            let opts = process::SampleOpts { cycles: self.flags.want_cycles.load(Ordering::Relaxed), drm: !self.flags.quiet() && !(self.gpu_devs.is_empty() && self.npus.is_empty()), only_uid: None };
             let mut samples = self.procs.sample_all(Path::new("/proc"), opts);
             let net_helper = add_net(&mut samples);
             let mut processes = self.procs.update(samples, now, self.cpu.per_core.len().max(1));

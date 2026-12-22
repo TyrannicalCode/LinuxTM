@@ -27,6 +27,9 @@ pub const COLUMNS: &[ColumnDef] = &[
     col("network", "Network", 80.0, true),
     col("gpu", "GPU", 60.0, true),
     col("gpuengine", "GPU engine", 110.0, false),
+    col("npu", "NPU", 60.0, true).needs_npu(),
+    col("npuengine", "NPU engine", 110.0, false).needs_npu(),
+    col("isolation", "Isolation", 80.0, false),
     col("power", "Power usage", 100.0, false).desc(),
     col("powertrend", "Power usage trend", 120.0, false).desc(),
 ];
@@ -54,6 +57,7 @@ pub struct Row {
     pub disk_pct: f32,
     pub net: Option<f64>,
     pub gpu: Option<f32>,
+    pub npu: Option<f32>,
     pub status: String,
     pub proc_kind: ProcKind,
     pub has_window: bool,
@@ -160,6 +164,15 @@ fn cmp_rows(a: &Row, b: &Row, st: &State, snap: &Snapshot) -> std::cmp::Ordering
             let f = |r: &Row| super::gpu_engine_text(snap, r.pids.iter().filter_map(|p| snap.proc(*p))).unwrap_or_default();
             f(a).cmp(&f(b))
         }
+        "npu" => a.npu.unwrap_or(-1.0).partial_cmp(&b.npu.unwrap_or(-1.0)).unwrap_or(Ordering::Equal),
+        "npuengine" => {
+            let f = |r: &Row| super::npu_engine_text(snap, r.pids.iter().filter_map(|p| snap.proc(*p))).unwrap_or_default();
+            f(a).cmp(&f(b))
+        }
+        "isolation" => {
+            let f = |r: &Row| r.pid.and_then(|p| snap.proc(p)).and_then(|p| p.sample.isolation).unwrap_or_default();
+            f(a).cmp(f(b))
+        }
         "procname" | "cmdline" => {
             let n = |r: &Row| r.pid.and_then(|p| snap.proc(p)).map(|p| p.sample.info.name.to_lowercase()).unwrap_or_default();
             n(a).cmp(&n(b))
@@ -208,6 +221,7 @@ pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> 
             disk_pct: busiest(ps.iter().map(|p| &p.disk_use)),
             net: ps.iter().filter_map(|p| p.net_bps()).reduce(|a, b| a + b),
             gpu: (!gpus.is_empty()).then(|| gpus.iter().sum::<f32>().min(100.0)),
+            npu: super::npu_sum(ps.iter().copied()),
             status: status_of(&ps),
             proc_kind: kind,
             has_window,
@@ -235,6 +249,7 @@ pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> 
                 disk_pct: 0.0,
                 net: None,
                 gpu: None,
+                npu: None,
                 status: String::new(),
                 proc_kind: k,
                 has_window: false,
@@ -269,6 +284,7 @@ pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> 
                         disk_pct: p.disk_pct(),
                         net: p.net_bps(),
                         gpu: p.gpu_pct,
+                        npu: p.npu_pct,
                         status: status_of(&[p]),
                         proc_kind: r.proc_kind,
                         has_window: snap.windows.contains_key(&p.pid()),
@@ -442,6 +458,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
             },
         ),
         ("gpu", if snap.gpus.is_empty() { "—".into() } else { format!("{:.0}%", snap.gpus.iter().map(|g| g.util.last()).fold(0.0, f32::max)) }),
+        ("npu", super::npu_total(snap).map_or("—".into(), |v| format!("{v:.0}%"))),
     ]
     .into_iter()
     .collect();
@@ -624,6 +641,15 @@ fn cell(ui: &mut egui::Ui, c: &ColumnDef, r: &Row, snap: &Snapshot, usage: &supe
             }
             None => table::cell_text(ui, true, RichText::new("—").color(super::muted(ui))),
         },
+        "npu" => match r.npu {
+            Some(n) => {
+                table::heat_bg(ui, n / 100.0);
+                table::cell_text(ui, true, format!("{n:.0}%"));
+            }
+            None => table::cell_text(ui, true, RichText::new("—").color(super::muted(ui))),
+        },
+        "npuengine" => table::cell_text(ui, false, super::npu_engine_text(snap, r.pids.iter().filter_map(|pid| snap.proc(*pid))).unwrap_or_default()),
+        "isolation" => table::cell_text(ui, false, p.and_then(|p| p.sample.isolation).unwrap_or_default()),
         "power" => {
             let g = r.gpu.unwrap_or(0.0);
             table::heat_bg(ui, power_heat(r.cpu, g));
@@ -690,6 +716,8 @@ mod tests {
                 mem: Default::default(),
                 io: None,
                 gpu: None,
+                npu: None,
+                isolation: None,
                 run_ns: None,
                 page_faults: 0,
                 net: None,
@@ -703,6 +731,7 @@ mod tests {
             gpu_pdev: None,
             gpu_dedicated: None,
             gpu_shared: None,
+            npu_pct: None,
             cycle_pct: None,
             ws_delta: 0,
             pf_delta: 0,

@@ -154,6 +154,10 @@ pub struct PidStatus {
     pub cpus_allowed_list: String,
     /// x86 shadow stack: Some(true) active, Some(false) supported but off, None unknown.
     pub shstk: Option<bool>,
+    /// Runs in a PID namespace below ours: it cannot see the other processes.
+    pub own_pid_ns: bool,
+    /// Has a seccomp filter on its system calls.
+    pub seccomp_filter: bool,
 }
 
 impl PidStatus {
@@ -191,6 +195,8 @@ pub fn parse_pid_status(s: &str) -> PidStatus {
             "Threads" => o.threads = v.parse().unwrap_or(0),
             "voluntary_ctxt_switches" => o.voluntary_ctxt = v.parse().unwrap_or(0),
             "Cpus_allowed_list" => o.cpus_allowed_list = v.to_string(),
+            "NSpid" => o.own_pid_ns = v.split_whitespace().count() > 1,
+            "Seccomp" => o.seccomp_filter = v == "2",
             "x86_Thread_features" => o.shstk = Some(v.split_whitespace().any(|f| f == "shstk")),
             _ => {}
         }
@@ -248,6 +254,30 @@ pub fn session_of_cgroup(path: &str) -> Option<&str> {
 /// The user whose systemd manager runs a process: ".../user@1000.service/app.slice/..." -> 1000.
 pub fn user_manager_of_cgroup(path: &str) -> Option<u32> {
     path.split('/').find_map(|seg| seg.strip_prefix("user@")?.strip_suffix(".service")?.parse().ok())
+}
+
+/// The app package or container a cgroup path belongs to: "Flatpak", "Snap" or "Container".
+pub fn isolation_of_cgroup(path: &str) -> Option<&'static str> {
+    path.split('/').find_map(|seg| {
+        let is = |prefixes: &[&str]| prefixes.iter().any(|p| seg.starts_with(p));
+        if is(&["app-flatpak-"]) {
+            Some("Flatpak")
+        } else if is(&["snap."]) {
+            Some("Snap")
+        } else if is(&["libpod-conmon-", "crio-conmon-"]) {
+            None // the monitor outside the container
+        } else if is(&["docker-", "libpod-", "cri-containerd-", "crio-", "lxc.payload."]) && !seg.ends_with(".slice") && !seg.ends_with(".service") {
+            Some("Container")
+        } else {
+            None
+        }
+    })
+}
+
+/// An AppArmor label from /proc/PID/attr/current that is enforced: "snap.firefox.firefox (enforce)".
+/// Snaps with classic confinement or in developer mode only have "(complain)" or "unconfined".
+pub fn apparmor_enforced(label: &str) -> bool {
+    label.trim_end_matches(['\0', '\n']).ends_with("(enforce)")
 }
 
 /// The full cgroup path (v2 line).
@@ -507,9 +537,113 @@ pub fn parse_drm_fdinfo(s: &str) -> Option<DrmFdInfo> {
     any.then_some(o)
 }
 
+/// One NPU client from /proc/<pid>/fdinfo/<fd>. None fields: the driver does not report them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NpuFdInfo {
+    pub client_id: Option<String>,
+    pub pdev: Option<String>,
+    /// Busy time over all engines, in ns.
+    pub busy_ns: Option<u64>,
+    /// Bytes in memory on the device.
+    pub dedicated: Option<u64>,
+    /// Bytes of system memory used for the NPU. NPUs built into a processor use only this.
+    pub shared: Option<u64>,
+}
+
+/// amdxdna gives busy time and `drm-total-memory`; intel_vpu only memory, and newer kernels also how much
+/// of it is resident, which then counts. None when the fd is not an accelerator client.
+pub fn parse_npu_fdinfo(s: &str) -> Option<NpuFdInfo> {
+    let mut o = NpuFdInfo::default();
+    // (region, total, resident)
+    let mut regions: Vec<(&str, u64, Option<u64>)> = Vec::new();
+    for l in s.lines() {
+        let Some((k, v)) = l.split_once(':') else { continue };
+        let v = v.trim();
+        if k == "drm-client-id" {
+            o.client_id = Some(v.to_string());
+        } else if k == "drm-pdev" {
+            o.pdev = Some(v.to_lowercase());
+        } else if let Some(e) = k.strip_prefix("drm-engine-") {
+            if !e.starts_with("capacity") {
+                o.busy_ns = Some(o.busy_ns.unwrap_or(0) + v.trim_end_matches("ns").trim().parse().unwrap_or(0));
+            }
+        } else if let Some((region, resident)) = k.strip_prefix("drm-total-").map(|r| (r, false)).or(k.strip_prefix("drm-resident-").map(|r| (r, true))) {
+            let i = regions.iter().position(|r| r.0 == region).unwrap_or_else(|| {
+                regions.push((region, 0, None));
+                regions.len() - 1
+            });
+            if resident {
+                regions[i].2 = Some(drm_bytes(v));
+            } else {
+                regions[i].1 = drm_bytes(v);
+            }
+        }
+    }
+    if !regions.is_empty() {
+        let sum = |local: bool| {
+            let is_local = |r: &str| r.starts_with("vram") || r.starts_with("local");
+            regions.iter().filter(|r| is_local(r.0) == local).map(|r| r.2.unwrap_or(r.1)).sum()
+        };
+        (o.dedicated, o.shared) = (Some(sum(true)), Some(sum(false)));
+    }
+    o.client_id.is_some().then_some(o)
+}
+
 /// First field of /proc/<pid>/schedstat: time spent running, in ns.
 pub fn parse_schedstat(s: &str) -> Option<u64> {
     s.split_whitespace().next()?.parse().ok()
+}
+
+#[cfg(test)]
+mod npu_tests {
+    use super::*;
+    #[test]
+    fn amdxdna_fdinfo() {
+        let s = "pos:\t0\ndrm-driver:\tamdxdna_accel_driver\ndrm-client-id:\t128\ndrm-pdev:\t0000:C5:00.1\namdxdna_accel_driver-heap-alloc:\t60 KiB\ndrm-engine-npu:\t2656446 ns\ndrm-total-memory:\t4 MiB\ndrm-shared-memory:\t0\n";
+        let n = parse_npu_fdinfo(s).unwrap();
+        assert_eq!((n.client_id.as_deref(), n.pdev.as_deref()), (Some("128"), Some("0000:c5:00.1")));
+        assert_eq!(n.busy_ns, Some(2656446));
+        assert_eq!((n.dedicated, n.shared), (Some(0), Some(4 << 20)), "system memory counts as shared, like on the GPU");
+    }
+    #[test]
+    fn intel_vpu_fdinfo_has_memory_only() {
+        let n = parse_npu_fdinfo("drm-driver:\tintel_vpu\ndrm-client-id:\t3\ndrm-total-memory:\t8 MiB\ndrm-resident-memory:\t2 MiB\n").unwrap();
+        assert_eq!((n.busy_ns, n.shared), (None, Some(2 << 20)));
+        let old = parse_npu_fdinfo("drm-client-id:\t3\n").unwrap();
+        assert_eq!((old.dedicated, old.shared), (None, None), "unknown is not zero");
+        assert_eq!(parse_npu_fdinfo("pos:\t0\nflags:\t02\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+    #[test]
+    fn cgroups() {
+        let app = "/user.slice/user-1000.slice/user@1000.service/app.slice";
+        let f = |tail: &str| isolation_of_cgroup(&format!("{app}/{tail}"));
+        assert_eq!(f("app-flatpak-org.gnome.Calculator-4242.scope"), Some("Flatpak"));
+        assert_eq!(f("snap.firefox.firefox-ab12.scope"), Some("Snap"));
+        assert_eq!(f("app-gnome-firefox-77.scope"), None);
+        assert_eq!(isolation_of_cgroup("/system.slice/docker-0123abcd.scope"), Some("Container"));
+        assert_eq!(isolation_of_cgroup("/machine.slice/libpod-0123abcd.scope/container"), Some("Container"));
+        assert_eq!(isolation_of_cgroup("/machine.slice/libpod-conmon-0123abcd.scope"), None);
+        assert_eq!(isolation_of_cgroup("/system.slice/docker.service"), None);
+        assert_eq!(isolation_of_cgroup("/system.slice/snapd.service"), None);
+    }
+    #[test]
+    fn apparmor_labels() {
+        assert!(apparmor_enforced("snap.firefox.firefox (enforce)\n"));
+        assert!(!apparmor_enforced("snap.code.code (complain)\n"));
+        assert!(!apparmor_enforced("unconfined\n"));
+    }
+    #[test]
+    fn status_flags() {
+        let s = parse_pid_status("NSpid:\t4242\t7\nSeccomp:\t2\nSeccomp_filters:\t1\n");
+        assert!(s.own_pid_ns && s.seccomp_filter);
+        let s = parse_pid_status("NSpid:\t4242\nSeccomp:\t0\n");
+        assert!(!s.own_pid_ns && !s.seccomp_filter);
+    }
 }
 
 #[cfg(test)]

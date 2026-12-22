@@ -25,6 +25,8 @@ const COLUMNS: &[ColumnDef] = &[
     col("network", "Network", 80.0, true),
     col("gpu", "GPU", 55.0, true),
     col("gpuengine", "GPU engine", 100.0, false),
+    col("npu", "NPU", 55.0, true).needs_npu(),
+    col("npuengine", "NPU engine", 100.0, false).needs_npu(),
 ];
 
 pub struct State {
@@ -67,6 +69,7 @@ fn user_key(id: &str, u: &crate::users::UserRow) -> (f64, String) {
         "diskpct" => (u.disk_pct as f64, String::new()),
         "network" => (u.net_bps.unwrap_or(-1.0), String::new()),
         "gpu" => (u.gpu_pct.map(|g| g as f64).unwrap_or(-1.0), String::new()),
+        "npu" => (u.npu_pct.map(|n| n as f64).unwrap_or(-1.0), String::new()),
         "client" => (0.0, u.sessions.iter().find_map(|s| s.remote_host.clone()).unwrap_or_default()),
         _ => (0.0, u.name.to_lowercase()),
     }
@@ -83,6 +86,8 @@ fn proc_key(id: &str, p: &crate::collect::process::ProcessInfo, snap: &Snapshot)
         "network" => (p.net_bps().unwrap_or(-1.0), String::new()),
         "gpu" => (p.gpu_pct.map(|g| g as f64).unwrap_or(-1.0), String::new()),
         "gpuengine" => (0.0, super::gpu_engine_text(snap, std::iter::once(p)).unwrap_or_default()),
+        "npu" => (p.npu_pct.map(|n| n as f64).unwrap_or(-1.0), String::new()),
+        "npuengine" => (0.0, super::npu_engine_text(snap, std::iter::once(p)).unwrap_or_default()),
         _ => (0.0, snap.name_of(p.pid()).to_lowercase()),
     }
 }
@@ -207,6 +212,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
             "disk" => Some(format!("{:.0}%", snap.disks.iter().map(|d| d.active.last()).fold(0.0, f32::max))),
             "network" => net_total.map(util::fmt_mbps),
             "gpu" => (!snap.gpus.is_empty()).then(|| format!("{:.0}%", snap.gpus.iter().map(|g| g.util.last()).fold(0.0, f32::max))),
+            "npu" => super::npu_total(snap).map(|v| format!("{v:.0}%")),
             _ => None,
         }
     };
@@ -257,6 +263,8 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
                             "network" => net_cell(ui, u.net_bps, snap, &usage),
                             "gpu" => table::cell_text(ui, true, u.gpu_pct.map(|g| format!("{g:.0}%")).unwrap_or_else(|| "—".into())),
                             "gpuengine" => table::cell_text(ui, false, super::gpu_engine_text(snap, u.pids.iter().filter_map(|p| snap.proc(*p))).unwrap_or_default()),
+                            "npu" => table::cell_text(ui, true, u.npu_pct.map(|n| format!("{n:.0}%")).unwrap_or_else(|| "—".into())),
+                            "npuengine" => table::cell_text(ui, false, super::npu_engine_text(snap, u.pids.iter().filter_map(|p| snap.proc(*p))).unwrap_or_default()),
                             _ => {}
                         });
                     }
@@ -327,6 +335,8 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
                             "network" => net_cell(ui, p.net_bps(), snap, &usage),
                             "gpu" => table::cell_text(ui, true, p.gpu_pct.map(|g| format!("{g:.0}%")).unwrap_or_else(|| "—".into())),
                             "gpuengine" => table::cell_text(ui, false, super::gpu_engine_text(snap, std::iter::once(p)).unwrap_or_default()),
+                            "npu" => table::cell_text(ui, true, p.npu_pct.map(|n| format!("{n:.0}%")).unwrap_or_else(|| "—".into())),
+                            "npuengine" => table::cell_text(ui, false, super::npu_engine_text(snap, std::iter::once(p)).unwrap_or_default()),
                             _ => {}
                         });
                     }
@@ -366,8 +376,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_column_is_shown_by_default() {
-        let ids: Vec<&str> = COLUMNS.iter().map(|c| c.id).collect();
+    fn every_column_but_the_npu_ones_is_shown_by_default() {
+        let ids: Vec<&str> = COLUMNS.iter().filter(|c| !c.needs_npu).map(|c| c.id).collect();
         assert_eq!(Settings::default().users_columns, ids);
     }
 

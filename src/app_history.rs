@@ -224,7 +224,9 @@ mod tests {
             mem: Default::default(),
             io: None,
             gpu: None,
-                run_ns: None,
+            npu: None,
+            isolation: None,
+            run_ns: None,
             page_faults: 0,
             net: Some((ticks * 2, ticks)),
         };
@@ -243,6 +245,7 @@ mod tests {
                 gpu_pdev: None,
                 gpu_dedicated: None,
                 gpu_shared: None,
+                npu_pct: None,
                 cycle_pct: None,
                 ws_delta: 0,
                 pf_delta: 0,

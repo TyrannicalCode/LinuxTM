@@ -29,6 +29,10 @@ pub const COLUMNS: &[ColumnDef] = &[
     col("gpuengine", "GPU engine", 110.0, false),
     col("gpudedicated", "Dedicated GPU memory", 140.0, true),
     col("gpushared", "Shared GPU memory", 130.0, true),
+    col("npu", "NPU", 60.0, true).needs_npu(),
+    col("npuengine", "NPU engine", 110.0, false).needs_npu(),
+    col("npudedicated", "Dedicated NPU memory", 140.0, true).needs_npu(),
+    col("npushared", "Shared NPU memory", 130.0, true).needs_npu(),
     col("cmdline", "Command line", 300.0, false),
     col("path", "Image path name", 240.0, false),
     col("threads", "Threads", 70.0, true),
@@ -57,6 +61,7 @@ pub const COLUMNS: &[ColumnDef] = &[
     col("start", "Start time", 130.0, false),
     col("elevated", "Elevated", 70.0, false),
     col("powerthrottle", "Power throttling", 110.0, false),
+    col("isolation", "Isolation", 80.0, false),
     col("shstk", "Hardware-enforced stack protection", 220.0, false),
 ];
 
@@ -143,6 +148,11 @@ pub fn value(id: &str, p: &ProcessInfo, snap: &Snapshot) -> (String, f64) {
         "gpuengine" => (super::gpu_engine_text(snap, std::iter::once(p)).unwrap_or_default(), 0.0),
         "gpudedicated" => p.gpu_dedicated.map(bytes).unwrap_or((dash(), -1.0)),
         "gpushared" => p.gpu_shared.map(bytes).unwrap_or((dash(), -1.0)),
+        "npu" => p.npu_pct.map(|n| (format!("{n:.0}"), n as f64)).unwrap_or((dash(), -1.0)),
+        "npuengine" => (super::npu_engine_text(snap, std::iter::once(p)).unwrap_or_default(), 0.0),
+        "npudedicated" => s.npu.as_ref().and_then(|n| n.dedicated).map(bytes).unwrap_or((dash(), -1.0)),
+        "npushared" => s.npu.as_ref().and_then(|n| n.shared).map(bytes).unwrap_or((dash(), -1.0)),
+        "isolation" => (s.isolation.unwrap_or_default().into(), 0.0),
         "powerthrottle" => ((if p.efficiency { "Enabled" } else { "Disabled" }).into(), p.efficiency as u8 as f64),
         "shstk" => (
             match s.mem.shstk {
