@@ -68,11 +68,14 @@ pub const COLUMNS: &[ColumnDef] = &[
 pub struct State {
     pub sort: SortState,
     pub scroll_to_selected: bool,
+    /// The order of the rows as last sorted, as indexes into the snapshot's processes, and the snapshot's
+    /// number and the sorting it is for: a redraw for a mouse move does not sort again.
+    order: Option<(u64, SortState, Vec<usize>)>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { sort: SortState::new("name", false), scroll_to_selected: false }
+        State { sort: SortState::new("name", false), scroll_to_selected: false, order: None }
     }
 }
 
@@ -282,28 +285,50 @@ pub fn process_menu(ui: &mut egui::Ui, p: &ProcessInfo, snap: &Snapshot, setting
     }
 }
 
-pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut Settings, q: &str, selected: &mut Option<i32>, out: &mut PageOut) {
-    let mut rows: Vec<&ProcessInfo> = snap
+/// The processes that match `q`, in the order of `sort`, as indexes into the snapshot's.
+fn sorted(snap: &Snapshot, sort: &SortState, q: &str) -> Vec<usize> {
+    let matches = |p: &ProcessInfo| {
+        q.is_empty()
+            || p.sample.info.name.to_lowercase().contains(q)
+            || p.pid().to_string() == q
+            || p.sample.info.cmdline.join(" ").to_lowercase().contains(q)
+            || snap.user_name(p.sample.uid).to_lowercase() == q
+            || super::publisher_matches(p, q)
+    };
+    let col = COLUMNS.iter().find(|c| c.id == sort.col).unwrap_or(&COLUMNS[0]);
+    // Each sort key is made once, not at every comparison.
+    let mut keys: Vec<(usize, String, f64)> = snap
         .processes
         .iter()
-        .filter(|p| {
-            q.is_empty()
-                || p.sample.info.name.to_lowercase().contains(q)
-                || p.pid().to_string() == q
-                || p.sample.info.cmdline.join(" ").to_lowercase().contains(q)
-                || snap.user_name(p.sample.uid).to_lowercase() == q
-                || super::publisher_matches(p, q)
+        .enumerate()
+        .filter(|(_, p)| matches(p))
+        .map(|(i, p)| {
+            let (text, number) = value(col.id, p, snap);
+            (i, if col.numeric { String::new() } else { text.to_lowercase() }, number)
         })
         .collect();
-    let col_def = COLUMNS.iter().find(|c| c.id == st.sort.col).copied().unwrap_or(COLUMNS[0]);
-    rows.sort_by(|a, b| {
-        let o = if col_def.numeric {
-            value(col_def.id, a, snap).1.partial_cmp(&value(col_def.id, b, snap).1).unwrap_or(std::cmp::Ordering::Equal)
-        } else {
-            value(col_def.id, a, snap).0.to_lowercase().cmp(&value(col_def.id, b, snap).0.to_lowercase())
-        };
-        st.sort.apply(o).then(a.pid().cmp(&b.pid()))
+    keys.sort_by(|a, b| {
+        let o = if col.numeric { a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal) } else { a.1.cmp(&b.1) };
+        sort.apply(o).then_with(|| snap.processes[a.0].pid().cmp(&snap.processes[b.0].pid()))
     });
+    keys.into_iter().map(|k| k.0).collect()
+}
+
+/// The rows to show; sorted again only when the snapshot or the sorting has changed.
+fn rows<'a>(snap: &'a Snapshot, st: &mut State, q: &str) -> Vec<&'a ProcessInfo> {
+    let of = |order: &[usize]| order.iter().map(|&i| &snap.processes[i]).collect();
+    // Packages and publishers are looked up in the background and may arrive without a new snapshot.
+    if !q.is_empty() || st.sort.col == "package" {
+        return of(&sorted(snap, &st.sort, q));
+    }
+    if st.order.as_ref().is_none_or(|o| (o.0, o.1) != (snap.seq, st.sort)) {
+        st.order = Some((snap.seq, st.sort, sorted(snap, &st.sort, q)));
+    }
+    st.order.as_ref().map(|o| of(&o.2)).unwrap_or_default()
+}
+
+pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut Settings, q: &str, selected: &mut Option<i32>, out: &mut PageOut) {
+    let rows = rows(snap, st, q);
     let cols = table::visible(COLUMNS, &settings.details_columns);
     if super::keys_free(ui.ctx()) {
         let (up, down, enter) = ui.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::Enter)));
@@ -381,6 +406,31 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rows_follow_the_snapshot_the_sorting_and_the_search() {
+        use super::*;
+        use crate::collect::process::{ProcessTracker, SampleOpts};
+        let mut t = ProcessTracker::default();
+        let any = t.sample_all(std::path::Path::new("/proc"), SampleOpts::default()).remove(0);
+        let mut s = vec![any.clone(), any.clone(), any];
+        for (s, (pid, name, rss)) in s.iter_mut().zip([(1, "beta", 30), (2, "Alpha", 10), (3, "gamma", 20)]) {
+            s.pid = pid;
+            s.mem.vm_rss = rss;
+            s.info = std::sync::Arc::new(crate::collect::process::StaticInfo { name: name.into(), ..Default::default() });
+        }
+        let mut snap = Snapshot { seq: 1, processes: std::sync::Arc::new(t.update(s, std::time::Instant::now(), 1)), ..Default::default() };
+        let mut st = State::default();
+        let pids = |snap: &Snapshot, st: &mut State, q: &str| rows(snap, st, q).iter().map(|p| p.pid()).collect::<Vec<_>>();
+        assert_eq!(pids(&snap, &mut st, ""), [2, 1, 3], "by name, whatever the case");
+        assert_eq!(pids(&snap, &mut st, "beta"), [1]);
+        assert_eq!(pids(&snap, &mut st, ""), [2, 1, 3], "search cleared");
+        st.sort = SortState::new("ws", true);
+        assert_eq!(pids(&snap, &mut st, ""), [1, 3, 2], "by working set, largest first");
+        std::sync::Arc::make_mut(&mut snap.processes)[1].sample.mem.vm_rss = 99;
+        assert_eq!(pids(&snap, &mut st, ""), [1, 3, 2], "the same snapshot is not sorted again");
+        snap.seq = 2;
+        assert_eq!(pids(&snap, &mut st, ""), [2, 1, 3]);
+    }
     #[test]
     fn session_ids() {
         assert_eq!(super::login_session(None), ("0".into(), 0.0));
