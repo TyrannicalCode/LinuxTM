@@ -134,13 +134,25 @@ impl ServiceInfo {
     }
 }
 
+/// journalctl's lines without the time zone and this PC's name, so that the message fits:
+/// "2026-12-22T01:00:01+01:00 pc cron[812]: text" becomes "2026-12-22 01:00:01 cron[812]: text".
+fn short_log(log: &str) -> String {
+    let short = |l: &str| {
+        let (time, rest) = l.split_once(' ')?;
+        let (date, clock) = time.split_once('T')?;
+        Some(format!("{date} {} {}", clock.get(..8)?, rest.split_once(' ')?.1))
+    };
+    // Further lines of a message are indented, and "-- Boot ... --" has no time.
+    log.lines().map(|l| short(l).unwrap_or_else(|| l.to_string())).collect::<Vec<_>>().join("\n")
+}
+
 /// Blocking: everything the Services window shows about `unit`.
 pub fn load_info(unit: &str, user: bool) -> Option<ServiceInfo> {
     let scope: &[&str] = if user { &["--user"] } else { &[] };
     let show = crate::util::run_capture("systemctl", &[scope, &["show", "--no-pager", "-p", PROPS, "--", unit]].concat())?;
     let log_unit = format!("{}={unit}", if user { "--user-unit" } else { "--unit" });
     let log = crate::util::run_capture("journalctl", &[&log_unit, "--no-pager", "-q", "-n", "200", "-o", "short-iso"]).unwrap_or_default();
-    Some(ServiceInfo::parse(&show, log))
+    Some(ServiceInfo::parse(&show, short_log(&log)))
 }
 
 #[cfg(test)]
@@ -155,6 +167,12 @@ mod tests {
         assert_eq!((i.number("MemoryCurrent"), i.number("TasksCurrent"), i.get("User")), (None, None, None));
         assert_eq!(i.command(), Some("/usr/sbin/cron -f -P"));
         assert_eq!(i.get("Description"), Some("a=b"));
+    }
+
+    #[test]
+    fn log_lines() {
+        let s = "2026-12-22T01:00:01+01:00 pc cron[812]: (root) CMD (x)\n                      T more\n-- Boot 0123 --\n2026-12-22T01:00:02+0100 pc cron[812]: b\n";
+        assert_eq!(short_log(s), "2026-12-22 01:00:01 cron[812]: (root) CMD (x)\n                      T more\n-- Boot 0123 --\n2026-12-22 01:00:02 cron[812]: b");
     }
 
     #[test]

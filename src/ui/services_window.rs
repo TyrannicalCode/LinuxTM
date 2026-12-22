@@ -68,7 +68,7 @@ pub fn run(unit: Option<String>, user: bool, icon: egui::IconData) -> eframe::Re
 fn rows(tab: Tab, i: &ServiceInfo) -> Vec<(String, String)> {
     let text = |k: &str| i.get(k).map(String::from);
     let bytes = |k: &str| i.number(k).map(util::fmt_bytes);
-    let units = |k: &str| i.get(k).map(|v| v.split_whitespace().collect::<Vec<_>>().join("\n"));
+    let units = |k: &str| i.get(k).map(|v| v.split_whitespace().map(|u| u.trim_matches('"')).collect::<Vec<_>>().join("\n"));
     let v = match tab {
         Tab::General => vec![
             ("Description", text("Description")),
@@ -168,8 +168,8 @@ impl ServicesWindow {
                 ui.label("There is nothing in the log, or your account may not read it.");
                 return;
             }
-            egui::ScrollArea::both().id_salt(&id).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(info.log.trim_end()).monospace().size(11.5)).extend());
+            egui::ScrollArea::vertical().id_salt(&id).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(info.log.trim_end()).monospace().size(11.5)).wrap());
             });
             return;
         }

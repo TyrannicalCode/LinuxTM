@@ -1,6 +1,7 @@
 //! Energy used by the processor packages, from the kernel's powercap interface (Intel and AMD "RAPL").
-//! Only root may read it, so `linuxtm-netd` does and publishes a total once a second, rounded to 0.1 J:
-//! fast, exact readings can give away what other programs compute (the PLATYPUS attack).
+//! The kernel lets only root read it, so `linuxtm-netd` does and publishes a total once a second, rounded
+//! to 0.1 J: fast, exact readings can give away what other programs compute (the PLATYPUS attack).
+//! Some PCs have a rule that opens the meter to everyone; there the app reads it without the helper.
 
 use std::path::{Path, PathBuf};
 

@@ -9,6 +9,9 @@ mod icons;
 mod notify_watch;
 mod packages;
 mod parse;
+// Shared with linuxtm-netd, which alone writes the file.
+#[allow(dead_code)]
+mod rapl;
 mod recorder;
 mod services;
 mod settings;

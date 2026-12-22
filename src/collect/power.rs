@@ -6,9 +6,10 @@
 
 use super::gpu::{GpuState, GpuVendor, PmonRow};
 use super::process::ProcessInfo;
+use crate::rapl::Rapl;
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Power {
@@ -35,8 +36,39 @@ pub fn parse(s: &str) -> Option<(u64, f64)> {
 /// The trend's average fades with this time constant.
 const TREND_SECS: f32 = 120.0;
 
+/// The processor's energy meter, read by the app itself where the PC lets everyone read it.
+#[derive(Default)]
+struct OwnMeter {
+    open: Option<(Rapl, Instant)>,
+    read: Option<Instant>,
+}
+
+impl OwnMeter {
+    /// Like the helper's file: ms and joules since the meter was opened.
+    fn read(&mut self, dir: &Path) -> Option<(u64, f64)> {
+        // After a long pause the counter may have started again more than once.
+        if self.read.is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
+            self.open = None;
+        }
+        self.read = Some(Instant::now());
+        if self.open.is_none() {
+            self.open = Some((Rapl::open(dir)?, Instant::now()));
+            return None;
+        }
+        let (rapl, started) = self.open.as_mut()?;
+        let Some(joules) = rapl.joules() else {
+            self.open = None;
+            return None;
+        };
+        Some((started.elapsed().as_millis() as u64, joules))
+    }
+}
+
 #[derive(Default)]
 pub struct PowerTracker {
+    own: OwnMeter,
+    /// Whether `prev` is from our own meter; the two count from different starts.
+    prev_own: bool,
     prev: Option<(u64, f64)>,
     pub cpu_watts: Option<f32>,
     averages: HashMap<(i32, u64), f32>,
@@ -46,10 +78,16 @@ pub struct PowerTracker {
 impl PowerTracker {
     /// Fill in the watts of every process. `watching` is off while per-process GPU use is not read;
     /// the averages then stay as they are.
-    pub fn update(&mut self, path: &Path, processes: &mut [ProcessInfo], gpus: &[GpuState], pmon: Option<&HashMap<i32, PmonRow>>, watching: bool) {
+    pub fn update(&mut self, path: &Path, meter: &Path, processes: &mut [ProcessInfo], gpus: &[GpuState], pmon: Option<&HashMap<i32, PmonRow>>, watching: bool) {
         // The helper has stopped when the file is old.
         let fresh = std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|m| m.elapsed().map_or(true, |a| a.as_secs() <= 5));
-        self.add(fresh.then(|| std::fs::read_to_string(path).ok()).flatten().and_then(|s| parse(&s)));
+        let helper = fresh.then(|| std::fs::read_to_string(path).ok()).flatten().and_then(|s| parse(&s));
+        let own = helper.is_none();
+        let now = if own { self.own.read(meter) } else { helper };
+        if own != self.prev_own {
+            (self.prev, self.prev_own) = (None, own);
+        }
+        self.add(now);
         split(processes, self.cpu_watts, gpus, pmon);
         let secs = self.averaged.map_or(0.0, |t| t.elapsed().as_secs_f32());
         if watching {
@@ -161,6 +199,29 @@ mod tests {
         assert_eq!(t.cpu_watts, None, "helper restarted");
         t.add(None);
         assert_eq!((t.cpu_watts, t.prev), (None, None));
+    }
+
+    #[test]
+    fn reads_an_open_meter_without_the_helper() {
+        let d = tempfile::tempdir().unwrap();
+        let (file, zone) = (d.path().join("power"), d.path().join("intel-rapl:0"));
+        std::fs::create_dir(&zone).unwrap();
+        std::fs::write(zone.join("name"), "package-0\n").unwrap();
+        std::fs::write(zone.join("max_energy_range_uj"), "65532610987\n").unwrap();
+        let mut t = PowerTracker::default();
+        let mut look = |uj: u64| {
+            std::fs::write(zone.join("energy_uj"), uj.to_string()).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            t.update(&file, d.path(), &mut [], &[], None, true);
+            t.cpu_watts
+        };
+        assert_eq!((look(0), look(1_000_000)), (None, None), "one reading says nothing");
+        // 1 J in 20 ms or a little more.
+        assert!(look(2_000_000).is_some_and(|w| w > 1.0 && w <= 50.0));
+        std::fs::write(&file, "t 1000\ncpu 50.0\n").unwrap();
+        assert_eq!(look(3_000_000), None, "the helper counts from another start");
+        std::fs::write(&file, "t 3000\ncpu 130.0\n").unwrap();
+        assert_eq!(look(4_000_000), Some(40.0));
     }
 
     #[test]

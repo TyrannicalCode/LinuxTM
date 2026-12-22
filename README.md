@@ -264,7 +264,7 @@ How some numbers are made:
 - **Disk percent** is how long a process kept its busiest disk active. Delayed writes count for the
   program that wrote the file, but on encrypted disks they can show under "Linux kernel".
 - **Power usage** splits measured watts by use. A process gets the processor's power (Intel and AMD
-  energy counters, read by `linuxtm-netd`) times its share of all processor time, and the graphics
+  energy counters, read by `linuxtm-netd`, or by LinuxTM itself if your PC lets every user read them) times its share of all processor time, and the graphics
   card's power (NVIDIA, AMD, Intel cards) times its share of the card's time. Power used while
   processors are idle is given to nobody. Built-in graphics count as part of the processor. Without a
   measurement the column shows "—". The words (Low, High and so on) use LinuxTM's own limits.

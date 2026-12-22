@@ -79,6 +79,7 @@ pub enum NetHelper {
 pub const NETSTATS_PATH: &str = "/run/linuxtm/netstats";
 pub const DISKSTATS_PATH: &str = "/run/linuxtm/diskstats";
 pub const POWER_PATH: &str = "/run/linuxtm/power";
+const POWERCAP: &str = "/sys/class/powercap";
 pub const HWINFO_PATH: &str = "/run/linuxtm/hwinfo";
 
 /// Read the helper's counters if the file is fresh (updated in the last 5 seconds).
@@ -622,7 +623,7 @@ impl Collector {
             let quiet = self.flags.quiet();
             // Unique here: this pass has just made it.
             let processes: &mut Vec<_> = Arc::make_mut(&mut self.pd.processes);
-            self.power.update(Path::new(POWER_PATH), processes, &self.gpus, pmon.as_ref(), !quiet);
+            self.power.update(Path::new(POWER_PATH), Path::new(POWERCAP), processes, &self.gpus, pmon.as_ref(), !quiet);
             self.pd.hung = Arc::new(self.find_hung(quiet));
         }
         let processes = self.pd.processes.clone();
