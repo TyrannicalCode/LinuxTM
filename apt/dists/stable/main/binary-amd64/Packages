@@ -1,25 +1,5 @@
 Package: linuxtm
 Architecture: amd64
-Version: 0.4.0-1
-Priority: optional
-Section: utils
-Maintainer: LinuxTM <linuxtm@noreply.invalid>
-Installed-Size: 18492
-Depends: libc6 (>= 2.35), libgcc-s1, libcap2-bin, libx11-6, libxcursor1, libx11-xcb1, libxcb1, libxrender1, libxi6, libxkbcommon-x11-0, libgl1, libegl1
-Recommends: libwayland-client0, libwayland-cursor0, libwayland-egl1
-Filename: pool/main/l/linuxtm/linuxtm_0.4.0-1_amd64.deb
-Size: 6715734
-MD5sum: 6388030ba575ca85e16967154a2322a5
-SHA1: 6043d2879e0b946afef24aaf4111b30554c6e773
-SHA256: c702865a89b578916cf64a3a12fe2ab8b1e59e80fad3ab7cead9052b9ee2c2a7
-SHA512: 2ef8c9ac8e510ea183232491db1f469c2135c2b241ac53bf2fef0a13234a6bf949820bf3386938371c4361288b6454c06ed1c355e409aa204ed638ba10e344b9
-Description: Task manager for Linux.
- See and manage running apps, processes, performance, app history,
- startup apps, users and services, with per-process disk, network and GPU usage.
-License: MIT
-
-Package: linuxtm
-Architecture: amd64
 Version: 0.5.0-1
 Priority: optional
 Section: utils
@@ -93,6 +73,26 @@ MD5sum: fb95f98f63a93ed3c69c52ebb312516d
 SHA1: eff6e885a5cc053c8aee41155359ad230ae1bb3d
 SHA256: 50b65c48e00649ef5538757d69c443e93191d4fc1065618f45741faba0fedb4b
 SHA512: b2859fedd22c34824fbd7348ffd2c64b9da74c8b3921d0403e4aedaba6ac1ae539af75235ceff7a8ba0ab4995050ac34b9f4c8c1de8b11afaaf235d1c944e155
+Description: Task manager for Linux.
+ See and manage running apps, processes, performance, app history,
+ startup apps, users and services, with per-process disk, network and GPU usage.
+License: MIT
+
+Package: linuxtm
+Architecture: amd64
+Version: 0.7.0-1
+Priority: optional
+Section: utils
+Maintainer: LinuxTM <linuxtm@noreply.invalid>
+Installed-Size: 18928
+Depends: libc6 (>= 2.35), libgcc-s1, libcap2-bin, libx11-6, libxcursor1, libx11-xcb1, libxcb1, libxrender1, libxi6, libxkbcommon-x11-0, libgl1, libegl1
+Recommends: libwayland-client0, libwayland-cursor0, libwayland-egl1
+Filename: pool/main/l/linuxtm/linuxtm_0.7.0-1_amd64.deb
+Size: 6938294
+MD5sum: b3823ed7f93e36facf82f92803774992
+SHA1: 0312fded68988685c7cb4afd661313b77b34400f
+SHA256: 113f395a38540e1d81f5ba110d9e7a94936d7ba458557d9d800ff648e36e17b5
+SHA512: 58558d0c18a87c08f815760c979c1cf58de7913eaa43fc6b62335e9cfddfc5ceb9b90d02c63ddef3ea55235eb2804bc32f5c9cfbda65ed9da864531631bdb4de
 Description: Task manager for Linux.
  See and manage running apps, processes, performance, app history,
  startup apps, users and services, with per-process disk, network and GPU usage.
