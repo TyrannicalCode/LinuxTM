@@ -28,6 +28,8 @@ pub struct State {
     loader: Loader<Option<Vec<Service>>>,
     loaded_user: bool,
     cols: Vec<String>,
+    /// Shown in the Services window, which has no process list to take PIDs from.
+    pub in_window: bool,
 }
 
 impl Default for State {
@@ -41,8 +43,27 @@ impl Default for State {
             loader: Loader::default(),
             loaded_user: false,
             cols: COLUMNS.iter().map(|c| c.id.to_string()).collect(),
+            in_window: false,
         }
     }
+}
+
+impl State {
+    pub fn for_window(unit: Option<String>, user: bool) -> State {
+        let cols = COLUMNS.iter().filter(|c| c.id != "pid").map(|c| c.id.to_string()).collect();
+        State { user, scroll_to_selected: unit.is_some(), selected: unit, cols, in_window: true, ..Default::default() }
+    }
+}
+
+/// Opens the Services window, at `unit` when there is one.
+fn open_window(unit: Option<&str>, user: bool, out: &mut PageOut) {
+    let Some(exe) = crate::util::own_exe() else { return };
+    let mut argv = vec![exe, "--services".into()];
+    argv.extend(unit.map(String::from));
+    if user {
+        argv.push("--user".into());
+    }
+    out.actions.push(Action::OpenProgram(argv));
 }
 
 pub fn toolbar(ui: &mut egui::Ui, st: &mut State, out: &mut PageOut) {
@@ -63,6 +84,9 @@ pub fn toolbar(ui: &mut egui::Ui, st: &mut State, out: &mut PageOut) {
             }
         }
     }
+    if !st.in_window && ui.button("Open Services").clicked() {
+        open_window(sel.as_deref(), st.user, out);
+    }
 }
 
 fn unit_pids(snap: &Snapshot, user: bool) -> HashMap<String, i32> {
@@ -81,7 +105,7 @@ fn unit_pids(snap: &Snapshot, user: bool) -> HashMap<String, i32> {
     m
 }
 
-fn menu(ui: &mut egui::Ui, s: &Service, user: bool, out: &mut PageOut) {
+fn menu(ui: &mut egui::Ui, s: &Service, user: bool, in_window: bool, out: &mut PageOut) {
     let mut act = |ui: &mut egui::Ui, label: &str, verb: ServiceVerb, enabled: bool| {
         if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
             out.actions.push(Action::Service { unit: s.unit.clone(), verb, user });
@@ -96,16 +120,8 @@ fn menu(ui: &mut egui::Ui, s: &Service, user: bool, out: &mut PageOut) {
     act(ui, "Enable at boot", ServiceVerb::Enable, s.startup == "disabled");
     act(ui, "Disable at boot", ServiceVerb::Disable, s.startup == "enabled");
     ui.separator();
-    if ui.button("Open service status in a terminal").clicked() {
-        let cmd = format!("systemctl {}status {}; echo; read -p 'Press Enter to close' _", if user { "--user " } else { "" }, s.unit);
-        let term = ["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "xterm"]
-            .into_iter()
-            .find(|t| crate::util::which(t).is_some());
-        if let Some(t) = term {
-            out.actions.push(Action::OpenProgram(vec![t.into(), "-e".into(), "sh".into(), "-c".into(), cmd]));
-        } else {
-            out.toast = Some("No terminal emulator found".into());
-        }
+    if !in_window && ui.button("Open Services").clicked() {
+        open_window(Some(&s.unit), user, out);
         ui.close();
     }
     if ui.button("Search online").clicked() {
@@ -122,7 +138,7 @@ fn menu(ui: &mut egui::Ui, s: &Service, user: bool, out: &mut PageOut) {
 
 pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, q: &str, out: &mut PageOut) {
     let pids = unit_pids(snap, st.user);
-    let user = st.user;
+    let (user, in_window) = (st.user, st.in_window);
     let force = st.force_reload || st.loaded_user != user;
     st.force_reload = false;
     if force {
@@ -179,7 +195,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, q: &str, out: &m
         }
     }
     for (i, c) in cols.iter().enumerate() {
-        tb = tb.column(if i == cols.len() - 1 { Column::remainder() } else { Column::initial(c.width).at_least(40.0).clip(true) });
+        tb = tb.column(if i == cols.len() - 1 { Column::remainder() } else { Column::initial(if in_window { c.width.min(190.0) } else { c.width }).at_least(40.0).clip(true) });
     }
     let mut ids = st.cols.clone();
     tb.header(26.0, |mut h| {
@@ -212,7 +228,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, q: &str, out: &m
             if r.clicked() || r.secondary_clicked() {
                 st.selected = Some(s.unit.clone());
             }
-            r.context_menu(|ui| menu(ui, s, user, out));
+            r.context_menu(|ui| menu(ui, s, user, in_window, out));
         });
     });
     st.cols = ids;

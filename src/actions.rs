@@ -112,6 +112,8 @@ pub enum Action {
     Dump { pid: i32, name: String },
     Raise { pid: i32 },
     OpenProgram(Vec<String>),
+    /// Give Ctrl+Shift+Esc to LinuxTM, or take it away.
+    Shortcut { on: bool },
     Elevated(Vec<String>),
     /// Restart a desktop shell process (panel, desktop icons) the way it supports.
     RestartShell { pid: i32, starttime: u64, name: String },
@@ -159,6 +161,7 @@ impl Action {
             Action::Raise { pid } => format!("Switch to PID {pid}"),
             Action::OpenProgram(a) => format!("Open {}", a.join(" ")),
             Action::Elevated(a) => a.join(" "),
+            Action::Shortcut { .. } => "Set the Ctrl+Shift+Esc shortcut".into(),
             Action::RestartShell { name, .. } => format!("Restart {name}"),
             Action::SendMessage { user, .. } => format!("Send message to {user}"),
         }
@@ -480,6 +483,7 @@ pub fn perform(a: &Action) -> Result<String, ActionError> {
             }
         }
         Action::OpenProgram(argv) => spawn_detached(argv),
+        Action::Shortcut { on } => crate::shortcut::set(*on).map_err(ActionError::Failed),
         Action::Elevated(argv) => run_checked(argv).map(|_| "Done".into()),
     }
 }

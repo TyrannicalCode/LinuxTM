@@ -8,6 +8,7 @@ pub mod performance;
 pub mod processes;
 pub mod properties;
 pub mod services;
+pub mod services_window;
 pub mod settings_page;
 pub mod startup;
 pub mod table;
@@ -150,6 +151,7 @@ pub struct LinuxTmApp {
     pub startup: startup::State,
     pub users: users::State,
     pub app_hist: app_history::State,
+    pub settings_page: settings_page::State,
 }
 
 impl LinuxTmApp {
@@ -199,6 +201,7 @@ impl LinuxTmApp {
             startup: Default::default(),
             users: Default::default(),
             app_hist: Default::default(),
+            settings_page: Default::default(),
             settings,
         }
     }
@@ -209,6 +212,9 @@ impl LinuxTmApp {
 
     fn handle_results(&mut self) {
         for (action, res) in self.worker.poll() {
+            if matches!(action, Action::Shortcut { .. }) {
+                self.settings_page.reload_shortcut = true;
+            }
             match res {
                 Ok(msg) => {
                     if !msg.is_empty() {
@@ -222,21 +228,7 @@ impl LinuxTmApp {
                     }
                     self.collector.refresh_now();
                 }
-                Err(ActionError::PermissionDenied { action }) => {
-                    let retry = elevate(&action);
-                    self.dialogs.push(Dialog::Error {
-                        title: "Access denied".into(),
-                        body: format!(
-                            "{} needs administrator rights.{}",
-                            action.describe(),
-                            if retry.is_some() { " You can retry as administrator; your system will ask for your password." } else { "" }
-                        ),
-                        retry,
-                    });
-                }
-                Err(e) => {
-                    self.dialogs.push(Dialog::Error { title: "Unable to complete the operation".into(), body: e.to_string(), retry: None });
-                }
+                Err(e) => self.dialogs.push(error_dialog(e)),
             }
         }
     }
@@ -528,18 +520,6 @@ impl LinuxTmApp {
         }
     }
 
-    fn toasts(&mut self, ctx: &egui::Context) {
-        self.toasts.retain(|t| t.1.elapsed() < Duration::from_secs(4));
-        let Some((t, _, _)) = self.toasts.last() else { return };
-        let t = t.clone();
-        egui::Area::new(egui::Id::unique("linuxtm-toast")).anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0)).show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.label(RichText::new(format!("✔ {t}")));
-            });
-        });
-        ctx.request_repaint_after(Duration::from_millis(500));
-    }
-
     fn compact(&mut self, ui: &mut egui::Ui, snap: &Snapshot, out: &mut PageOut) {
         egui::Panel::bottom("compact-bottom").frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -696,12 +676,12 @@ impl eframe::App for LinuxTmApp {
                     Page::Users => users::show(ui, &mut self.users, &snap, &mut self.settings, &search, &mut self.selected, &mut out),
                     Page::Details => details::show(ui, &mut self.details, &snap, &mut self.settings, &search, &mut self.selected, &mut out),
                     Page::Services => services::show(ui, &mut self.services, &snap, &search, &mut out),
-                    Page::Settings => settings_page::show(ui, &mut self.settings, &snap, &mut out),
+                    Page::Settings => settings_page::show(ui, &mut self.settings_page, &mut self.settings, &snap, &mut out),
                 }
             });
             }
         }
-        self.toasts(&ctx);
+        show_toasts(&ctx, &mut self.toasts);
 
         let mut more = PageOut::default();
         dialogs::show(&ctx, &mut self.dialogs, &snap, &mut self.settings, &mut more);
@@ -723,6 +703,30 @@ impl eframe::App for LinuxTmApp {
         let _ = self.history.save(&crate::app_history::default_path());
         self.save_settings();
     }
+}
+
+/// What to tell the user when an action failed.
+pub fn error_dialog(e: ActionError) -> Dialog {
+    match e {
+        ActionError::PermissionDenied { action } => {
+            let retry = elevate(&action);
+            let more = if retry.is_some() { " You can retry as administrator; your system will ask for your password." } else { "" };
+            Dialog::Error { title: "Access denied".into(), body: format!("{} needs administrator rights.{more}", action.describe()), retry }
+        }
+        e => Dialog::Error { title: "Unable to complete the operation".into(), body: e.to_string(), retry: None },
+    }
+}
+
+/// Show the newest short message in the corner for a few seconds.
+pub fn show_toasts(ctx: &egui::Context, toasts: &mut Vec<(String, Instant, bool)>) {
+    toasts.retain(|t| t.1.elapsed() < Duration::from_secs(4));
+    let Some((t, _, _)) = toasts.last() else { return };
+    egui::Area::new(egui::Id::unique("linuxtm-toast")).anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0)).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.label(RichText::new(format!("✔ {t}")));
+        });
+    });
+    ctx.request_repaint_after(Duration::from_millis(500));
 }
 
 /// True while a dialog is open, so pages ignore keys meant for the dialog.

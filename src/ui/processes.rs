@@ -15,7 +15,7 @@ use egui_extras::{Column, TableBuilder};
 use std::collections::{HashMap, HashSet};
 
 pub const COLUMNS: &[ColumnDef] = &[
-    col("name", "Name", 300.0, false),
+    col("name", "Name", 250.0, false),
     col("type", "Type", 90.0, false),
     col("status", "Status", 120.0, false),
     col("publisher", "Publisher", 150.0, false),

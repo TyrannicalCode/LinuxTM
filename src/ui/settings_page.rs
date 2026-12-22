@@ -1,8 +1,11 @@
 //! Settings page.
 
 use super::{theme, PageOut};
+use crate::actions::Action;
 use crate::settings::{Page, Settings, Theme, UpdateSpeed};
+use crate::shortcut;
 use egui::RichText;
+use std::time::Duration;
 
 fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(8).inner_margin(12).show(ui, |ui| {
@@ -14,7 +17,39 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(8.0);
 }
 
-pub fn show(ui: &mut egui::Ui, s: &mut Settings, snap: &crate::collect::Snapshot, out: &mut PageOut) {
+#[derive(Default)]
+pub struct State {
+    /// Who has Ctrl+Shift+Esc.
+    shortcut: super::Loader<shortcut::State>,
+    pub reload_shortcut: bool,
+}
+
+/// Ctrl+Shift+Esc: what it does now, and a button to change that.
+fn shortcut_row(ui: &mut egui::Ui, st: &mut State, out: &mut PageOut) {
+    let force = std::mem::take(&mut st.reload_shortcut);
+    st.shortcut.ensure(ui.ctx(), Duration::from_secs(60), force, shortcut::state);
+    let Some(now) = &st.shortcut.value else { return };
+    let (text, button) = match now {
+        shortcut::State::Unsupported => (
+            "To open LinuxTM with Ctrl+Shift+Esc, add a custom shortcut for the command “linuxtm” in your desktop's keyboard settings.".to_string(),
+            None,
+        ),
+        shortcut::State::Free => ("Ctrl+Shift+Esc is not used yet.".into(), Some(("Open LinuxTM with Ctrl+Shift+Esc", true))),
+        shortcut::State::Ours => ("Ctrl+Shift+Esc opens LinuxTM.".into(), Some(("Remove shortcut", false))),
+        shortcut::State::Custom(c) => (format!("Ctrl+Shift+Esc now runs “{c}”."), Some(("Open LinuxTM instead", true))),
+        shortcut::State::Desktop(what) => (format!("Your desktop uses Ctrl+Shift+Esc for “{what}”. Change that in its keyboard settings first."), None),
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(text);
+        if let Some((label, on)) = button {
+            if ui.button(label).clicked() {
+                out.actions.push(Action::Shortcut { on });
+            }
+        }
+    });
+}
+
+pub fn show(ui: &mut egui::Ui, st: &mut State, s: &mut Settings, snap: &crate::collect::Snapshot, out: &mut PageOut) {
     let before = s.clone();
     egui::ScrollArea::vertical().show(ui, |ui| {
         section(ui, "App theme", |ui| {
@@ -79,11 +114,8 @@ pub fn show(ui: &mut egui::Ui, s: &mut Settings, snap: &crate::collect::Snapshot
                     ui.end_row();
                 }
             });
-            ui.label(
-                RichText::new("Tip: to open LinuxTM with Ctrl+Shift+Esc, add a custom shortcut for the command “linuxtm” in your desktop's keyboard settings.")
-                    .small()
-                    .color(super::muted(ui)),
-            );
+            ui.add_space(6.0);
+            shortcut_row(ui, st, out);
         });
         section(ui, "Extra permissions", |ui| {
             extra_permissions(ui, snap);

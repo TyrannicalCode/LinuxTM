@@ -41,15 +41,6 @@ fn chooser_argv() -> Option<Vec<&'static str>> {
     }
 }
 
-/// Quote a path for the shell if it needs it.
-pub fn shell_quote(p: &str) -> String {
-    if !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%".contains(c)) {
-        p.to_string()
-    } else {
-        format!("'{}'", p.replace('\'', "'\\''"))
-    }
-}
-
 fn start_browse(ctx: &egui::Context, argv: Vec<&'static str>) -> Browse {
     let slot: Browse = Arc::new(Mutex::new(None));
     let s2 = slot.clone();
@@ -153,7 +144,7 @@ pub fn show(ctx: &egui::Context, stack: &mut Vec<Dialog>, _snap: &Snapshot, sett
                     let done = slot.lock().ok().and_then(|mut g| g.take());
                     if let Some(r) = done {
                         if let Some(p) = r {
-                            *cmd = shell_quote(&p);
+                            *cmd = util::shell_quote(&p);
                         }
                         *browse = None;
                     }
@@ -363,8 +354,8 @@ pub fn show(ctx: &egui::Context, stack: &mut Vec<Dialog>, _snap: &Snapshot, sett
 mod tests {
     #[test]
     fn shell_quote_only_when_needed() {
-        assert_eq!(super::shell_quote("/usr/bin/gimp"), "/usr/bin/gimp");
-        assert_eq!(super::shell_quote("/home/a/My App"), "'/home/a/My App'");
-        assert_eq!(super::shell_quote("/x/it's"), "'/x/it'\\''s'");
+        assert_eq!(crate::util::shell_quote("/usr/bin/gimp"), "/usr/bin/gimp");
+        assert_eq!(crate::util::shell_quote("/home/a/My App"), "'/home/a/My App'");
+        assert_eq!(crate::util::shell_quote("/x/it's"), "'/x/it'\\''s'");
     }
 }

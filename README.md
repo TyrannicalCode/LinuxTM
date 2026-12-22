@@ -68,6 +68,8 @@ and slows its own updates down when nobody is looking.
 
 **Services**
 - System and user systemd services: start, stop, restart, and enable or disable at boot.
+- **Open Services** opens a separate window with each service's details, user, restart rules,
+  dependencies and log.
 
 **Everywhere**
 - Search (processes also by publisher or PID), sortable columns, a column picker, keyboard control, Run new
@@ -160,9 +162,10 @@ Then open **LinuxTM** from your app menu, or run `linuxtm`.
 
 ## Usage
 
-**Open it with Ctrl+Shift+Esc:** add a custom shortcut for the command `linuxtm` in your desktop's
-keyboard settings (on Cinnamon, *Keyboard → Shortcuts → Custom Shortcuts*). If LinuxTM is already
-open, the shortcut brings its window to the front.
+**Open it with Ctrl+Shift+Esc:** press **Settings → Keyboard shortcuts → Open LinuxTM with
+Ctrl+Shift+Esc**. This works on Cinnamon, GNOME, Budgie, MATE and Xfce. On other desktops, add a custom
+shortcut for the command `linuxtm` in the keyboard settings. If LinuxTM is already open, the shortcut
+brings its window to the front.
 
 | Key | Action |
 |---|---|
@@ -218,13 +221,13 @@ adds two narrow things:
 | What | How it is limited | What it unlocks |
 |---|---|---|
 | File capabilities `cap_sys_ptrace` and `cap_sys_nice` on `linuxtm` | Off at start, then switched on only for the background threads that read data and carry out actions. Programs started from LinuxTM get none | Disk use and details of other users' processes; High and Realtime priority without a password |
-| `linuxtm-netd`, a small root service | A locked-down systemd unit with no network access. It loads small eBPF programs that count network bytes and time disk requests, and writes the totals to `/run/linuxtm` | Network use per process, disk percentages, and memory speed and slots |
+| `linuxtm-netd`, a small root service | A locked-down systemd unit with no network access. It loads small eBPF programs that count network bytes and time disk requests, reads the processor's energy meter once a second, and writes the totals to `/run/linuxtm` | Network use per process, disk percentages, power usage, and memory speed and slots |
 
 **Settings → Extra permissions** shows which are active. Check the service with
 `systemctl status linuxtm-netd`.
 
-**Without them** (`./install.sh --no-root` or the AppImage) the rest still works, but Network shows
-"—", Disk shows only MB/s, and other users' disk use stays hidden. When an action is refused, LinuxTM
+**Without them** (`./install.sh --no-root` or the AppImage) the rest still works, but Network and Power usage
+show "—", Disk shows only MB/s, and other users' disk use stays hidden. When an action is refused, LinuxTM
 offers **Retry as administrator** where that can help, and your system asks for your password.
 
 <details>
@@ -260,9 +263,15 @@ How some numbers are made:
   starts. The percentage is of the link speed.
 - **Disk percent** is how long a process kept its busiest disk active. Delayed writes count for the
   program that wrote the file, but on encrypted disks they can show under "Linux kernel".
-- **Power usage** is an estimate from CPU and GPU use, not a measurement.
-- **Cycle** (Details) is a share of scheduler run time, because Linux has no simple cycle counter
-  per process.
+- **Power usage** splits measured watts by use. A process gets the processor's power (Intel and AMD
+  energy counters, read by `linuxtm-netd`) times its share of all processor time, and the graphics
+  card's power (NVIDIA, AMD, Intel cards) times its share of the card's time. Power used while
+  processors are idle is given to nobody. Built-in graphics count as part of the processor. Without a
+  measurement the column shows "—". The words (Low, High and so on) use LinuxTM's own limits.
+- **Cycle** (Details) is a process's share of all processor cycles, as on Windows: both count them
+  with the processor's time stamp counter whenever they switch between programs.
+- **Not responding** means that a window did not answer for 5 seconds. Only X11 windows that support
+  this check (`_NET_WM_PING`, as most do) can be asked, so on Wayland only X11 programs are covered.
 - **Isolation** shows Flatpak, Snap, Container or Sandbox. It does not show AppArmor or systemd
   restrictions on ordinary programs.
 - **App history** can miss programs that start and end between two readings, and the last minute
