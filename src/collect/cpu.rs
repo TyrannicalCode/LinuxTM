@@ -41,14 +41,29 @@ fn read_f(p: impl AsRef<Path>) -> Option<f32> {
     std::fs::read_to_string(p).ok()?.trim().parse().ok()
 }
 
+/// "Intel(R) Core(TM) i7-6700 CPU @ 3.40GHz" -> 3400.
+fn mhz_in_model(model: &str) -> Option<f32> {
+    let ghz: f32 = model.rsplit_once('@')?.1.trim().strip_suffix("GHz")?.trim().parse().ok()?;
+    Some(ghz * 1000.0)
+}
+
+/// Base (not boost) speed of the CPU in `cpu_dir`, None when nothing reports it.
+/// `cpuinfo_max_freq` is not a source: with most drivers it is the boost speed.
+fn base_mhz(cpu_dir: &Path, model: &str, cur_mhz: Option<f32>) -> Option<f32> {
+    let some = |v: Option<f32>| v.filter(|f| *f > 0.0);
+    // intel_pstate (kHz), then the firmware's CPPC table (MHz; AMD and others), then the model name.
+    some(read_f(cpu_dir.join("cpufreq/base_frequency")).map(|k| k / 1000.0))
+        .or_else(|| some(read_f(cpu_dir.join("acpi_cppc/nominal_freq"))))
+        .or_else(|| some(mhz_in_model(model)))
+        // Without frequency scaling (virtual machines) the CPU always runs at its base speed.
+        .or_else(|| some(cur_mhz).filter(|_| !cpu_dir.join("cpufreq").exists()))
+}
+
 impl CpuStatic {
     pub fn load() -> CpuStatic {
         let ci = ps::parse_cpuinfo(&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default());
         let base = "/sys/devices/system/cpu/cpu0/cpufreq";
-        let base_mhz = read_f(format!("{base}/base_frequency"))
-            .or_else(|| read_f(format!("{base}/cpuinfo_max_freq")))
-            .map(|k| k / 1000.0)
-            .or_else(|| ci.mhz.first().copied());
+        let base_mhz = base_mhz(Path::new("/sys/devices/system/cpu/cpu0"), &ci.model_name, ci.mhz.first().copied());
         let max_mhz = read_f(format!("{base}/cpuinfo_max_freq")).map(|k| k / 1000.0);
         // Cache sizes: sum L1 data+instruction for cpu0 times cores, like Windows reports totals.
         let (mut l1, mut l2, mut l3) = (None, None, None);
@@ -186,6 +201,24 @@ mod tests {
         s.update_times(&a, &b);
         assert_eq!(s.total.last(), 25.0);
         assert_eq!(s.kernel.last(), 5.0);
+    }
+
+    #[test]
+    fn base_speed_is_never_the_boost_speed() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        assert_eq!(base_mhz(d, "Virtual CPU", Some(2100.0)), Some(2100.0));
+        std::fs::create_dir_all(d.join("cpufreq")).unwrap();
+        std::fs::write(d.join("cpufreq/cpuinfo_max_freq"), "5400000\n").unwrap();
+        assert_eq!(base_mhz(d, "AMD Ryzen 7 7700X 8-Core Processor", Some(5100.0)), None);
+        assert_eq!(base_mhz(d, "Intel(R) Core(TM) i7-6700 CPU @ 3.40GHz", None), Some(3400.0));
+        std::fs::create_dir_all(d.join("acpi_cppc")).unwrap();
+        std::fs::write(d.join("acpi_cppc/nominal_freq"), "0\n").unwrap();
+        assert_eq!(base_mhz(d, "AMD", None), None, "firmware reports nothing");
+        std::fs::write(d.join("acpi_cppc/nominal_freq"), "4500\n").unwrap();
+        assert_eq!(base_mhz(d, "AMD", None), Some(4500.0));
+        std::fs::write(d.join("cpufreq/base_frequency"), "3400000\n").unwrap();
+        assert_eq!(base_mhz(d, "Intel", None), Some(3400.0));
     }
 
     #[test]

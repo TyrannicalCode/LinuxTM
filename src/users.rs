@@ -17,6 +17,7 @@ pub struct UserRow {
     pub disk_pct: f32,
     pub net_bps: Option<f64>,
     pub gpu_pct: Option<f32>,
+    pub npu_pct: Option<f32>,
     pub pids: Vec<i32>,
 }
 
@@ -74,6 +75,7 @@ pub fn aggregate_users(snap: &Snapshot, sessions: &[Session]) -> Vec<UserRow> {
                 disk_bps: mine.iter().map(|p| p.disk_bps()).sum(),
                 net_bps: mine.iter().filter_map(|p| p.net_bps()).reduce(|a, b| a + b),
                 gpu_pct: (!gpus.is_empty()).then(|| gpus.iter().sum::<f32>().min(100.0)),
+                npu_pct: crate::ui::npu_sum(mine.iter().copied()),
                 pids: mine.iter().map(|p| p.pid()).collect(),
                 sessions: ss,
             }
@@ -116,11 +118,12 @@ mod tests {
                 nice: 0,
                 policy: 0,
                 threads: 1,
-                session: 0,
                 fds: None,
                 mem: Default::default(),
                 io: None,
                 gpu: None,
+                npu: None,
+                isolation: None,
                 run_ns: None,
                 page_faults: 0,
                 net: None,
@@ -134,6 +137,7 @@ mod tests {
             gpu_pdev: None,
             gpu_dedicated: None,
             gpu_shared: None,
+            npu_pct: None,
             cycle_pct: None,
             ws_delta: 0,
             pf_delta: 0,

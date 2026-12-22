@@ -15,9 +15,13 @@ pub struct StaticInfo {
     pub cgroup_unit: Option<String>,
     pub cgroup_path: Option<String>,
     pub kernel_thread: bool,
+    /// logind session the process belongs to; None for system services.
+    pub login_session: Option<String>,
     pub arch: &'static str,
     /// 32 or 64 (ELF class of the executable).
     pub bits: Option<u8>,
+    /// "Flatpak", "Snap" or "Container" when it was started as one.
+    pub isolation: Option<&'static str>,
 }
 
 /// GPU use of one process, summed over its DRM clients.
@@ -28,6 +32,30 @@ pub struct GpuSample {
     pub dedicated: u64,
     /// None when the driver does not report system memory use.
     pub shared: Option<u64>,
+}
+
+/// NPU use of one process, summed over its clients. None fields: the driver does not report them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NpuSample {
+    pub pdev: Option<String>,
+    pub busy_ns: Option<u64>,
+    pub dedicated: Option<u64>,
+    pub shared: Option<u64>,
+}
+
+/// What a process holds open on the GPUs and NPUs.
+#[derive(Default)]
+struct DrmUse {
+    gpu: Option<GpuSample>,
+    npu: Option<NpuSample>,
+    /// Clients already counted: (is an NPU's, drm-client-id).
+    clients: Vec<(bool, String)>,
+}
+
+/// An fd whose fdinfo describes a DRM client.
+struct DrmFd {
+    fd: String,
+    npu: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -43,11 +71,13 @@ pub struct ProcSample {
     pub nice: i32,
     pub policy: u32,
     pub threads: u32,
-    pub session: i32,
     pub fds: Option<u32>,
     pub mem: PidStatus,
     pub io: Option<PidIo>,
     pub gpu: Option<GpuSample>,
+    pub npu: Option<NpuSample>,
+    /// How it is shut off from the rest of the system: "Flatpak", "Snap", "Container" or "Sandbox".
+    pub isolation: Option<&'static str>,
     /// Run time from /proc/<pid>/schedstat (ns).
     pub run_ns: Option<u64>,
     pub page_faults: u64,
@@ -79,6 +109,8 @@ pub struct ProcessInfo {
     pub gpu_pdev: Option<String>,
     pub gpu_dedicated: Option<u64>,
     pub gpu_shared: Option<u64>,
+    /// None when it does not use an NPU, or the driver gives no time per process.
+    pub npu_pct: Option<f32>,
     /// Share of all CPU time from schedstat run time (ns precision).
     pub cycle_pct: Option<f32>,
     /// Change of working set (bytes) and page faults since the previous sample.
@@ -139,6 +171,40 @@ fn elf_arch(exe: &Path) -> (&'static str, Option<u8>) {
     (arch, bits)
 }
 
+/// The sign-in session of a process. Apps started by the user's systemd manager are in no session
+/// of their own, so they count for the user's graphical session (`users_dir`/UID, as sd_uid_get_display does).
+fn login_session(cgroup_path: &str, users_dir: &Path) -> Option<String> {
+    if let Some(s) = pp::session_of_cgroup(cgroup_path) {
+        return Some(s.to_string());
+    }
+    let uid = pp::user_manager_of_cgroup(cgroup_path)?;
+    let user = read(&users_dir.join(uid.to_string()))?;
+    user.lines().find_map(|l| l.strip_prefix("DISPLAY=")).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// The package or container a process was started in. A snap counts only while AppArmor confines it;
+/// when the label can't be read it is taken as confined, as most snaps are.
+fn package_isolation(cgroup_path: &str, dir: &Path) -> Option<&'static str> {
+    pp::isolation_of_cgroup(cgroup_path).filter(|i| *i != "Snap" || read(&dir.join("attr/current")).is_none_or(|l| pp::apparmor_enforced(&l)))
+}
+
+/// Whether a process shut itself in: it can't see other processes (own PID namespace), or it has its own
+/// user namespace and a system call filter, as Firefox's content processes do.
+fn sandboxed(status: &PidStatus, dir: &mut PathBuf) -> bool {
+    static OUR_USER_NS: OnceLock<Option<PathBuf>> = OnceLock::new();
+    if status.own_pid_ns {
+        return true;
+    }
+    if !status.seccomp_filter {
+        return false;
+    }
+    dir.push("ns/user");
+    let theirs = std::fs::read_link(&*dir).ok();
+    dir.pop();
+    let ours = OUR_USER_NS.get_or_init(|| std::fs::read_link("/proc/self/ns/user").ok());
+    theirs.is_some() && ours.is_some() && theirs != *ours
+}
+
 fn load_static(dir: &Path, comm: &str, ppid: i32, pid: i32) -> StaticInfo {
     let cmdline: Vec<String> = std::fs::read(dir.join("cmdline"))
         .map(|b| {
@@ -174,12 +240,15 @@ fn load_static(dir: &Path, comm: &str, ppid: i32, pid: i32) -> StaticInfo {
     }
     let cg = read(&dir.join("cgroup")).unwrap_or_default();
     let (arch, bits) = exe.as_deref().map(elf_arch).unwrap_or(("", None));
+    let cgroup_path = pp::parse_cgroup_path(&cg);
     StaticInfo {
         name,
         cmdline,
         exe,
         cgroup_unit: pp::parse_cgroup_unit(&cg),
-        cgroup_path: pp::parse_cgroup_path(&cg),
+        login_session: cgroup_path.as_deref().and_then(|p| login_session(p, Path::new("/run/systemd/users"))),
+        isolation: cgroup_path.as_deref().and_then(|p| package_isolation(p, dir)),
+        cgroup_path,
         kernel_thread,
         arch,
         bits,
@@ -191,7 +260,7 @@ fn load_static(dir: &Path, comm: &str, ppid: i32, pid: i32) -> StaticInfo {
 pub struct SampleOpts {
     /// Read schedstat run time (the Cycles column).
     pub cycles: bool,
-    /// Read per-process GPU use from DRM fdinfo.
+    /// Read per-process GPU and NPU use from DRM fdinfo.
     pub drm: bool,
     /// Only this user's processes.
     pub only_uid: Option<u32>,
@@ -226,64 +295,96 @@ fn read_into(path: &Path, buf: &mut String) -> bool {
     std::fs::File::open(path).and_then(|mut f| f.read_to_string(buf)).is_ok()
 }
 
-/// Fold one fd's fdinfo into `gpu`, skipping DRM clients already counted. Returns whether it parsed as DRM.
+/// Fold one fd's fdinfo into `sum`, skipping DRM clients already counted. Returns whether it parsed as DRM.
 /// `dir` is the process dir; it is restored before returning.
-fn add_drm_fd(dir: &mut PathBuf, buf: &mut String, fd: &str, clients: &mut Vec<String>, gpu: &mut Option<GpuSample>) -> bool {
+fn add_drm_fd(dir: &mut PathBuf, buf: &mut String, fd: &DrmFd, sum: &mut DrmUse) -> bool {
     dir.push("fdinfo");
-    dir.push(fd);
+    dir.push(&fd.fd);
     let ok = read_into(dir, buf);
     dir.pop();
     dir.pop();
-    let Some(info) = ok.then(|| pp::parse_drm_fdinfo(buf)).flatten() else { return false };
-    if let Some(c) = &info.client_id {
-        if clients.contains(c) {
+    ok && if fd.npu { sum.add_npu(buf) } else { sum.add_gpu(buf) }
+}
+
+impl DrmUse {
+    /// Remember a client. False when it was counted already (a duplicated fd).
+    fn new_client(&mut self, npu: bool, id: &Option<String>) -> bool {
+        let Some(id) = id else { return true };
+        if self.clients.iter().any(|(n, c)| *n == npu && c == id) {
+            return false;
+        }
+        self.clients.push((npu, id.clone()));
+        true
+    }
+
+    fn add_gpu(&mut self, fdinfo: &str) -> bool {
+        let Some(info) = pp::parse_drm_fdinfo(fdinfo) else { return false };
+        if !self.new_client(false, &info.client_id) {
             return true;
         }
-        clients.push(c.clone());
-    }
-    let g = gpu.get_or_insert_with(GpuSample::default);
-    if g.pdev.is_none() {
-        g.pdev = info.pdev.clone();
-    }
-    for (name, ns) in info.engines {
-        match g.engines.iter_mut().find(|(n, _)| *n == name) {
-            Some(x) => x.1 += ns,
-            None => g.engines.push((name, ns)),
+        let g = self.gpu.get_or_insert_with(GpuSample::default);
+        if g.pdev.is_none() {
+            g.pdev = info.pdev;
         }
+        for (name, ns) in info.engines {
+            match g.engines.iter_mut().find(|(n, _)| *n == name) {
+                Some(x) => x.1 += ns,
+                None => g.engines.push((name, ns)),
+            }
+        }
+        g.dedicated += info.dedicated;
+        g.shared = add_opt(g.shared, info.shared);
+        true
     }
-    g.dedicated += info.dedicated;
-    g.shared = info.shared.map(|s| s + g.shared.unwrap_or(0)).or(g.shared);
-    true
+
+    fn add_npu(&mut self, fdinfo: &str) -> bool {
+        let Some(info) = pp::parse_npu_fdinfo(fdinfo) else { return false };
+        if !self.new_client(true, &info.client_id) {
+            return true;
+        }
+        let n = self.npu.get_or_insert_with(NpuSample::default);
+        if n.pdev.is_none() {
+            n.pdev = info.pdev;
+        }
+        n.busy_ns = add_opt(n.busy_ns, info.busy_ns);
+        n.dedicated = add_opt(n.dedicated, info.dedicated);
+        n.shared = add_opt(n.shared, info.shared);
+        true
+    }
 }
 
-/// List all fds and collect DRM engine time and GPU memory from fdinfo (deduplicated by drm-client-id).
+fn add_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    b.map(|b| b + a.unwrap_or(0)).or(a)
+}
+
+/// List all fds and collect GPU and NPU use from fdinfo (deduplicated by drm-client-id).
 /// Also returns the fds whose fdinfo parsed as DRM.
-fn scan_drm(dir: &mut PathBuf, buf: &mut String) -> (Vec<String>, Option<GpuSample>) {
+fn scan_drm(dir: &mut PathBuf, buf: &mut String) -> (Vec<DrmFd>, DrmUse) {
     let mut fds = Vec::new();
-    let mut gpu = None;
-    let Ok(rd) = std::fs::read_dir(dir.join("fd")) else { return (fds, gpu) };
-    let mut clients = Vec::new();
+    let mut sum = DrmUse::default();
+    let Ok(rd) = std::fs::read_dir(dir.join("fd")) else { return (fds, sum) };
     for e in rd.flatten() {
         let Ok(target) = std::fs::read_link(e.path()) else { continue };
-        if !target.as_os_str().as_encoded_bytes().starts_with(b"/dev/dri/") {
+        let target = target.as_os_str().as_encoded_bytes();
+        let npu = target.starts_with(b"/dev/accel/");
+        if !npu && !target.starts_with(b"/dev/dri/") {
             continue;
         }
-        let name = e.file_name().to_string_lossy().into_owned();
-        if add_drm_fd(dir, buf, &name, &mut clients, &mut gpu) {
-            fds.push(name);
+        let fd = DrmFd { fd: e.file_name().to_string_lossy().into_owned(), npu };
+        if add_drm_fd(dir, buf, &fd, &mut sum) {
+            fds.push(fd);
         }
     }
-    (fds, gpu)
+    (fds, sum)
 }
 
-/// Read GPU use from the fdinfo of fds already known to be DRM clients.
-fn read_drm(dir: &mut PathBuf, buf: &mut String, fds: &[String]) -> Option<GpuSample> {
-    let mut gpu = None;
-    let mut clients = Vec::new();
+/// Read GPU and NPU use from the fdinfo of fds already known to be DRM clients.
+fn read_drm(dir: &mut PathBuf, buf: &mut String, fds: &[DrmFd]) -> DrmUse {
+    let mut sum = DrmUse::default();
     for fd in fds {
-        add_drm_fd(dir, buf, fd, &mut clients, &mut gpu);
+        add_drm_fd(dir, buf, fd, &mut sum);
     }
-    gpu
+    sum
 }
 
 /// CPU % of total machine capacity.
@@ -299,6 +400,7 @@ pub fn cpu_pct(prev_ticks: u64, cur_ticks: u64, dt: Duration, clk_tck: u64, ncpu
 #[derive(Default)]
 struct Extra {
     engines: Vec<(&'static str, f32)>,
+    npu: Option<f32>,
     cycle: Option<f32>,
     ws_delta: i64,
     pf_delta: u64,
@@ -326,6 +428,7 @@ struct PrevSample {
     cpu_ticks: u64,
     io: Option<PidIo>,
     gpu_engines: Option<Vec<(String, u64)>>,
+    npu_busy_ns: Option<u64>,
     run_ns: Option<u64>,
     vm_rss: u64,
     page_faults: u64,
@@ -338,7 +441,7 @@ pub struct ProcessTracker {
     prev: HashMap<(i32, u64), PrevSample>,
     pub cache: HashMap<(i32, u64), Arc<StaticInfo>>,
     /// Fds whose fdinfo parsed as DRM, per process; re-found by a full fd scan now and then.
-    drm_fds: HashMap<(i32, u64), Vec<String>>,
+    drm_fds: HashMap<(i32, u64), Vec<DrmFd>>,
     /// The last pass read DRM fdinfo. After a pass without (window hidden), every process is scanned again,
     /// so GPU users that started meanwhile show at once.
     drm_last: bool,
@@ -384,24 +487,25 @@ impl ProcessTracker {
         let kernel = info.kernel_thread;
         let io = if !kernel && read(dir, buf, "io") { pp::parse_pid_io(buf) } else { None };
         let fds = if kernel { None } else { fd_count(dir) };
-        let gpu = if kernel || !opts.drm {
-            None
+        let used = if kernel || !opts.drm {
+            DrmUse::default()
         } else {
             let first_sight = !self.drm_last || (!self.drm_fds.contains_key(&key) && !self.prev.contains_key(&key));
-            let (list, gpu) = if needs_full_drm_scan(first_sight, pid, self.tick) {
+            let (list, used) = if needs_full_drm_scan(first_sight, pid, self.tick) {
                 scan_drm(dir, buf)
             } else {
                 let list = self.drm_fds.remove(&key).unwrap_or_default();
-                let gpu = if list.is_empty() { None } else { read_drm(dir, buf, &list) };
-                (list, gpu)
+                let used = read_drm(dir, buf, &list);
+                (list, used)
             };
-            if gpu.is_some() {
+            if used.gpu.is_some() || used.npu.is_some() {
                 self.drm_fds.insert(key, list);
             } else {
                 self.drm_fds.remove(&key);
             }
-            gpu
+            used
         };
+        let isolation = if kernel { None } else { info.isolation.or_else(|| sandboxed(&status, dir).then_some("Sandbox")) };
         let run_ns = if !kernel && opts.cycles && read(dir, buf, "schedstat") { pp::parse_schedstat(buf) } else { None };
         Some(ProcSample {
             pid,
@@ -414,10 +518,11 @@ impl ProcessTracker {
             nice: st.nice,
             policy: st.policy,
             threads: st.num_threads.max(status.threads),
-            session: st.session,
             fds,
             io,
-            gpu,
+            gpu: used.gpu,
+            npu: used.npu,
+            isolation,
             run_ns,
             page_faults: st.minflt + st.majflt,
             net: None,
@@ -448,6 +553,9 @@ impl ProcessTracker {
                     if let (Some(a), Some(b)) = (&p.gpu_engines, &s.gpu) {
                         extra.engines = engine_rates(a, &b.engines, secs);
                     }
+                    if let (Some(a), Some(b)) = (p.npu_busy_ns, s.npu.as_ref().and_then(|n| n.busy_ns)) {
+                        extra.npu = Some((b.saturating_sub(a) as f64 / (secs * 1e9) * 100.0).min(100.0) as f32);
+                    }
                     if let (Some(a), Some(b)) = (p.run_ns, s.run_ns) {
                         extra.cycle = Some((b.saturating_sub(a) as f64 / (secs * 1e9 * ncpu.max(1) as f64) * 100.0).clamp(0.0, 100.0) as f32);
                     }
@@ -467,6 +575,7 @@ impl ProcessTracker {
                     (0.0, 0.0, 0.0, z, z)
                 }
             };
+            let npu_busy_ns = s.npu.as_ref().and_then(|n| n.busy_ns);
             let gpu = s.gpu.as_ref().map(|_| extra.engines.first().map(|e| e.1).unwrap_or(0.0));
             cache.insert(key, s.info.clone());
             next.insert(
@@ -475,6 +584,7 @@ impl ProcessTracker {
                     cpu_ticks: s.cpu_ticks,
                     io: s.io,
                     gpu_engines: s.gpu.as_ref().map(|g| g.engines.clone()),
+                    npu_busy_ns,
                     run_ns: s.run_ns,
                     vm_rss: s.mem.vm_rss,
                     page_faults: s.page_faults,
@@ -495,6 +605,7 @@ impl ProcessTracker {
                 gpu_dedicated: s.gpu.as_ref().map(|g| g.dedicated),
                 gpu_shared: s.gpu.as_ref().and_then(|g| g.shared),
                 gpu_engines: extra.engines,
+                npu_pct: npu_busy_ns.map(|_| extra.npu.unwrap_or(0.0)),
                 cycle_pct: extra.cycle,
                 ws_delta: extra.ws_delta,
                 pf_delta: extra.pf_delta,
@@ -515,6 +626,18 @@ impl ProcessTracker {
 mod tests {
     use super::*;
 
+    #[test]
+    fn login_sessions() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("1000"), "NAME=a\nSTATE=active\nDISPLAY=2\n").unwrap();
+        std::fs::write(d.path().join("1001"), "NAME=b\nSTATE=lingering\n").unwrap();
+        let s = |p: &str| login_session(p, d.path());
+        assert_eq!(s("/user.slice/user-1000.slice/session-c4.scope").as_deref(), Some("c4"));
+        assert_eq!(s("/user.slice/user-1000.slice/user@1000.service/app.slice/app-x.scope").as_deref(), Some("2"));
+        assert_eq!(s("/user.slice/user-1001.slice/user@1001.service/init.scope"), None);
+        assert_eq!(s("/system.slice/cron.service"), None);
+    }
+
     fn fake(pid: i32, start: u64, ticks: u64) -> ProcSample {
         ProcSample {
             pid,
@@ -528,11 +651,12 @@ mod tests {
             nice: 0,
             policy: 0,
             threads: 1,
-            session: 0,
             fds: None,
             mem: Default::default(),
             io: None,
             gpu: None,
+            npu: None,
+            isolation: None,
             run_ns: None,
             page_faults: 0,
             net: None,
@@ -685,6 +809,82 @@ mod fd_tests {
         std::fs::remove_file(d.join("fdinfo/5")).unwrap();
         assert!(gpu(&t.sample_all(root.path(), opts)).is_none(), "closed fd shows no GPU use");
         assert!(!t.drm_fds.contains_key(&(42, 777)));
+    }
+
+    /// A fake /proc with one process, 42.
+    fn fake_proc(status: &str) -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let d = root.path().join("42");
+        std::fs::create_dir_all(d.join("fd")).unwrap();
+        std::fs::create_dir_all(d.join("fdinfo")).unwrap();
+        std::fs::create_dir_all(d.join("attr")).unwrap();
+        std::fs::create_dir_all(d.join("ns")).unwrap();
+        std::fs::write(d.join("stat"), "42 (fake) S 1 42 42 0 -1 0 0 0 0 0 5 5 0 0 20 0 1 0 777 0 0\n").unwrap();
+        std::fs::write(d.join("status"), status).unwrap();
+        (root, d)
+    }
+
+    #[test]
+    fn npu_use_is_kept_apart_from_the_gpu() {
+        let (root, d) = fake_proc("");
+        let fdinfo = |ns: u64| format!("drm-driver:\tamdxdna_accel_driver\ndrm-pdev:\t0000:c5:00.1\ndrm-client-id:\t9\ndrm-engine-npu:\t{ns} ns\ndrm-total-memory:\t1024 KiB\n");
+        for fd in ["5", "6"] {
+            // the same client through a duplicated fd
+            std::os::unix::fs::symlink("/dev/accel/accel0", d.join("fd").join(fd)).unwrap();
+            std::fs::write(d.join("fdinfo").join(fd), fdinfo(1_000_000_000)).unwrap();
+        }
+        // a GPU client with the same id is another client
+        std::os::unix::fs::symlink("/dev/dri/renderD128", d.join("fd/7")).unwrap();
+        std::fs::write(d.join("fdinfo/7"), "drm-client-id:\t9\ndrm-engine-gfx:\t5 ns\n").unwrap();
+        let opts = SampleOpts { drm: true, ..Default::default() };
+        let (mut t, t0) = (ProcessTracker::default(), Instant::now());
+        let s = t.sample_all(root.path(), opts);
+        assert_eq!(s[0].npu, Some(NpuSample { pdev: Some("0000:c5:00.1".into()), busy_ns: Some(1_000_000_000), dedicated: Some(0), shared: Some(1 << 20) }));
+        assert_eq!(s[0].gpu.as_ref().unwrap().engines, vec![("gfx".to_string(), 5)]);
+        assert_eq!(t.update(s, t0, 1)[0].npu_pct, Some(0.0), "first sample is a baseline");
+        for fd in ["5", "6"] {
+            std::fs::write(d.join("fdinfo").join(fd), fdinfo(1_500_000_000)).unwrap();
+        }
+        let s = t.sample_all(root.path(), opts);
+        assert_eq!(t.update(s, t0 + Duration::from_secs(2), 1)[0].npu_pct, Some(25.0));
+    }
+
+    #[test]
+    fn npu_without_busy_time_has_no_percent() {
+        let (root, d) = fake_proc("");
+        std::os::unix::fs::symlink("/dev/accel/accel0", d.join("fd/5")).unwrap();
+        std::fs::write(d.join("fdinfo/5"), "drm-driver:\tintel_vpu\ndrm-client-id:\t9\ndrm-resident-memory:\t2 MiB\n").unwrap();
+        let mut t = ProcessTracker::default();
+        let s = t.sample_all(root.path(), SampleOpts { drm: true, ..Default::default() });
+        let p = t.update(s, Instant::now(), 1);
+        assert_eq!((p[0].npu_pct, p[0].gpu_pct), (None, None));
+        assert_eq!(p[0].sample.npu.as_ref().unwrap().shared, Some(2 << 20));
+    }
+
+    #[test]
+    fn isolation_kinds() {
+        let of = |status: &str, cgroup: &str, label: Option<&str>, user_ns: Option<&str>| {
+            let (root, d) = fake_proc(status);
+            std::fs::write(d.join("cgroup"), format!("0::{cgroup}\n")).unwrap();
+            std::fs::write(d.join("cmdline"), "fake\0").unwrap();
+            if let Some(l) = label {
+                std::fs::write(d.join("attr/current"), l).unwrap();
+            }
+            if let Some(n) = user_ns {
+                std::os::unix::fs::symlink(n, d.join("ns/user")).unwrap();
+            }
+            ProcessTracker::default().sample_all(root.path(), SampleOpts::default())[0].isolation
+        };
+        let snap = "/user.slice/snap.a.a-1.scope";
+        assert_eq!(of("", "/app-flatpak-a.b-1.scope", None, None), Some("Flatpak"));
+        assert_eq!(of("", snap, Some("snap.a.a (enforce)\n"), None), Some("Snap"));
+        assert_eq!(of("", snap, Some("snap.a.a (complain)\n"), None), None, "a classic snap is not confined");
+        assert_eq!(of("NSpid:\t42\t1\n", "/x.scope", None, None), Some("Sandbox"));
+        let ours = std::fs::read_link("/proc/self/ns/user").unwrap();
+        assert_eq!(of("Seccomp:\t2\n", "/x.scope", None, Some("user:[1]")), Some("Sandbox"));
+        assert_eq!(of("Seccomp:\t2\n", "/x.service", None, ours.to_str()), None, "a filter alone is no sandbox");
+        assert_eq!(of("Seccomp:\t2\n", "/x.service", None, None), None);
+        assert_eq!(of("NSpid:\t42\n", "/x.scope", None, None), None);
     }
 
     #[test]

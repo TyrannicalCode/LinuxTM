@@ -1,6 +1,7 @@
 //! Neural processing units from the kernel's compute-accelerator subsystem (/sys/class/accel).
 //! intel_vpu exposes a cumulative busy time we turn into a utilisation graph; other drivers
-//! (amdxdna, habanalabs, ...) are listed with their details only.
+//! (amdxdna, habanalabs, ...) are listed with their details only. Use per process comes from DRM fdinfo
+//! (`process::NpuSample`): amdxdna gives time and memory, intel_vpu memory only.
 
 use super::history::Ring;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,12 @@ pub fn detect_npus(sys_root: &Path) -> Vec<NpuState> {
         .collect();
     v.sort_by(|a, b| a.pci_slot.cmp(&b.pci_slot));
     v
+}
+
+/// Whether this PC has an NPU. Looked up once: they are part of the processor or a fixed card.
+pub fn present() -> bool {
+    static PRESENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PRESENT.get_or_init(|| !detect_npus(Path::new("/sys")).is_empty())
 }
 
 /// Utilisation % from two cumulative busy-time readings.

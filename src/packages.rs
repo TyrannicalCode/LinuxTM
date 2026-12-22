@@ -70,6 +70,20 @@ pub fn lookup(exe: &Path) -> Option<PkgInfo> {
     None
 }
 
+/// Blocking: the packages owning `paths`, from the cache or looked up in one batch.
+pub fn lookup_all(paths: &[PathBuf]) -> HashMap<PathBuf, PkgInfo> {
+    let r = resolver();
+    let cached = |p: &PathBuf| r.cache.lock().ok().and_then(|c| c.get(p).cloned());
+    let missing: Vec<PathBuf> = paths.iter().filter(|p| cached(p).is_none()).cloned().collect();
+    if !missing.is_empty() {
+        let found = resolve_batch(&missing);
+        if let Ok(mut c) = r.cache.lock() {
+            c.extend(missing.into_iter().map(|p| (p.clone(), found.get(&p).cloned())));
+        }
+    }
+    paths.iter().filter_map(|p| Some((p.clone(), cached(p)??))).collect()
+}
+
 /// "app-flatpak-org.mozilla.firefox-1234.scope" / "snap.firefox.firefox-ab12.scope".
 pub fn sandbox_package(unit: &str) -> Option<PkgInfo> {
     if let Some(rest) = unit.strip_prefix("app-flatpak-") {
@@ -153,7 +167,9 @@ fn resolve_batch(paths: &[PathBuf]) -> HashMap<PathBuf, PkgInfo> {
             if let Some((path, rest)) = l.split_once(" is owned by ") {
                 let mut t = rest.split_whitespace();
                 if let Some(pkg) = t.next() {
-                    out.insert(PathBuf::from(path), PkgInfo { package: pkg.into(), publisher: None, version: t.next().map(Into::into) });
+                    let version = t.next().map(str::to_string);
+                    let desc = version.as_ref().and_then(|v| std::fs::read_to_string(format!("/var/lib/pacman/local/{pkg}-{v}/desc")).ok());
+                    out.insert(PathBuf::from(path), PkgInfo { package: pkg.into(), publisher: desc.as_deref().and_then(parse_pacman_packager), version });
                 }
             }
         }
@@ -176,6 +192,12 @@ pub fn parse_dpkg_s(s: &str) -> HashMap<PathBuf, String> {
     m
 }
 
+/// The packager in a pacman database `desc` file (the value is on the line after its key).
+fn parse_pacman_packager(desc: &str) -> Option<String> {
+    let name = publisher_name(desc.lines().skip_while(|l| *l != "%PACKAGER%").nth(1)?);
+    (!name.is_empty() && name != "Unknown Packager").then_some(name)
+}
+
 fn parse_tab_pairs(s: &str) -> HashMap<String, String> {
     s.lines().filter_map(|l| l.split_once('\t')).map(|(a, b)| (a.to_string(), b.to_string())).collect()
 }
@@ -195,6 +217,12 @@ mod tests {
         assert_eq!(m[Path::new("/usr/lib/x86_64-linux-gnu/libc.so.6")], "libc6");
         assert_eq!(m[Path::new("/usr/bin/x")], "foo");
         assert!(!m.contains_key(Path::new("/bin/sh")));
+    }
+    #[test]
+    fn pacman_packager() {
+        assert_eq!(parse_pacman_packager("%NAME%\nbash\n\n%PACKAGER%\nJane Doe <jane@example.org>\n\n%SIZE%\n1\n").as_deref(), Some("Jane Doe"));
+        assert_eq!(parse_pacman_packager("%PACKAGER%\nUnknown Packager\n"), None);
+        assert_eq!(parse_pacman_packager("%NAME%\nbash\n"), None);
     }
     #[test]
     fn publisher_and_sandboxes() {

@@ -102,8 +102,15 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, q: &str, out: &mut PageOut) {
         };
         sort.apply(o)
     });
+    let moved = super::arrow_target(ui.ctx(), idx.iter().position(|&i| Some(i) == st.selected), idx.len());
+    if let Some(i) = moved {
+        st.selected = Some(idx[i]);
+    }
     let cols = table::visible(COLUMNS, &st.cols);
     let mut tb = TableBuilder::new(ui).id_salt("startup-v2").striped(true).resizable(true).sense(egui::Sense::click()).cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+    if let Some(i) = moved {
+        tb = tb.scroll_to_row(i, None);
+    }
     for (i, c) in cols.iter().enumerate() {
         tb = tb.column(if i == cols.len() - 1 { Column::remainder() } else { Column::initial(c.width).at_least(40.0).clip(true) });
     }

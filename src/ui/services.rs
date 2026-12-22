@@ -162,8 +162,16 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, q: &str, out: &m
     });
     let running = rows.iter().filter(|s| s.status == ServiceStatus::Running).count();
     ui.label(RichText::new(format!("{} services, {} running", rows.len(), running)).small().color(super::muted(ui)));
+    let cur = rows.iter().position(|s| Some(&s.unit) == st.selected.as_ref());
+    let moved = super::arrow_target(ui.ctx(), cur, rows.len());
+    if let Some(i) = moved {
+        st.selected = Some(rows[i].unit.clone());
+    }
     let cols = table::visible(COLUMNS, &st.cols);
     let mut tb = TableBuilder::new(ui).id_salt("services").striped(true).resizable(true).sense(egui::Sense::click()).cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+    if let Some(i) = moved {
+        tb = tb.scroll_to_row(i, None);
+    }
     if st.scroll_to_selected {
         st.scroll_to_selected = false;
         if let Some(i) = rows.iter().position(|s| Some(&s.unit) == st.selected.as_ref()) {

@@ -4,7 +4,6 @@ use crate::parse::desktop::{self, exec_program, parse_desktop, set_key, tokenize
 use crate::parse::systemd as psd;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -103,28 +102,13 @@ fn read_dir_desktop(dir: &Path) -> Vec<(String, PathBuf)> {
         .unwrap_or_default()
 }
 
-static PUBLISHERS: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
-
-/// Package that owns a program (dpkg / rpm / pacman), cached.
-pub fn publisher_of(program_path: &str) -> Option<String> {
-    if let Some(v) = PUBLISHERS.lock().ok()?.get_or_insert_with(HashMap::new).get(program_path) {
-        return v.clone();
+/// The file whose package tells an item's publisher: its program, or the unit file.
+fn publisher_file(it: &StartupItem) -> Option<PathBuf> {
+    match it.source {
+        // `flatpak run ...` would name flatpak's own publisher, not the app's.
+        StartupSource::Autostart { .. } => resolve_program(&it.command).map(PathBuf::from).filter(|p| !p.ends_with("flatpak")),
+        StartupSource::UserUnit(_) => it.file.clone(),
     }
-    let r = if crate::util::which("dpkg").is_some() {
-        crate::util::run_capture("dpkg", &["-S", program_path])
-            .and_then(|s| s.lines().next().and_then(|l| l.split_once(':')).map(|(p, _)| p.split(',').next().unwrap_or(p).trim().to_string()))
-    } else if crate::util::which("rpm").is_some() {
-        crate::util::run_capture("rpm", &["-qf", "--qf", "%{NAME}", program_path]).map(|s| s.trim().to_string())
-    } else if crate::util::which("pacman").is_some() {
-        crate::util::run_capture("pacman", &["-Qoq", program_path]).map(|s| s.trim().to_string())
-    } else {
-        None
-    };
-    let r = r.filter(|s| !s.is_empty());
-    if let Ok(mut g) = PUBLISHERS.lock() {
-        g.get_or_insert_with(HashMap::new).insert(program_path.to_string(), r.clone());
-    }
-    r
 }
 
 fn resolve_program(exec: &str) -> Option<String> {
@@ -137,7 +121,7 @@ fn resolve_program(exec: &str) -> Option<String> {
 }
 
 /// Load autostart entries (user overrides system by file id).
-pub fn load_autostart(user_dir: &Path, system_dirs: &[PathBuf], current_desktop: &str, with_publisher: bool) -> Vec<StartupItem> {
+pub fn load_autostart(user_dir: &Path, system_dirs: &[PathBuf], current_desktop: &str) -> Vec<StartupItem> {
     let mut by_id: HashMap<String, (Option<PathBuf>, Option<PathBuf>)> = HashMap::new();
     for d in system_dirs.iter().rev() {
         for (id, p) in read_dir_desktop(d) {
@@ -160,10 +144,9 @@ pub fn load_autostart(user_dir: &Path, system_dirs: &[PathBuf], current_desktop:
         if !desktop::shown_in(&e, current_desktop) {
             continue;
         }
-        let publisher = if with_publisher { resolve_program(&e.exec).and_then(|p| publisher_of(&p)) } else { None };
         out.push(StartupItem {
             name: e.name.clone(),
-            publisher,
+            publisher: None,
             enabled: !e.hidden && e.gnome_autostart_enabled != Some(false),
             impact: Impact::NotMeasured,
             source: StartupSource::Autostart { id: id.clone(), system_path: sys, user_path: user },
@@ -212,7 +195,7 @@ pub fn load_startup() -> (Vec<StartupItem>, Option<Duration>) {
 /// Startup items and BIOS time, without the impact/running/disabled-time enrichment.
 pub fn load_startup_items(with_publisher: bool) -> (Vec<StartupItem>, Option<Duration>) {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    let mut items = load_autostart(&user_autostart_dir(), &system_autostart_dirs(), &desktop, with_publisher);
+    let mut items = load_autostart(&user_autostart_dir(), &system_autostart_dirs(), &desktop);
     let blame = crate::util::run_capture("systemd-analyze", &["--user", "blame", "--no-pager"])
         .map(|s| psd::parse_blame(&s))
         .unwrap_or_default();
@@ -242,10 +225,9 @@ pub fn load_startup_items(with_publisher: bool) -> (Vec<StartupItem>, Option<Dur
                 continue;
             }
             let impact = blame.get(&unit).map(|d| Impact::from_duration(*d)).unwrap_or(Impact::NotMeasured);
-            let publisher = if with_publisher { fragment.as_ref().and_then(|f| publisher_of(&f.to_string_lossy())) } else { None };
             items.push(StartupItem {
                 name: if description.is_empty() { unit.clone() } else { description },
-                publisher,
+                publisher: None,
                 enabled: state == "enabled",
                 impact,
                 source: StartupSource::UserUnit(unit),
@@ -257,6 +239,13 @@ pub fn load_startup_items(with_publisher: bool) -> (Vec<StartupItem>, Option<Dur
                 running: false,
                 disabled_at: None,
             });
+        }
+    }
+    if with_publisher {
+        let files: Vec<Option<PathBuf>> = items.iter().map(publisher_file).collect();
+        let found = crate::packages::lookup_all(&files.iter().flatten().cloned().collect::<Vec<_>>());
+        for (it, f) in items.iter_mut().zip(files) {
+            it.publisher = f.and_then(|f| found.get(&f)?.publisher.clone());
         }
     }
     let bios = crate::util::run_capture("systemd-analyze", &["--no-pager"]).and_then(|s| psd::parse_firmware_time(&s));
@@ -318,7 +307,7 @@ mod tests {
         let user = tmp.path().join("user");
         std::fs::create_dir_all(&sys).unwrap();
         std::fs::write(sys.join("foo.desktop"), "[Desktop Entry]\nName=Foo\nExec=foo\n").unwrap();
-        let items = load_autostart(&user, std::slice::from_ref(&sys), "X-Cinnamon", false);
+        let items = load_autostart(&user, std::slice::from_ref(&sys), "X-Cinnamon");
         assert_eq!(items.len(), 1);
         assert!(items[0].enabled);
         let StartupSource::Autostart { id, system_path, user_path } = &items[0].source else { panic!() };
@@ -326,11 +315,11 @@ mod tests {
         let t = std::fs::read_to_string(user.join("foo.desktop")).unwrap();
         assert!(t.contains("Hidden=true"));
         assert!(t.contains("X-GNOME-Autostart-enabled=false"));
-        let items = load_autostart(&user, std::slice::from_ref(&sys), "X-Cinnamon", false);
+        let items = load_autostart(&user, std::slice::from_ref(&sys), "X-Cinnamon");
         assert!(!items[0].enabled);
         let StartupSource::Autostart { id, system_path, user_path } = &items[0].source else { panic!() };
         set_autostart_enabled(&user, id, system_path.as_deref(), user_path.as_deref(), true).unwrap();
-        let items = load_autostart(&user, &[sys], "X-Cinnamon", false);
+        let items = load_autostart(&user, &[sys], "X-Cinnamon");
         assert!(items[0].enabled);
     }
 
@@ -339,16 +328,26 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(crate::startup_impact::RECORDER_ID), "[Desktop Entry]\nName=Rec\nExec=linuxtm --record-startup\n").unwrap();
         std::fs::write(tmp.path().join("a.desktop"), "[Desktop Entry]\nName=A\nExec=a\n").unwrap();
-        let v = load_autostart(tmp.path(), &[], "X-Cinnamon", false);
+        let v = load_autostart(tmp.path(), &[], "X-Cinnamon");
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].key(), "a.desktop");
+    }
+
+    #[test]
+    fn publisher_comes_from_the_program() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a.desktop"), "[Desktop Entry]\nName=A\nExec=/opt/a/a --hidden\n").unwrap();
+        std::fs::write(tmp.path().join("b.desktop"), "[Desktop Entry]\nName=B\nExec=/usr/bin/flatpak run org.b.B\n").unwrap();
+        let v = load_autostart(tmp.path(), &[], "X-Cinnamon");
+        assert_eq!(publisher_file(&v[0]), Some(PathBuf::from("/opt/a/a")));
+        assert_eq!(publisher_file(&v[1]), None);
     }
 
     #[test]
     fn only_show_in_filters() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("g.desktop"), "[Desktop Entry]\nName=G\nExec=g\nOnlyShowIn=GNOME;\n").unwrap();
-        assert!(load_autostart(&tmp.path().join("none"), &[tmp.path().to_path_buf()], "X-Cinnamon", false).is_empty());
+        assert!(load_autostart(&tmp.path().join("none"), &[tmp.path().to_path_buf()], "X-Cinnamon").is_empty());
     }
 
     #[test]

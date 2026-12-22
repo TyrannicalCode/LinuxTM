@@ -99,6 +99,7 @@ pub struct Settings {
     pub network_as_percent: bool,
     pub processes_columns: Vec<String>,
     pub details_columns: Vec<String>,
+    pub users_columns: Vec<String>,
     /// Users page: show the full account name instead of the login name.
     pub show_full_name: bool,
     /// Run new task: most recent first, at most `MAX_RECENT`.
@@ -138,6 +139,7 @@ impl Default for Settings {
             details_columns: ["name", "pid", "status", "user", "cpu", "private", "arch", "description"]
                 .map(String::from)
                 .to_vec(),
+            users_columns: ["user", "status", "id", "session", "client", "cpu", "memory", "disk", "network", "gpu", "gpuengine"].map(String::from).to_vec(),
             show_full_name: false,
             recent_commands: Vec::new(),
             tray_icon: true,

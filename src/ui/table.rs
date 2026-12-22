@@ -10,10 +10,12 @@ pub struct ColumnDef {
     pub numeric: bool,
     /// First click sorts highest-first (usage columns).
     pub desc_first: bool,
+    /// Off and greyed out in the column chooser on a PC without an NPU.
+    pub needs_npu: bool,
 }
 
 pub const fn col(id: &'static str, title: &'static str, width: f32, numeric: bool) -> ColumnDef {
-    ColumnDef { id, title, width, numeric, desc_first: numeric }
+    ColumnDef { id, title, width, numeric, desc_first: numeric, needs_npu: false }
 }
 
 impl ColumnDef {
@@ -25,6 +27,10 @@ impl ColumnDef {
     /// Sort lowest-first on the first click (ids such as PID).
     pub const fn asc(mut self) -> ColumnDef {
         self.desc_first = false;
+        self
+    }
+    pub const fn needs_npu(mut self) -> ColumnDef {
+        self.needs_npu = true;
         self
     }
 }
@@ -58,7 +64,11 @@ impl SortState {
 
 /// Visible column defs in the order of `all`.
 pub fn visible<'a>(all: &'a [ColumnDef], ids: &[String]) -> Vec<&'a ColumnDef> {
-    let v: Vec<&ColumnDef> = all.iter().filter(|c| ids.iter().any(|i| i == c.id)).collect();
+    visible_with(all, ids, crate::collect::npu::present())
+}
+
+fn visible_with<'a>(all: &'a [ColumnDef], ids: &[String], have_npu: bool) -> Vec<&'a ColumnDef> {
+    let v: Vec<&ColumnDef> = all.iter().filter(|c| have_npu || !c.needs_npu).filter(|c| ids.iter().any(|i| i == c.id)).collect();
     if v.is_empty() {
         all.iter().take(1).collect()
     } else {
@@ -69,7 +79,12 @@ pub fn visible<'a>(all: &'a [ColumnDef], ids: &[String]) -> Vec<&'a ColumnDef> {
 /// Column chooser (used as a header context menu and in "Select columns").
 pub fn column_menu(ui: &mut Ui, all: &[ColumnDef], ids: &mut Vec<String>) -> bool {
     let mut changed = false;
+    let have_npu = crate::collect::npu::present();
     for c in all.iter().skip(1) {
+        if c.needs_npu && !have_npu {
+            ui.add_enabled(false, egui::Checkbox::new(&mut false, c.title)).on_disabled_hover_text("This PC has no NPU");
+            continue;
+        }
         let mut on = ids.iter().any(|i| i == c.id);
         if ui.checkbox(&mut on, c.title).changed() {
             changed = true;
@@ -114,7 +129,9 @@ pub fn header_response(resp: &egui::Response, c: &ColumnDef, sort: &mut SortStat
     }
     resp.context_menu(|ui| {
         ui.label(RichText::new("Columns").strong());
-        changed |= column_menu(ui, all, ids);
+        // Taller than a small window on Details: scroll instead of running off its bottom.
+        let max = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 16.0).max(120.0);
+        egui::ScrollArea::vertical().max_height(max).show(ui, |ui| changed |= column_menu(ui, all, ids));
     });
     changed
 }
@@ -147,6 +164,14 @@ pub fn heat_bg(ui: &mut Ui, frac: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn npu_columns_need_an_npu() {
+        let all = [col("name", "Name", 100.0, false), col("npu", "NPU", 60.0, true).needs_npu(), col("gpu", "GPU", 60.0, true)];
+        let ids = ["name", "npu", "gpu"].map(String::from);
+        let shown = |npu| visible_with(&all, &ids, npu).iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(shown(true), ["name", "npu", "gpu"]);
+        assert_eq!(shown(false), ["name", "gpu"], "even when saved as shown on another PC");
+    }
     #[test]
     fn sort_toggle() {
         let a = col("name", "Name", 100.0, false);
