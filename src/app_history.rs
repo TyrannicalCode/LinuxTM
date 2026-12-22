@@ -247,6 +247,8 @@ mod tests {
                 gpu_shared: None,
                 npu_pct: None,
                 cycle_pct: None,
+                power: None,
+                power_avg: None,
                 ws_delta: 0,
                 pf_delta: 0,
                 net_tx_bps: None,

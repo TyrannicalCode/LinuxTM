@@ -78,8 +78,8 @@ pub fn fully_covered(target: Rect, above: &[Rect]) -> bool {
 
 /// A live connection to the X server, reused across samples.
 pub struct X11 {
-    conn: RustConnection,
-    root: Window,
+    pub(crate) conn: RustConnection,
+    pub(crate) root: Window,
     atoms: [u32; 13],
 }
 
@@ -134,7 +134,7 @@ impl X11 {
         self.conn.get_input_focus().is_ok_and(|c| c.reply().is_ok())
     }
 
-    fn clients(&self) -> Vec<Window> {
+    pub(crate) fn clients(&self) -> Vec<Window> {
         self.conn
             .get_property(false, self.root, self.atoms[CLIENT_LIST], AtomEnum::WINDOW, 0, 4096)
             .ok()
@@ -143,7 +143,7 @@ impl X11 {
             .unwrap_or_default()
     }
 
-    fn pid_of(&self, w: Window) -> Option<i32> {
+    pub(crate) fn pid_of(&self, w: Window) -> Option<i32> {
         let r = self.conn.get_property(false, w, self.atoms[WM_PID], AtomEnum::CARDINAL, 0, 1).ok()?.reply().ok()?;
         let v = r.value32()?.next().map(|v| v as i32);
         v

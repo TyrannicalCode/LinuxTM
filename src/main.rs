@@ -4,6 +4,7 @@ mod actions;
 mod app_history;
 mod apps;
 mod collect;
+mod hung;
 mod icons;
 mod notify_watch;
 mod packages;

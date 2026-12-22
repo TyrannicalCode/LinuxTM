@@ -650,7 +650,7 @@ impl eframe::App for LinuxTmApp {
         }
         self.focused = focused;
         self.collector.set_view(hidden, self.static_view());
-        self.collector.set_want_cycles(self.page == Page::Details && self.settings.details_columns.iter().any(|c| c == "cycle"));
+        self.collector.set_want_hung(self.settings.compact || matches!(self.page, Page::Processes | Page::Details));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

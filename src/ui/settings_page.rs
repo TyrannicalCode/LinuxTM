@@ -123,8 +123,9 @@ fn extra_permissions(ui: &mut egui::Ui, snap: &crate::collect::Snapshot) {
     };
     ok(ui, net_on, "Network usage per process", net_hint);
     ok(ui, snap.disk_times, "Disk time per process, for disk percents", if snap.disk_times { "" } else { "(run ./install.sh to install or update the helper)" });
+    ok(ui, snap.cpu_watts.is_some(), "Processor power, for the Power usage columns", if snap.cpu_watts.is_some() { "" } else if net_on { "(not reported by this processor, or the helper is too old)" } else { "(run ./install.sh to install the helper)" });
     ui.label(
-        RichText::new("LinuxTM never runs as root. The installer gives the app two narrow abilities that are switched on only for its background threads, and a small separate service counts network bytes and disk time per process.")
+        RichText::new("LinuxTM never runs as root. The installer gives the app two narrow abilities that are switched on only for its background threads, and a small separate service counts network bytes and disk time per process and reads the processor's energy meter.")
             .small()
             .color(super::muted(ui)),
     );

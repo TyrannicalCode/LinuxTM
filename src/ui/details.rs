@@ -125,7 +125,9 @@ pub fn value(id: &str, p: &ProcessInfo, snap: &Snapshot) -> (String, f64) {
         "name" => (s.info.name.clone(), 0.0),
         "pid" => (s.pid.to_string(), s.pid as f64),
         "status" => (
-            if p.efficiency { "Efficiency mode".into() } else { status_text(s.state).into() },
+            if snap.hung.contains(&s.pid) && !matches!(s.state, 'T' | 't') {
+                super::processes::NOT_RESPONDING.into()
+            } else if p.efficiency { "Efficiency mode".into() } else { status_text(s.state).into() },
             0.0,
         ),
         "user" => (snap.user_name(s.uid), 0.0),
@@ -352,7 +354,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
                         table::heat_bg(ui, p.cpu_pct / 50.0);
                     }
                     let (t, _) = value(c.id, p, snap);
-                    if c.id == "status" && p.efficiency {
+                    if c.id == "status" && t == super::processes::NOT_RESPONDING {
+                        table::cell_text(ui, false, RichText::new(t).color(theme::WARN));
+                    } else if c.id == "status" && p.efficiency {
                         table::cell_text(ui, false, RichText::new(format!("🍃 {t}")).color(theme::ACCENT));
                     } else {
                         table::cell_text(ui, c.numeric, t);

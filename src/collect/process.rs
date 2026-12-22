@@ -78,7 +78,7 @@ pub struct ProcSample {
     pub npu: Option<NpuSample>,
     /// How it is shut off from the rest of the system: "Flatpak", "Snap", "Container" or "Sandbox".
     pub isolation: Option<&'static str>,
-    /// Run time from /proc/<pid>/schedstat (ns).
+    /// CPU time of all threads in ns, from the process's CPU clock.
     pub run_ns: Option<u64>,
     pub page_faults: u64,
     /// Total (sent, received) socket bytes from linuxtm-netd; None when the helper is not running.
@@ -111,8 +111,12 @@ pub struct ProcessInfo {
     pub gpu_shared: Option<u64>,
     /// None when it does not use an NPU, or the driver gives no time per process.
     pub npu_pct: Option<f32>,
-    /// Share of all CPU time from schedstat run time (ns precision).
+    /// Share of the cycles of all processors, from the scheduler's cycle counter times.
     pub cycle_pct: Option<f32>,
+    /// Watts it uses; None when the CPU's power is not known.
+    pub power: Option<super::power::Power>,
+    /// Average of `power` over about 2 minutes.
+    pub power_avg: Option<f32>,
     /// Change of working set (bytes) and page faults since the previous sample.
     pub ws_delta: i64,
     pub pf_delta: u64,
@@ -258,8 +262,6 @@ fn load_static(dir: &Path, comm: &str, ppid: i32, pid: i32) -> StaticInfo {
 /// What `sample_all` reads besides the basics.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SampleOpts {
-    /// Read schedstat run time (the Cycles column).
-    pub cycles: bool,
     /// Read per-process GPU and NPU use from DRM fdinfo.
     pub drm: bool,
     /// Only this user's processes.
@@ -506,7 +508,6 @@ impl ProcessTracker {
             used
         };
         let isolation = if kernel { None } else { info.isolation.or_else(|| sandboxed(&status, dir).then_some("Sandbox")) };
-        let run_ns = if !kernel && opts.cycles && read(dir, buf, "schedstat") { pp::parse_schedstat(buf) } else { None };
         Some(ProcSample {
             pid,
             ppid: st.ppid,
@@ -523,7 +524,7 @@ impl ProcessTracker {
             gpu: used.gpu,
             npu: used.npu,
             isolation,
-            run_ns,
+            run_ns: crate::sys::process_run_ns(pid),
             page_faults: st.minflt + st.majflt,
             net: None,
             mem: status,
@@ -607,6 +608,8 @@ impl ProcessTracker {
                 gpu_engines: extra.engines,
                 npu_pct: npu_busy_ns.map(|_| extra.npu.unwrap_or(0.0)),
                 cycle_pct: extra.cycle,
+                power: None,
+                power_avg: None,
                 ws_delta: extra.ws_delta,
                 pf_delta: extra.pf_delta,
                 net_tx_bps: ntx,
@@ -765,17 +768,6 @@ mod fd_tests {
         }
         assert_eq!(count_entries(dir.path()), Some(4));
         assert_eq!(count_entries(&dir.path().join("missing")), None);
-    }
-
-    #[test]
-    fn cycles_only_when_asked() {
-        let me = std::process::id() as i32;
-        let run_ns = |cycles| {
-            let s = ProcessTracker::default().sample_all(Path::new("/proc"), SampleOpts { cycles, ..Default::default() });
-            s.iter().find(|s| s.pid == me).unwrap().run_ns
-        };
-        assert_eq!(run_ns(false), None);
-        assert!(run_ns(true).is_some());
     }
 
     #[test]

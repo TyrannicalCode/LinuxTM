@@ -25,6 +25,17 @@ pub fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// CPU time the process has used in ns, all its threads included, ended ones too. Anyone may read it for
+/// any process. On x86 the scheduler counts this with the processor's cycle counter (TSC).
+pub fn process_run_ns(pid: i32) -> Option<u64> {
+    // The kernel's MAKE_PROCESS_CPUCLOCK(pid, CPUCLOCK_SCHED).
+    let clock = (!pid << 3) | 2;
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: ts is written by the call.
+    check(unsafe { libc::clock_gettime(clock, &mut ts) }).ok()?;
+    Some(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64)
+}
+
 fn check(r: libc::c_int) -> io::Result<()> {
     if r == -1 {
         Err(io::Error::last_os_error())
@@ -250,6 +261,26 @@ pub fn raise_thread_caps() -> Caps {
 #[cfg(test)]
 mod cap_tests {
     use super::*;
+    #[test]
+    fn run_time_counts_all_threads() {
+        let me = std::process::id() as i32;
+        let before = process_run_ns(me).unwrap();
+        let spin = || {
+            let t = std::time::Instant::now();
+            let clock = || {
+                let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                // SAFETY: ts is written by the call.
+                unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+                ts.tv_nsec
+            };
+            while clock() < 60_000_000 && t.elapsed().as_secs() < 10 {}
+        };
+        let threads = [std::thread::spawn(spin), std::thread::spawn(spin)];
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        assert!(process_run_ns(me).unwrap() - before >= 120_000_000);
+        assert!(process_run_ns(1).is_some());
+        assert_eq!(process_run_ns(i32::MAX - 1), None);
+    }
     #[test]
     fn mask_bits() {
         assert_eq!(Caps::from_mask(0), Caps::default());

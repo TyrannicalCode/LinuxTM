@@ -589,11 +589,6 @@ pub fn parse_npu_fdinfo(s: &str) -> Option<NpuFdInfo> {
     o.client_id.is_some().then_some(o)
 }
 
-/// First field of /proc/<pid>/schedstat: time spent running, in ns.
-pub fn parse_schedstat(s: &str) -> Option<u64> {
-    s.split_whitespace().next()?.parse().ok()
-}
-
 #[cfg(test)]
 mod npu_tests {
     use super::*;
@@ -671,8 +666,7 @@ mod drm_tests {
         assert!(parse_drm_fdinfo("pos:\t0\nflags:\t0\n").is_none());
     }
     #[test]
-    fn schedstat_and_shstk() {
-        assert_eq!(parse_schedstat("123456 789 10\n"), Some(123456));
+    fn shstk() {
         assert_eq!(parse_pid_status("x86_Thread_features:\tshstk wrss\n").shstk, Some(true));
         assert_eq!(parse_pid_status("x86_Thread_features:\t\n").shstk, Some(false));
         assert_eq!(parse_pid_status("Name:\tx\n").shstk, None);

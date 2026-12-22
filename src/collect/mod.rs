@@ -9,9 +9,11 @@ pub mod memory;
 pub mod net;
 pub mod npu;
 pub mod nvml;
+pub mod power;
 pub mod process;
 
 use crate::apps::{Classifier, ProcKind, X11};
+use crate::hung::HungWindows;
 use crate::parse::proc as pp;
 use crate::settings::UpdateSpeed;
 use cpu::{CpuState, CpuStatic};
@@ -20,7 +22,7 @@ use gpu::{GpuDevice, GpuState, NvidiaRow};
 use memory::MemState;
 use net::{NetState, NetTracker};
 use process::{ProcessInfo, ProcessTracker};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +41,8 @@ pub struct Snapshot {
     pub icons: Arc<HashMap<i32, std::path::PathBuf>>,
     pub windows: Arc<HashMap<i32, Vec<String>>>,
     pub have_windows: bool,
+    /// Processes with a window that does not answer (X11 only).
+    pub hung: Arc<HashSet<i32>>,
     pub cpu: CpuState,
     pub cpu_static: Arc<CpuStatic>,
     pub mem: MemState,
@@ -52,6 +56,8 @@ pub struct Snapshot {
     pub net_helper: NetHelper,
     /// The helper measures disk time, so `ProcessInfo::disk_use` is known.
     pub disk_times: bool,
+    /// Watts of the processor, from the helper; None without it or when the processor does not measure them.
+    pub cpu_watts: Option<f32>,
     pub npus: Vec<npu::NpuState>,
     /// Memory slots/speed from the root helper; None without it.
     pub mem_hw: Option<crate::parse::hwinfo::MemHw>,
@@ -72,6 +78,7 @@ pub enum NetHelper {
 
 pub const NETSTATS_PATH: &str = "/run/linuxtm/netstats";
 pub const DISKSTATS_PATH: &str = "/run/linuxtm/diskstats";
+pub const POWER_PATH: &str = "/run/linuxtm/power";
 pub const HWINFO_PATH: &str = "/run/linuxtm/hwinfo";
 
 /// Read the helper's counters if the file is fresh (updated in the last 5 seconds).
@@ -126,8 +133,8 @@ pub struct CollectorFlags {
     pub static_page: AtomicBool,
     /// Other windows cover the window, or it is on another workspace.
     pub covered: AtomicBool,
-    /// A page shows the Cycles column (needs schedstat).
-    pub want_cycles: AtomicBool,
+    /// The page shows whether apps respond, so their windows are asked.
+    pub want_hung: AtomicBool,
     /// A GPU panel was shown: OpenGL/Vulkan versions are wanted (two process spawns, once).
     pub want_gpu_versions: AtomicBool,
     /// Set to wake the slow loop early (the window got focus); it then reads NVIDIA at once.
@@ -211,7 +218,7 @@ fn nvidia_smi(on: bool) -> (Vec<NvidiaRow>, Option<HashMap<i32, gpu::PmonRow>>) 
     }
     let nv = crate::util::run_capture(
         "nvidia-smi",
-        &["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,driver_version,pci.bus_id", "--format=csv,noheader,nounits"],
+        &["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,driver_version,pci.bus_id,power.draw", "--format=csv,noheader,nounits"],
     )
     .map(|s| gpu::parse_nvidia_smi(&s))
     .unwrap_or_default();
@@ -310,6 +317,8 @@ pub struct Collector {
     mem: MemState,
     disks: DiskTracker,
     disk_use: diskuse::DiskUseTracker,
+    power: power::PowerTracker,
+    hung: Option<HungWindows>,
     nets: NetTracker,
     gpu_devs: Vec<GpuDevice>,
     gpus: Vec<GpuState>,
@@ -340,6 +349,7 @@ struct ProcData {
     icons: Arc<HashMap<i32, std::path::PathBuf>>,
     windows: Arc<HashMap<i32, Vec<String>>>,
     have_windows: bool,
+    hung: Arc<HashSet<i32>>,
     net_helper: NetHelper,
     disk_times: bool,
 }
@@ -402,6 +412,8 @@ impl Collector {
             mem: MemState::default(),
             disks: DiskTracker::default(),
             disk_use: Default::default(),
+            power: Default::default(),
+            hung: None,
             nets: NetTracker::default(),
             gpu_devs,
             gpus,
@@ -478,6 +490,18 @@ impl Collector {
         self.flags.covered.store(covered, Ordering::Relaxed);
     }
 
+    /// Ask the windows whether they respond, while that is on screen.
+    fn find_hung(&mut self, quiet: bool) -> HashSet<i32> {
+        if quiet || !self.flags.want_hung.load(Ordering::Relaxed) {
+            self.hung = None;
+            return HashSet::new();
+        }
+        if self.hung.is_none() {
+            self.hung = HungWindows::connect();
+        }
+        self.hung.as_mut().map(|h| h.update()).unwrap_or_default()
+    }
+
     /// Full pass: system-wide and per-process data.
     pub fn sample_once(&mut self) -> Snapshot {
         self.sample(true)
@@ -531,7 +555,8 @@ impl Collector {
             .unwrap_or_default();
         // Processes
         if full {
-            let opts = process::SampleOpts { cycles: self.flags.want_cycles.load(Ordering::Relaxed), drm: !self.flags.quiet() && !(self.gpu_devs.is_empty() && self.npus.is_empty()), only_uid: None };
+            let quiet = self.flags.quiet();
+            let opts = process::SampleOpts { drm: !quiet && !(self.gpu_devs.is_empty() && self.npus.is_empty()), only_uid: None };
             let mut samples = self.procs.sample_all(Path::new("/proc"), opts);
             let net_helper = add_net(&mut samples);
             let mut processes = self.procs.update(samples, now, self.cpu.per_core.len().max(1));
@@ -550,7 +575,7 @@ impl Collector {
             self.pd.net_helper = net_helper;
             self.pd.processes = Arc::new(processes);
         }
-        let processes = self.pd.processes.clone();
+        let processes = &self.pd.processes;
         self.nets.update(&read("/proc/net/dev"), dt, &netx);
         self.cpu.update_nodes(&self.cpu_static.numa);
         for n in &mut self.npus {
@@ -593,6 +618,15 @@ impl Collector {
             st.vulkan_version = vk.clone();
         }
 
+        if full {
+            let quiet = self.flags.quiet();
+            // Unique here: this pass has just made it.
+            let processes: &mut Vec<_> = Arc::make_mut(&mut self.pd.processes);
+            self.power.update(Path::new(POWER_PATH), processes, &self.gpus, pmon.as_ref(), !quiet);
+            self.pd.hung = Arc::new(self.find_hung(quiet));
+        }
+        let processes = self.pd.processes.clone();
+
         self.seq += 1;
         let self_uid = crate::sys::uid();
         if full {
@@ -611,6 +645,8 @@ impl Collector {
             have_windows: pd.have_windows,
             net_helper: pd.net_helper,
             disk_times: pd.disk_times,
+            cpu_watts: self.power.cpu_watts,
+            hung: pd.hung.clone(),
             cpu: self.cpu.clone(),
             cpu_static: self.cpu_static.clone(),
             mem: self.mem.clone(),
@@ -744,8 +780,8 @@ impl CollectorHandle {
             *g = hook;
         }
     }
-    pub fn set_want_cycles(&self, on: bool) {
-        self.flags.want_cycles.store(on, Ordering::Relaxed);
+    pub fn set_want_hung(&self, on: bool) {
+        self.flags.want_hung.store(on, Ordering::Relaxed);
     }
     /// Ask once for the OpenGL/Vulkan versions (read on the next slow-loop round).
     pub fn want_gpu_versions(&self) {

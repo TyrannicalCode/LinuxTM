@@ -40,6 +40,7 @@ impl NvmlSource {
                     temp: d.temperature(TemperatureSensor::Gpu).ok().map(|t| t as f32),
                     driver: driver.clone(),
                     bus_id: self.bus_ids[i].clone(),
+                    watts: d.power_usage().ok().map(|mw| mw as f32 / 1000.0),
                 })
             })
             .collect()
