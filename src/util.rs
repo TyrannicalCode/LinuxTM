@@ -108,6 +108,30 @@ pub fn which(prog: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Quote a path for the shell if it needs it.
+pub fn shell_quote(p: &str) -> String {
+    if !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%".contains(c)) {
+        p.to_string()
+    } else {
+        format!("'{}'", p.replace('\'', "'\\''"))
+    }
+}
+
+/// LinuxTM's own program file: the AppImage when it runs from one.
+pub fn own_exe() -> Option<String> {
+    if let Ok(a) = std::env::var("APPIMAGE") {
+        return Some(a);
+    }
+    let exe = std::env::current_exe().ok()?.to_str()?.to_string();
+    // The kernel adds this once the file was replaced by an update.
+    Some(exe.trim_end_matches(" (deleted)").to_string())
+}
+
+/// `own_exe` as a shell command.
+pub fn own_command() -> Option<String> {
+    own_exe().map(|e| shell_quote(&e))
+}
+
 /// Run a command and return stdout if it exited successfully.
 pub fn run_capture(prog: &str, args: &[&str]) -> Option<String> {
     let out = std::process::Command::new(prog)

@@ -102,9 +102,78 @@ pub fn load_services(user: bool, unit_pids: &HashMap<String, i32>) -> Option<Vec
     Some(merge(&units, &files, unit_pids))
 }
 
+/// `systemctl show` of one service, for the Services window.
+#[derive(Clone, Debug, Default)]
+pub struct ServiceInfo {
+    props: HashMap<String, String>,
+    pub log: String,
+}
+
+const PROPS: &str = "Description,LoadState,ActiveState,SubState,Result,UnitFileState,FragmentPath,ExecStart,MainPID,MemoryCurrent,TasksCurrent,CPUUsageNSec,ActiveEnterTimestamp,User,Group,DynamicUser,Restart,RestartUSec,NRestarts,OnFailure,Requires,Wants,RequiredBy,WantedBy,TriggeredBy,Documentation";
+
+impl ServiceInfo {
+    fn parse(show: &str, log: String) -> ServiceInfo {
+        let props = show.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        ServiceInfo { props, log }
+    }
+
+    /// A property's value; None when it is empty or systemd says it has none.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        let v = self.props.get(key)?.trim();
+        // u64::MAX is how older versions print an unset number.
+        (!matches!(v, "" | "[not set]" | "18446744073709551615" | "n/a")).then_some(v)
+    }
+
+    pub fn number(&self, key: &str) -> Option<u64> {
+        self.get(key)?.parse().ok()
+    }
+
+    /// The command line from "{ path=/usr/sbin/cron ; argv[]=/usr/sbin/cron -f ; ignore_errors=no ; ... }".
+    pub fn command(&self) -> Option<&str> {
+        self.get("ExecStart")?.split_once("argv[]=")?.1.split(" ; ").next()
+    }
+}
+
+/// journalctl's lines without the time zone and this PC's name, so that the message fits:
+/// "2026-12-22T01:00:01+01:00 pc cron[812]: text" becomes "2026-12-22 01:00:01 cron[812]: text".
+fn short_log(log: &str) -> String {
+    let short = |l: &str| {
+        let (time, rest) = l.split_once(' ')?;
+        let (date, clock) = time.split_once('T')?;
+        Some(format!("{date} {} {}", clock.get(..8)?, rest.split_once(' ')?.1))
+    };
+    // Further lines of a message are indented, and "-- Boot ... --" has no time.
+    log.lines().map(|l| short(l).unwrap_or_else(|| l.to_string())).collect::<Vec<_>>().join("\n")
+}
+
+/// Blocking: everything the Services window shows about `unit`.
+pub fn load_info(unit: &str, user: bool) -> Option<ServiceInfo> {
+    let scope: &[&str] = if user { &["--user"] } else { &[] };
+    let show = crate::util::run_capture("systemctl", &[scope, &["show", "--no-pager", "-p", PROPS, "--", unit]].concat())?;
+    let log_unit = format!("{}={unit}", if user { "--user-unit" } else { "--unit" });
+    let log = crate::util::run_capture("journalctl", &[&log_unit, "--no-pager", "-q", "-n", "200", "-o", "short-iso"]).unwrap_or_default();
+    Some(ServiceInfo::parse(&show, short_log(&log)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_info() {
+        let s = "MainPID=812\nMemoryCurrent=[not set]\nTasksCurrent=18446744073709551615\nUser=\nExecStart={ path=/usr/sbin/cron ; argv[]=/usr/sbin/cron -f -P ; ignore_errors=no ; pid=812 }\nDescription=a=b\n";
+        let i = ServiceInfo::parse(s, String::new());
+        assert_eq!(i.number("MainPID"), Some(812));
+        assert_eq!((i.number("MemoryCurrent"), i.number("TasksCurrent"), i.get("User")), (None, None, None));
+        assert_eq!(i.command(), Some("/usr/sbin/cron -f -P"));
+        assert_eq!(i.get("Description"), Some("a=b"));
+    }
+
+    #[test]
+    fn log_lines() {
+        let s = "2026-12-22T01:00:01+01:00 pc cron[812]: (root) CMD (x)\n                      T more\n-- Boot 0123 --\n2026-12-22T01:00:02+0100 pc cron[812]: b\n";
+        assert_eq!(short_log(s), "2026-12-22 01:00:01 cron[812]: (root) CMD (x)\n                      T more\n-- Boot 0123 --\n2026-12-22 01:00:02 cron[812]: b");
+    }
 
     #[test]
     fn merge_units() {

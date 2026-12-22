@@ -1,19 +1,23 @@
-//! linuxtm-netd: root helper that counts network bytes and disk time per process with eBPF and
+//! linuxtm-netd: root helper that counts network bytes and disk time per process with eBPF, reads the
+//! processor's energy meter, and
 //! publishes the totals for LinuxTM in /run/linuxtm/netstats (world-readable, one line per process:
-//! `tgid tx_bytes rx_bytes`) and /run/linuxtm/diskstats (see `netbpf::disk::render`). It reads nothing from users and accepts no input.
+//! `tgid tx_bytes rx_bytes`) and /run/linuxtm/diskstats (see `netbpf::disk::render`) and
+//! /run/linuxtm/power (see `rapl::render`). It reads nothing from users and accepts no input.
 
 #[path = "../netbpf/mod.rs"]
 mod netbpf;
 #[path = "../parse/hwinfo.rs"]
 #[allow(dead_code)]
 mod hwinfo;
+#[path = "../rapl.rs"]
+mod rapl;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn usage() -> ! {
-    println!("linuxtm-netd {}\nCounts network bytes and disk time per process for LinuxTM.\n\nUsage: linuxtm-netd [--dir DIR] [--once]\n  --dir DIR  output directory (default /run/linuxtm)\n  --once     print one sample to stdout after 1 s and exit", env!("CARGO_PKG_VERSION"));
+    println!("linuxtm-netd {}\nCounts network bytes and disk time per process and reads the processor's energy meter for LinuxTM.\n\nUsage: linuxtm-netd [--dir DIR] [--once]\n  --dir DIR  output directory (default /run/linuxtm)\n  --once     print one sample to stdout after 1 s and exit", env!("CARGO_PKG_VERSION"));
     std::process::exit(0)
 }
 
@@ -50,6 +54,10 @@ fn publish(dir: &std::path::Path, name: &str, text: &str) {
     }
 }
 
+fn open_energy() -> Option<rapl::Rapl> {
+    rapl::Rapl::open(std::path::Path::new("/sys/class/powercap"))
+}
+
 fn main() {
     let mut dir = PathBuf::from("/run/linuxtm");
     let mut once = false;
@@ -76,6 +84,11 @@ fn main() {
         Err(e) => eprintln!("linuxtm-netd: cannot start per-process disk timing: {e}"),
     }
     let started = Instant::now();
+    let mut energy = open_energy();
+    match &energy {
+        Some(_) => eprintln!("linuxtm-netd: reading processor energy"),
+        None => eprintln!("linuxtm-netd: no processor energy meter found so far"),
+    }
     let disk_text = |times: &[netbpf::disk::DiskTime]| netbpf::disk::render(started.elapsed().as_millis(), times, &std::fs::read_to_string("/proc/diskstats").unwrap_or_default());
     if once {
         std::thread::sleep(Duration::from_secs(1));
@@ -85,18 +98,19 @@ fn main() {
         if let Ok(d) = &disks {
             print!("{}", disk_text(&d.read()));
         }
-        std::process::exit(if tracker.is_err() { 1 } else { 0 });
-    }
-    if tracker.is_err() && disks.is_err() {
-        // Keep serving hwinfo; the app shows "—" for network and MB/s for disk.
-        loop {
-            std::thread::sleep(Duration::from_secs(3600));
+        if let Some(j) = energy.as_mut().and_then(|e| e.joules()) {
+            print!("{}", rapl::render(started.elapsed().as_millis(), j));
         }
+        std::process::exit(if tracker.is_err() { 1 } else { 0 });
     }
     let mut tick = 0u64;
     loop {
         tick += 1;
         let prune = tick % 10 == 0;
+        if energy.is_none() && prune {
+            // The powercap driver may be loaded after this service has started.
+            energy = open_energy();
+        }
         if let Ok(t) = &tracker {
             let counts = t.read();
             publish(&dir, "netstats", &netbpf::render(&counts));
@@ -110,6 +124,9 @@ fn main() {
             if prune {
                 d.prune(&times, &alive_pids());
             }
+        }
+        if let Some(j) = energy.as_mut().and_then(|e| e.joules()) {
+            publish(&dir, "power", &rapl::render(started.elapsed().as_millis(), j));
         }
         std::thread::sleep(Duration::from_secs(1));
     }

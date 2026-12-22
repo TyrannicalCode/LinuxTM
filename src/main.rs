@@ -4,13 +4,18 @@ mod actions;
 mod app_history;
 mod apps;
 mod collect;
+mod hung;
 mod icons;
 mod notify_watch;
 mod packages;
 mod parse;
+// Shared with linuxtm-netd, which alone writes the file.
+#[allow(dead_code)]
+mod rapl;
 mod recorder;
 mod services;
 mod settings;
+mod shortcut;
 mod startup;
 mod startup_impact;
 mod tray;
@@ -97,7 +102,7 @@ fn icon() -> egui::IconData {
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Usage: linuxtm [--page <processes|performance|app-history|startup|users|details|services|settings>] [--new-instance] [--record-startup] [--record-history]");
+        println!("Usage: linuxtm [--page <processes|performance|app-history|startup|users|details|services|settings>] [--new-instance] [--services [UNIT] [--user]] [--record-startup] [--record-history]");
         return Ok(());
     }
     if args.iter().any(|a| a == "--record-startup") {
@@ -115,6 +120,10 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("linuxtm {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    if let Some(i) = args.iter().position(|a| a == "--services") {
+        let unit = args.get(i + 1).filter(|a| !a.starts_with("--")).cloned();
+        return ui::services_window::run(unit, args.iter().any(|a| a == "--user"), icon());
     }
     let page_arg = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).cloned();
     let page = page_arg.as_deref().and_then(settings::Page::from_arg);

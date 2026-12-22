@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use super::history::Ring;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuVendor {
@@ -35,6 +36,10 @@ pub struct GpuState {
     pub mem_total: u64,
     pub shared_used: Option<u64>,
     pub temp_c: Option<f32>,
+    /// Power draw of a graphics card. None for built-in graphics (part of the CPU's power) and when not reported.
+    pub watts: Option<f32>,
+    /// Last energy reading (µJ), for drivers that report energy instead of power.
+    energy: Option<(u64, Instant)>,
     pub pci_slot: String,
     /// Engine utilisation history (label, ring). 3D, Copy, Video Encode and Video Decode always
     /// exist; other engines appear when a process uses them.
@@ -102,9 +107,11 @@ pub struct NvidiaRow {
     pub temp: Option<f32>,
     pub driver: String,
     pub bus_id: String,
+    /// Power draw of the whole card; None when it reports none.
+    pub watts: Option<f32>,
 }
 
-/// `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,driver_version,pci.bus_id --format=csv,noheader,nounits`
+/// `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,driver_version,pci.bus_id,power.draw --format=csv,noheader,nounits`
 pub fn parse_nvidia_smi(s: &str) -> Vec<NvidiaRow> {
     s.lines()
         .filter_map(|l| {
@@ -121,6 +128,7 @@ pub fn parse_nvidia_smi(s: &str) -> Vec<NvidiaRow> {
                 temp: f[4].parse().ok(),
                 driver: f[5].to_string(),
                 bus_id: f.get(6).map(|s| s.to_lowercase()).unwrap_or_default(),
+                watts: f.get(7).and_then(|v| v.parse().ok()),
             })
         })
         .collect()
@@ -269,6 +277,21 @@ pub fn detect_gpus(sys_root: &Path) -> Vec<GpuDevice> {
     out
 }
 
+/// Power draw of a graphics card from its hwmon directory: amdgpu reports power (µW), i915 and xe energy (µJ).
+/// Built-in AMD graphics report the power of the whole processor there; they have no power limit
+/// (`power1_cap`), or one labelled "slowPPT", and are left out.
+fn hwmon_watts(dir: &Path, last: &mut Option<(u64, Instant)>) -> Option<f32> {
+    let num = |n: &str| rd(dir.join(n)).parse::<u64>().ok();
+    if let Some(uw) = num("power1_average").or_else(|| num("power1_input")) {
+        let card = dir.join("power1_cap").exists() && rd(dir.join("power1_label")) != "slowPPT";
+        return card.then_some(uw as f32 / 1e6);
+    }
+    let now = (num("energy1_input").or_else(|| num("energy2_input"))?, Instant::now());
+    let (uj, at) = last.replace(now)?;
+    let secs = (now.1 - at).as_secs_f64();
+    (now.0 >= uj && secs > 0.0).then(|| ((now.0 - uj) as f64 / 1e6 / secs) as f32)
+}
+
 impl GpuState {
     pub fn new(index: usize, d: &GpuDevice) -> GpuState {
         let driver_version = rd(format!("/sys/module/{}/version", d.driver));
@@ -285,6 +308,8 @@ impl GpuState {
             mem_total: 0,
             shared_used: None,
             temp_c: None,
+            watts: None,
+            energy: None,
             pci_slot: d.pci_slot.clone(),
             engines: DEFAULT_ENGINES.iter().map(|e| (*e, Ring::default())).collect(),
             shared_ring: Ring::default(),
@@ -315,11 +340,13 @@ impl GpuState {
         self.shared_used = self.shared_used.filter(|_| asleep).map(|_| 0);
         if asleep {
             util = Some(0.0);
+            self.watts = Some(0.0);
         } else if let Some(r) = row() {
             util = Some(r.util);
             self.mem_used = r.mem_used;
             self.mem_total = r.mem_total;
             self.temp_c = r.temp;
+            self.watts = r.watts;
             self.driver_version = r.driver.clone();
             if self.name.ends_with("GPU") || self.name.is_empty() {
                 self.name = r.name.clone();
@@ -335,8 +362,10 @@ impl GpuState {
                 self.mem_total = v;
             }
             self.shared_used = rd(dev.join("mem_info_gtt_used")).parse().ok();
+            self.watts = None;
             if let Ok(h) = std::fs::read_dir(dev.join("hwmon")) {
                 for e in h.flatten() {
+                    self.watts = self.watts.or_else(|| hwmon_watts(&e.path(), &mut self.energy));
                     if let Ok(t) = rd(e.path().join("temp1_input")).parse::<f32>() {
                         self.temp_c = Some(t / 1000.0);
                     }
@@ -374,6 +403,26 @@ impl GpuState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_power_from_hwmon() {
+        let d = tempfile::tempdir().unwrap();
+        let put = |n: &str, v: &str| std::fs::write(d.path().join(n), v).unwrap();
+        let mut last = None;
+        assert_eq!(hwmon_watts(d.path(), &mut last), None);
+        put("energy1_input", "1000000\n");
+        assert_eq!(hwmon_watts(d.path(), &mut last), None, "one reading says nothing");
+        let t = Instant::now().checked_sub(std::time::Duration::from_secs(2)).unwrap();
+        last = Some((1_000_000, t));
+        put("energy1_input", "61000000\n");
+        assert!((hwmon_watts(d.path(), &mut last).unwrap() - 30.0).abs() < 0.5);
+        put("power1_average", "45000000\n");
+        assert_eq!(hwmon_watts(d.path(), &mut last), None, "built-in graphics");
+        put("power1_cap", "200000000\n");
+        assert_eq!(hwmon_watts(d.path(), &mut last), Some(45.0));
+        put("power1_label", "slowPPT\n");
+        assert_eq!(hwmon_watts(d.path(), &mut last), None, "built-in graphics with a limit");
+    }
 
     #[test]
     fn latest_sample_wins() {
@@ -447,7 +496,7 @@ mod tests {
     fn nvidia_row_only_for_awake_nvidia_gpu() {
         let dir = tempfile::tempdir().unwrap();
         let dev = |vendor, slot: &str| GpuDevice { device_dir: dir.path().join(slot), vendor, name: "x".into(), driver: "none".into(), pci_slot: slot.into(), name_pending: false };
-        let row = NvidiaRow { name: "n".into(), util: 77.0, mem_used: 1, mem_total: 2, temp: None, driver: String::new(), bus_id: "00000000:99:00.0".into() };
+        let row = NvidiaRow { name: "n".into(), util: 77.0, mem_used: 1, mem_total: 2, temp: None, driver: String::new(), bus_id: "00000000:99:00.0".into(), watts: Some(50.0) };
         let (intel, nvidia) = (dev(GpuVendor::Intel, "0000:00:02.0"), dev(GpuVendor::Nvidia, "0000:01:00.0"));
         let mut g = GpuState::new(0, &intel);
         g.update(&intel, std::slice::from_ref(&row), None, None);

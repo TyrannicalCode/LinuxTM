@@ -112,6 +112,8 @@ pub enum Action {
     Dump { pid: i32, name: String },
     Raise { pid: i32 },
     OpenProgram(Vec<String>),
+    /// Give Ctrl+Shift+Esc to LinuxTM, or take it away.
+    Shortcut { on: bool },
     Elevated(Vec<String>),
     /// Restart a desktop shell process (panel, desktop icons) the way it supports.
     RestartShell { pid: i32, starttime: u64, name: String },
@@ -159,6 +161,7 @@ impl Action {
             Action::Raise { pid } => format!("Switch to PID {pid}"),
             Action::OpenProgram(a) => format!("Open {}", a.join(" ")),
             Action::Elevated(a) => a.join(" "),
+            Action::Shortcut { .. } => "Set the Ctrl+Shift+Esc shortcut".into(),
             Action::RestartShell { name, .. } => format!("Restart {name}"),
             Action::SendMessage { user, .. } => format!("Send message to {user}"),
         }
@@ -226,6 +229,15 @@ fn live_parent_map() -> HashMap<i32, i32> {
             Some((pid, pp::parse_pid_stat(&s)?.ppid))
         })
         .collect()
+}
+
+fn service_argv(unit: &str, verb: ServiceVerb, user: bool, init_d: &Path) -> Vec<String> {
+    // For a service that also has an old init script, systemctl changes the script's boot links itself,
+    // as whoever runs it. Only root may, and systemd asks for a password for its own part only.
+    let boot = matches!(verb, ServiceVerb::Enable | ServiceVerb::Disable);
+    let as_root = boot && !user && sys::uid() != 0 && init_d.join(unit.trim_end_matches(".service")).exists();
+    let words = [as_root.then_some("pkexec"), Some("systemctl"), user.then_some("--user"), Some(verb.arg()), Some(unit)];
+    words.into_iter().flatten().map(String::from).collect()
 }
 
 /// The pkexec command line that performs `a` as root, when one exists.
@@ -401,13 +413,7 @@ pub fn perform(a: &Action) -> Result<String, ActionError> {
             spawn_detached(&argv)
         }
         Action::Service { unit, verb, user } => {
-            let mut argv = vec!["systemctl".to_string()];
-            if *user {
-                argv.push("--user".into());
-            }
-            argv.push(verb.arg().into());
-            argv.push(unit.clone());
-            run_checked(&argv).map(|_| format!("{} {}", verb.arg(), unit))
+            run_checked(&service_argv(unit, *verb, *user, Path::new("/etc/init.d"))).map(|_| format!("{} {}", verb.arg(), unit))
         }
         Action::Startup { source, enable } => {
             crate::startup::set_enabled(source, *enable).map_err(|err| ActionError::Failed(err.to_string()))?;
@@ -480,6 +486,7 @@ pub fn perform(a: &Action) -> Result<String, ActionError> {
             }
         }
         Action::OpenProgram(argv) => spawn_detached(argv),
+        Action::Shortcut { on } => crate::shortcut::set(*on).map_err(ActionError::Failed),
         Action::Elevated(argv) => run_checked(argv).map(|_| "Done".into()),
     }
 }
@@ -535,6 +542,18 @@ mod restart_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_services_change_their_boot_links_as_root() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("cron"), "").unwrap();
+        let cmd = |unit, verb, user| service_argv(unit, verb, user, d.path()).join(" ");
+        let root = if sys::uid() == 0 { "" } else { "pkexec " };
+        assert_eq!(cmd("cron.service", ServiceVerb::Disable, false), format!("{root}systemctl disable cron.service"));
+        assert_eq!(cmd("cron.service", ServiceVerb::Restart, false), "systemctl restart cron.service");
+        assert_eq!(cmd("cron.service", ServiceVerb::Enable, true), "systemctl --user enable cron.service");
+        assert_eq!(cmd("ssh.service", ServiceVerb::Enable, false), "systemctl enable ssh.service");
+    }
 
     #[test]
     fn priority_classes() {

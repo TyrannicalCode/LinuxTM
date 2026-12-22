@@ -5,6 +5,7 @@ use super::{theme, PageOut};
 use crate::actions::Action;
 use crate::apps::ProcKind;
 use crate::collect::diskuse::busiest;
+use crate::collect::power::Power;
 use crate::collect::process::ProcessInfo;
 use crate::collect::Snapshot;
 use crate::settings::{Page, Settings};
@@ -14,7 +15,7 @@ use egui_extras::{Column, TableBuilder};
 use std::collections::{HashMap, HashSet};
 
 pub const COLUMNS: &[ColumnDef] = &[
-    col("name", "Name", 300.0, false),
+    col("name", "Name", 250.0, false),
     col("type", "Type", 90.0, false),
     col("status", "Status", 120.0, false),
     col("publisher", "Publisher", 150.0, false),
@@ -30,8 +31,8 @@ pub const COLUMNS: &[ColumnDef] = &[
     col("npu", "NPU", 60.0, true).needs_npu(),
     col("npuengine", "NPU engine", 110.0, false).needs_npu(),
     col("isolation", "Isolation", 80.0, false),
-    col("power", "Power usage", 100.0, false).desc(),
-    col("powertrend", "Power usage trend", 120.0, false).desc(),
+    col("power", "Power usage", 130.0, false).desc(),
+    col("powertrend", "Power usage trend", 130.0, false).desc(),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +59,8 @@ pub struct Row {
     pub net: Option<f64>,
     pub gpu: Option<f32>,
     pub npu: Option<f32>,
+    pub power: Option<Power>,
+    pub power_avg: Option<f32>,
     pub status: String,
     pub proc_kind: ProcKind,
     pub has_window: bool,
@@ -72,8 +75,6 @@ pub struct State {
     pub collapsed_groups: HashSet<ProcKind>,
     pub selected_is_group: bool,
     pub selected_key: Option<String>,
-    trend: HashMap<String, f32>,
-    trend_seq: u64,
 }
 
 impl Default for State {
@@ -85,8 +86,6 @@ impl Default for State {
             collapsed_groups: HashSet::new(),
             selected_is_group: false,
             selected_key: None,
-            trend: HashMap::new(),
-            trend_seq: 0,
         }
     }
 }
@@ -103,14 +102,19 @@ fn matches(snap: &Snapshot, p: &ProcessInfo, q: &str) -> bool {
         || super::publisher_matches(p, q)
 }
 
-fn status_of(ps: &[&ProcessInfo]) -> String {
+/// Status of an app with a window that does not answer.
+pub const NOT_RESPONDING: &str = "Not responding";
+
+fn status_of(ps: &[&ProcessInfo], snap: &Snapshot) -> String {
     if ps.is_empty() {
         return String::new();
     }
     if ps.iter().all(|p| p.sample.state == 'T' || p.sample.state == 't') {
         "⏸ Suspended".into()
+    } else if ps.iter().any(|p| snap.hung.contains(&p.pid())) {
+        NOT_RESPONDING.into()
     } else if ps.iter().all(|p| p.sample.state == 'Z') {
-        "Not responding (zombie)".into()
+        "Zombie".into()
     } else if ps.iter().any(|p| p.efficiency) {
         "🍃 Efficiency mode".into()
     } else {
@@ -147,8 +151,11 @@ pub fn app_owner_fn(snap: &Snapshot) -> impl Fn(i32) -> Option<String> {
 fn cmp_rows(a: &Row, b: &Row, st: &State, snap: &Snapshot) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let sort = &st.sort;
+    let watts = |p: Option<Power>| p.map_or(-1.0, |p| p.total());
     let o = match sort.col {
-        "cpu" | "power" | "powertrend" => a.cpu.partial_cmp(&b.cpu).unwrap_or(Ordering::Equal),
+        "power" => watts(a.power).total_cmp(&watts(b.power)),
+        "powertrend" => a.power_avg.unwrap_or(-1.0).total_cmp(&b.power_avg.unwrap_or(-1.0)),
+        "cpu" => a.cpu.partial_cmp(&b.cpu).unwrap_or(Ordering::Equal),
         "memory" => a.mem.cmp(&b.mem),
         "disk" if st.disk_pct => a.disk_pct.partial_cmp(&b.disk_pct).unwrap_or(Ordering::Equal),
         "disk" => a.disk.partial_cmp(&b.disk).unwrap_or(Ordering::Equal),
@@ -222,7 +229,9 @@ pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> 
             net: ps.iter().filter_map(|p| p.net_bps()).reduce(|a, b| a + b),
             gpu: (!gpus.is_empty()).then(|| gpus.iter().sum::<f32>().min(100.0)),
             npu: super::npu_sum(ps.iter().copied()),
-            status: status_of(&ps),
+            power: ps.iter().filter_map(|p| p.power).reduce(Power::add),
+            power_avg: ps.iter().filter_map(|p| p.power_avg).reduce(|a, b| a + b),
+            status: status_of(&ps, snap),
             proc_kind: kind,
             has_window,
         });
@@ -250,6 +259,8 @@ pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> 
                 net: None,
                 gpu: None,
                 npu: None,
+                power: None,
+                power_avg: None,
                 status: String::new(),
                 proc_kind: k,
                 has_window: false,
@@ -285,7 +296,9 @@ pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> 
                         net: p.net_bps(),
                         gpu: p.gpu_pct,
                         npu: p.npu_pct,
-                        status: status_of(&[p]),
+                        power: p.power,
+                        power_avg: p.power_avg,
+                        status: status_of(&[p], snap),
                         proc_kind: r.proc_kind,
                         has_window: snap.windows.contains_key(&p.pid()),
                         expanded: false,
@@ -302,23 +315,39 @@ pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> 
     out
 }
 
-pub fn power_label(cpu: f32, gpu: f32) -> &'static str {
-    let v = cpu + gpu * 0.5;
-    if v < 0.5 {
-        "Very low"
-    } else if v < 3.0 {
-        "Low"
-    } else if v < 10.0 {
-        "Moderate"
-    } else if v < 30.0 {
-        "High"
-    } else {
-        "Very high"
+/// A band like the ones Windows shows, and the watts behind it. The limits are LinuxTM's own: Microsoft
+/// does not publish its.
+fn power_text(watts: f32) -> String {
+    let band = match watts {
+        w if w < 1.0 => "Very low",
+        w if w < 5.0 => "Low",
+        w if w < 15.0 => "Moderate",
+        w if w < 40.0 => "High",
+        _ => "Very high",
+    };
+    match watts {
+        w if w < 0.05 => band.into(),
+        w if w < 99.95 => format!("{band} ({w:.1} W)"),
+        w => format!("{band} ({w:.0} W)"),
     }
 }
 
-fn power_heat(cpu: f32, gpu: f32) -> f32 {
-    ((cpu + gpu * 0.5) / 30.0).clamp(0.0, 1.0)
+fn power_cell(ui: &mut egui::Ui, watts: Option<f32>) {
+    match watts {
+        Some(w) => {
+            table::heat_bg(ui, w / 40.0);
+            table::cell_text(ui, false, power_text(w));
+        }
+        None => table::cell_text(ui, false, RichText::new("—").color(super::muted(ui))),
+    }
+}
+
+/// Why there are no watts.
+fn power_hint(snap: &Snapshot) -> &'static str {
+    match snap.net_helper {
+        crate::collect::NetHelper::Running => "This processor does not report its power, or the linuxtm-netd helper is older than LinuxTM.",
+        _ => "Measuring power needs the linuxtm-netd helper. Run ./install.sh without --no-root to install it.",
+    }
 }
 
 pub fn toolbar(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut Settings, out: &mut PageOut) {
@@ -429,16 +458,6 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
                 .small()
                 .color(super::muted(ui)),
         );
-    }
-    // Power trend (EMA over ~2 minutes) per row key, updated once per snapshot.
-    if st.trend_seq != snap.seq {
-        st.trend_seq = snap.seq;
-        let alpha = (snap.interval.as_secs_f32() / 120.0).clamp(0.005, 1.0);
-        for r in &rows {
-            let v = r.cpu + r.gpu.unwrap_or(0.0) * 0.5;
-            let e = st.trend.entry(r.key.clone()).or_insert(v);
-            *e += (v - *e) * alpha;
-        }
     }
     let cols = table::visible(COLUMNS, &settings.processes_columns);
     let dark = ui.visuals().dark_mode;
@@ -604,7 +623,7 @@ fn cell(ui: &mut egui::Ui, c: &ColumnDef, r: &Row, snap: &Snapshot, usage: &supe
         _ if r.kind == RowKind::Window => {}
         "type" => table::cell_text(ui, false, if r.has_window || r.proc_kind == ProcKind::App { "App" } else { "Process" }),
         "status" => {
-            let col = if r.status.contains("Efficiency") { theme::LEAF } else { ui.visuals().text_color() };
+            let col = if r.status.contains("Efficiency") { theme::LEAF } else if r.status == NOT_RESPONDING { theme::WARN } else { ui.visuals().text_color() };
             table::cell_text(ui, false, RichText::new(&r.status).color(col));
         }
         "pid" => table::cell_text(ui, true, if r.kind == RowKind::Parent { String::new() } else { r.pid.map(|p| p.to_string()).unwrap_or_default() }),
@@ -651,14 +670,17 @@ fn cell(ui: &mut egui::Ui, c: &ColumnDef, r: &Row, snap: &Snapshot, usage: &supe
         "npuengine" => table::cell_text(ui, false, super::npu_engine_text(snap, r.pids.iter().filter_map(|pid| snap.proc(*pid))).unwrap_or_default()),
         "isolation" => table::cell_text(ui, false, p.and_then(|p| p.sample.isolation).unwrap_or_default()),
         "power" => {
-            let g = r.gpu.unwrap_or(0.0);
-            table::heat_bg(ui, power_heat(r.cpu, g));
-            table::cell_text(ui, false, power_label(r.cpu, g));
+            power_cell(ui, r.power.map(|p| p.total()));
+            let text = match r.power {
+                Some(Power { cpu, gpu: Some(gpu) }) => format!("Processor {cpu:.1} W, graphics card {gpu:.1} W"),
+                Some(Power { cpu, gpu: None }) => format!("Processor {cpu:.1} W. The power of its graphics card is not known"),
+                None => power_hint(snap).into(),
+            };
+            ui.response().on_hover_text(text);
         }
         "powertrend" => {
-            let v = st.trend.get(&r.key).copied().unwrap_or(0.0);
-            table::heat_bg(ui, (v / 30.0).clamp(0.0, 1.0));
-            table::cell_text(ui, false, power_label(v, 0.0));
+            power_cell(ui, r.power_avg);
+            ui.response().on_hover_text(if r.power_avg.is_some() { "Average over about 2 minutes" } else { power_hint(snap) });
         }
         _ => {}
     }
@@ -677,9 +699,10 @@ pub fn compact_list(ui: &mut egui::Ui, snap: &Snapshot, selected: &mut Option<i3
     }
     egui::ScrollArea::vertical().show(ui, |ui| {
         for (name, pid) in apps {
+            let label = if snap.hung.contains(&pid) { format!("{name} ({NOT_RESPONDING})") } else { name.clone() };
             ui.horizontal(|ui| {
                 theme::app_icon(ui, snap.icons.get(&pid).map(|x| x.as_path()), &name, 18.0);
-                let r = ui.selectable_label(*selected == Some(pid), &name);
+                let r = ui.selectable_label(*selected == Some(pid), label);
                 if r.clicked() {
                     *selected = Some(pid);
                 }
@@ -733,6 +756,8 @@ mod tests {
             gpu_shared: None,
             npu_pct: None,
             cycle_pct: None,
+            power: None,
+            power_avg: None,
             ws_delta: 0,
             pf_delta: 0,
             net_tx_bps: None,
@@ -804,9 +829,35 @@ mod tests {
     }
 
     #[test]
+    fn sorts_by_watts_and_adds_them_up() {
+        let mut s = snap();
+        let ps = Arc::make_mut(&mut s.processes);
+        // Syncthing uses less processor time than the browser, but the graphics card too.
+        ps[0].power = Some(Power { cpu: 2.0, gpu: Some(0.0) });
+        ps[1].power = Some(Power { cpu: 3.0, gpu: Some(1.0) });
+        ps[2].power = Some(Power { cpu: 1.0, gpu: Some(30.0) });
+        let st = State { sort: SortState::new("power", true), ..Default::default() };
+        let rows = build_rows(&s, &st, false, "");
+        assert_eq!(rows.iter().map(|r| r.power.unwrap().total()).collect::<Vec<_>>(), [31.0, 6.0]);
+    }
+
+    #[test]
+    fn a_hung_window_marks_the_app() {
+        let mut s = snap();
+        Arc::make_mut(&mut s.hung).insert(10);
+        let status = |s: &Snapshot| build_rows(s, &State::default(), true, "")[1].status.clone();
+        assert_eq!(status(&s), NOT_RESPONDING);
+        for p in Arc::make_mut(&mut s.processes) {
+            p.sample.state = 'T';
+        }
+        assert_eq!(status(&s), "⏸ Suspended", "a suspended app cannot answer");
+    }
+
+    #[test]
     fn power_bands() {
-        assert_eq!(power_label(0.1, 0.0), "Very low");
-        assert_eq!(power_label(5.0, 0.0), "Moderate");
-        assert_eq!(power_label(50.0, 0.0), "Very high");
+        assert_eq!(power_text(0.04), "Very low");
+        assert_eq!(power_text(0.5), "Very low (0.5 W)");
+        assert_eq!(power_text(5.0), "Moderate (5.0 W)");
+        assert_eq!(power_text(120.4), "Very high (120 W)");
     }
 }
