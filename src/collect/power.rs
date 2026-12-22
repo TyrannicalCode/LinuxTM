@@ -71,7 +71,9 @@ pub struct PowerTracker {
     prev_own: bool,
     prev: Option<(u64, f64)>,
     pub cpu_watts: Option<f32>,
-    averages: HashMap<(i32, u64), f32>,
+    /// Per process: faded sums of watts × weight and of the weights. Dividing by the weights makes a new
+    /// average the plain mean so far, instead of clinging to its first reading.
+    averages: HashMap<(i32, u64), (f32, f32)>,
     averaged: Option<Instant>,
 }
 
@@ -111,9 +113,10 @@ impl PowerTracker {
         let mut next = HashMap::with_capacity(processes.len());
         for p in processes {
             let Some(w) = p.power.map(|w| w.total()) else { continue };
-            let avg = self.averages.get(&p.sample.key()).map_or(w, |a| a + (w - a) * part);
-            p.power_avg = Some(avg);
-            next.insert(p.sample.key(), avg);
+            // The first reading counts for one second.
+            let (sum, weight) = self.averages.get(&p.sample.key()).map_or((w / TREND_SECS, 1.0 / TREND_SECS), |(sum, weight)| (sum + (w - sum) * part, weight + (1.0 - weight) * part));
+            p.power_avg = Some(sum / weight);
+            next.insert(p.sample.key(), (sum, weight));
         }
         self.averages = next;
     }
@@ -264,6 +267,11 @@ mod tests {
         };
         assert_eq!(run(10.0, 0.0), 10.0);
         assert_eq!(run(50.0, 0.0), 10.0, "not watching");
-        assert!((run(0.0, 120.0) - 3.68).abs() < 0.01);
+        assert!(run(0.0, 9.0) < 1.1, "a first spike does not stay");
+        for _ in 0..600 {
+            run(20.0, 1.0);
+        }
+        assert!((run(20.0, 1.0) - 20.0).abs() < 0.2);
+        assert!((run(0.0, 120.0) - 7.36).abs() < 0.1, "then it follows slowly");
     }
 }
