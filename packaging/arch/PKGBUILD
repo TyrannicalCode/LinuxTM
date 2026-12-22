@@ -2,7 +2,7 @@
 #   cd packaging/arch && makepkg -si
 # Users without the source can add the pacman repository from the packages site instead.
 pkgname=linuxtm
-pkgver=0.8.0
+pkgver=0.8.1
 pkgrel=1
 pkgdesc="Task manager for Linux"
 arch=(x86_64)
