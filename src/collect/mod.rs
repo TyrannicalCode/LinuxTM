@@ -734,7 +734,9 @@ impl CollectorHandle {
                     };
                     match cmd {
                         Some(CollectorCmd::Speed(s)) => speed = s,
-                        Some(CollectorCmd::RefreshNow) | None => {}
+                        // Asked for, or something was just changed: idle processes are read too.
+                        Some(CollectorCmd::RefreshNow) => c.procs.forget_idle(),
+                        None => {}
                     }
                 }
             })

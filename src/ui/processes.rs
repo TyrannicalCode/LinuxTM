@@ -13,6 +13,7 @@ use crate::util;
 use egui::RichText;
 use egui_extras::{Column, TableBuilder};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 pub const COLUMNS: &[ColumnDef] = &[
     col("name", "Name", 250.0, false),
@@ -75,6 +76,19 @@ pub struct State {
     pub collapsed_groups: HashSet<ProcKind>,
     pub selected_is_group: bool,
     pub selected_key: Option<String>,
+    /// The rows as last built, and what for: a redraw for a mouse move needs no new ones.
+    rows: Option<(RowsKey, Rc<Vec<Row>>)>,
+}
+
+/// Everything `build_rows` depends on.
+#[derive(PartialEq)]
+struct RowsKey {
+    seq: u64,
+    group_by_type: bool,
+    sort: SortState,
+    disk_pct: bool,
+    expanded: HashSet<String>,
+    collapsed_groups: HashSet<ProcKind>,
 }
 
 impl Default for State {
@@ -86,6 +100,7 @@ impl Default for State {
             collapsed_groups: HashSet::new(),
             selected_is_group: false,
             selected_key: None,
+            rows: None,
         }
     }
 }
@@ -315,6 +330,29 @@ pub fn build_rows(snap: &Snapshot, st: &State, group_by_type: bool, q: &str) -> 
     out
 }
 
+/// `build_rows`, or the rows of the last call when nothing they depend on has changed.
+fn rows(snap: &Snapshot, st: &mut State, group_by_type: bool, q: &str) -> Rc<Vec<Row>> {
+    // Publishers are looked up in the background and may arrive without a new snapshot.
+    if !q.is_empty() || st.sort.col == "publisher" {
+        st.rows = None;
+        return Rc::new(build_rows(snap, st, group_by_type, q));
+    }
+    let key = RowsKey {
+        seq: snap.seq,
+        group_by_type,
+        sort: st.sort,
+        disk_pct: st.disk_pct,
+        expanded: st.expanded.clone(),
+        collapsed_groups: st.collapsed_groups.clone(),
+    };
+    if let Some((_, rows)) = st.rows.as_ref().filter(|(k, _)| *k == key) {
+        return rows.clone();
+    }
+    let rows = Rc::new(build_rows(snap, st, group_by_type, q));
+    st.rows = Some((key, rows.clone()));
+    rows
+}
+
 /// A band like the ones Windows shows, and the watts behind it. The limits are LinuxTM's own: Microsoft
 /// does not publish its.
 fn power_text(watts: f32) -> String {
@@ -451,7 +489,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
             st.expanded.insert(r.key.clone());
         }
     }
-    let rows = build_rows(snap, st, settings.group_by_type, q);
+    let rows = rows(snap, st, settings.group_by_type, q);
     if !snap.have_windows && std::env::var_os("WAYLAND_DISPLAY").is_some() {
         ui.label(
             RichText::new("Wayland session: apps are detected from their desktop entries, because Wayland does not let other programs list windows.")
@@ -790,6 +828,31 @@ mod tests {
         assert_eq!(rows[2].kind, RowKind::Group(ProcKind::Background, 1));
         assert_eq!(rows[3].pid, Some(20));
         assert_eq!(rows.len(), 4);
+    }
+
+    #[test]
+    fn rows_are_kept_until_something_changes() {
+        let mut s = snap();
+        let mut st = State::default();
+        let first = rows(&s, &mut st, true, "");
+        assert!(Rc::ptr_eq(&first, &rows(&s, &mut st, true, "")));
+        type Change<'a> = &'a dyn Fn(&mut Snapshot, &mut State);
+        let changes: [Change; 5] = [
+            &|s, _| s.seq += 1,
+            &|_, st| st.sort = SortState::new("cpu", true),
+            &|_, st| st.disk_pct = true,
+            &|_, st| toggle(st, "App:firefox"),
+            &|_, st| _ = st.collapsed_groups.insert(ProcKind::Background),
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let old = rows(&s, &mut st, true, "");
+            change(&mut s, &mut st);
+            let new = rows(&s, &mut st, true, "");
+            assert!(!Rc::ptr_eq(&old, &new), "change {i}");
+            assert_eq!(format!("{new:?}"), format!("{:?}", build_rows(&s, &st, true, "")), "change {i}");
+        }
+        assert!(!Rc::ptr_eq(&rows(&s, &mut st, true, ""), &rows(&s, &mut st, false, "")));
+        assert!(rows(&s, &mut st, true, "fire").iter().all(|r| r.pid != Some(20)));
     }
 
     #[test]

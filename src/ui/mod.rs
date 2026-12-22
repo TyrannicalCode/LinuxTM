@@ -144,6 +144,8 @@ pub struct LinuxTmApp {
     hidden_from_taskbar: bool,
     applied_on_top: Option<bool>,
     cmd_width: f32,
+    /// When the last frame was started.
+    last_frame: Instant,
     pub processes: processes::State,
     pub perf: performance::State,
     pub details: details::State,
@@ -194,6 +196,7 @@ impl LinuxTmApp {
             _history_lock: history_lock,
             applied_on_top: None,
             cmd_width: 0.0,
+            last_frame: Instant::now(),
             processes: Default::default(),
             perf: Default::default(),
             details: Default::default(),
@@ -579,7 +582,29 @@ impl LinuxTmApp {
     }
 }
 
+/// Least time between two frames drawn for the pointer. Every mouse move redraws the whole window, up to the
+/// monitor's refresh rate; 60 times a second looks smooth and spares the processor and the graphics card.
+const POINTER_FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+/// How long to hold back a frame that comes `since` the one before. Only for frames with nothing but mouse
+/// moves and scrolling, or no input at all (scrolling glides on for some frames). A click or key is drawn at
+/// once, or at the end of the pause that it came in.
+fn frame_pause(events: &[egui::Event], since: Duration) -> Duration {
+    use egui::Event::{MouseMoved, MouseWheel, PointerMoved};
+    if events.iter().all(|e| matches!(e, PointerMoved(_) | MouseMoved(_) | MouseWheel { .. })) {
+        POINTER_FRAME.saturating_sub(since)
+    } else {
+        Duration::ZERO
+    }
+}
+
 impl eframe::App for LinuxTmApp {
+    /// Called before each frame. Moves that arrive during the pause are handled together in the next one.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        std::thread::sleep(frame_pause(&raw.events, self.last_frame.elapsed()));
+        self.last_frame = Instant::now();
+    }
+
     /// Work that does not draw. eframe also calls this while the window is minimized (when `ui` is not),
     /// woken by the collector's repaint requests, so App history keeps going.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -881,6 +906,19 @@ mod tests {
         assert_eq!(press(ArrowUp, Some(0), 3), Some(0));
         assert_eq!(press(ArrowDown, None, 0), None);
         assert_eq!(press(Enter, Some(1), 3), None);
+    }
+
+    #[test]
+    fn only_pointer_frames_are_held_back() {
+        use egui::Event::{PointerButton, PointerMoved, Text};
+        let at = egui::pos2(1.0, 1.0);
+        let ms = Duration::from_millis;
+        let click = PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
+        assert_eq!(frame_pause(&[PointerMoved(at), PointerMoved(at)], ms(4)), POINTER_FRAME - ms(4));
+        assert_eq!(frame_pause(&[], ms(4)), POINTER_FRAME - ms(4), "scrolling glides on");
+        assert_eq!(frame_pause(&[PointerMoved(at)], ms(1000)), Duration::ZERO, "the first move is drawn at once");
+        assert_eq!(frame_pause(&[PointerMoved(at), click], ms(4)), Duration::ZERO);
+        assert_eq!(frame_pause(&[Text("a".into())], ms(4)), Duration::ZERO);
     }
 
     #[test]

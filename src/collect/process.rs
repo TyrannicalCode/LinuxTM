@@ -260,7 +260,7 @@ fn load_static(dir: &Path, comm: &str, ppid: i32, pid: i32) -> StaticInfo {
 }
 
 /// What `sample_all` reads besides the basics.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SampleOpts {
     /// Read per-process GPU and NPU use from DRM fdinfo.
     pub drm: bool,
@@ -288,6 +288,12 @@ pub fn fd_count(pid_dir: &Path) -> Option<u32> {
 /// (spread over ticks by pid).
 pub fn needs_full_drm_scan(first_sight: bool, pid: i32, tick: u64) -> bool {
     first_sight || (pid as u64).wrapping_add(tick) % 15 == 0
+}
+
+/// Whether a process is read again even though it has not run since the last pass: every 10 ticks, for what
+/// others can change about it (priority, memory the kernel reclaimed), and when its fds are due to be listed.
+fn reread_due(pid: i32, tick: u64, drm: bool) -> bool {
+    (pid as u64).wrapping_add(tick) % 10 == 0 || (drm && needs_full_drm_scan(false, pid, tick))
 }
 
 /// Read a file into `buf` (cleared first).
@@ -447,6 +453,9 @@ pub struct ProcessTracker {
     /// The last pass read DRM fdinfo. After a pass without (window hidden), every process is scanned again,
     /// so GPU users that started meanwhile show at once.
     drm_last: bool,
+    /// The last pass by pid. A process that has not run since is taken from here instead of being read again.
+    kept: HashMap<i32, ProcSample>,
+    kept_opts: SampleOpts,
     tick: u64,
     /// Read buffer and path reused across a whole pass.
     buf: String,
@@ -456,20 +465,42 @@ pub struct ProcessTracker {
 impl ProcessTracker {
     pub fn sample_all(&mut self, root: &Path, opts: SampleOpts) -> Vec<ProcSample> {
         let (mut dir, mut buf) = (std::mem::take(&mut self.path), std::mem::take(&mut self.buf));
-        let out = list_pids(root).into_iter().filter_map(|pid| self.read_pid(root, pid, opts, &mut dir, &mut buf)).collect();
+        let mut old = std::mem::take(&mut self.kept);
+        if self.kept_opts != opts {
+            old.clear();
+        }
+        let pids = list_pids(root);
+        let mut kept = HashMap::with_capacity(pids.len());
+        let mut out = Vec::with_capacity(pids.len());
+        for pid in pids {
+            // Read before the files, so a process that runs in between is read again next time.
+            let run_ns = crate::sys::process_run_ns(pid);
+            // A graphics card or an NPU can go on working for a process that sleeps.
+            let idle = |s: &ProcSample| run_ns.is_some() && s.run_ns == run_ns && s.gpu.is_none() && s.npu.is_none();
+            let same = old.remove(&pid).filter(|s| idle(s) && !reread_due(pid, self.tick, opts.drm));
+            let Some(s) = same.or_else(|| self.read_pid(root, pid, run_ns, opts, &mut dir, &mut buf)) else { continue };
+            kept.insert(pid, s.clone());
+            out.push(s);
+        }
+        (self.kept, self.kept_opts) = (kept, opts);
         (self.path, self.buf) = (dir, buf);
         self.drm_last = opts.drm;
         self.tick += 1;
         out
     }
 
+    /// Read every process again in the next pass, also those that have not run.
+    pub fn forget_idle(&mut self) {
+        self.kept.clear();
+    }
+
     #[cfg(test)]
     fn sample_pid(&mut self, root: &Path, pid: i32, opts: SampleOpts) -> Option<ProcSample> {
-        self.read_pid(root, pid, opts, &mut PathBuf::new(), &mut String::new())
+        self.read_pid(root, pid, crate::sys::process_run_ns(pid), opts, &mut PathBuf::new(), &mut String::new())
     }
 
     /// Read one process; static info comes from the cache if this (pid, starttime) was seen before.
-    fn read_pid(&mut self, root: &Path, pid: i32, opts: SampleOpts, dir: &mut PathBuf, buf: &mut String) -> Option<ProcSample> {
+    fn read_pid(&mut self, root: &Path, pid: i32, run_ns: Option<u64>, opts: SampleOpts, dir: &mut PathBuf, buf: &mut String) -> Option<ProcSample> {
         dir.clear();
         dir.push(root);
         dir.push(pid.to_string());
@@ -524,7 +555,7 @@ impl ProcessTracker {
             gpu: used.gpu,
             npu: used.npu,
             isolation,
-            run_ns: crate::sys::process_run_ns(pid),
+            run_ns,
             page_faults: st.minflt + st.majflt,
             net: None,
             mem: status,
@@ -729,6 +760,46 @@ mod tests {
         assert!(s.io.is_some());
         assert!(s.fds.unwrap() > 0);
         assert!(list_pids(Path::new("/proc")).contains(&me));
+    }
+
+    #[test]
+    fn idle_processes_are_not_read_again() {
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id() as i32;
+        std::thread::sleep(Duration::from_millis(200)); // until it sleeps
+        let mut t = ProcessTracker::default();
+        let nice = |t: &mut ProcessTracker, tick: u64| {
+            t.tick = tick;
+            let s = t.sample_all(Path::new("/proc"), SampleOpts::default());
+            s.iter().find(|s| s.pid == pid).unwrap().nice
+        };
+        // A tick at which this process is not due, nor at the next one.
+        let quiet = (0..).find(|&k| !reread_due(pid, k, false) && !reread_due(pid, k + 1, false)).unwrap();
+        let due = (0..).find(|&k| reread_due(pid, k, false)).unwrap();
+        let before = nice(&mut t, quiet);
+        // Someone else changes it while it sleeps.
+        // SAFETY: plain system call on our own child.
+        assert_eq!(unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, 7) }, 0);
+        let kept = nice(&mut t, quiet + 1);
+        let in_turn = nice(&mut t, due);
+        assert_eq!(unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, 9) }, 0);
+        t.forget_idle();
+        let refreshed = nice(&mut t, quiet);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!((kept, in_turn, refreshed), (before, 7, 9));
+        assert!(!t.sample_all(Path::new("/proc"), SampleOpts::default()).iter().any(|s| s.pid == pid), "it has ended");
+    }
+
+    #[test]
+    fn a_process_that_ran_is_read_again() {
+        let me = std::process::id() as i32;
+        let mut t = ProcessTracker::default();
+        let mut ticks = || {
+            t.tick = (0..).find(|&k| !reread_due(me, k, false)).unwrap();
+            t.sample_all(Path::new("/proc"), SampleOpts::default()).iter().find(|s| s.pid == me).unwrap().run_ns.unwrap()
+        };
+        assert!(ticks() < ticks());
     }
 
     #[test]
