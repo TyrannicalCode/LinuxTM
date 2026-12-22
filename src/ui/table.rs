@@ -129,7 +129,9 @@ pub fn header_response(resp: &egui::Response, c: &ColumnDef, sort: &mut SortStat
     }
     resp.context_menu(|ui| {
         ui.label(RichText::new("Columns").strong());
-        changed |= column_menu(ui, all, ids);
+        // Taller than a small window on Details: scroll instead of running off its bottom.
+        let max = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 16.0).max(120.0);
+        egui::ScrollArea::vertical().max_height(max).show(ui, |ui| changed |= column_menu(ui, all, ids));
     });
     changed
 }
