@@ -9,8 +9,8 @@
 #     *permitted* set only. LinuxTM switches them on just for its background threads, to read
 #     other users' disk usage and to set High/Realtime priority without a password prompt.
 #   * linuxtm-netd, a small root service, reads the processor's energy meter, and counts network bytes
-#     and disk time per process with
-#     eBPF. It writes them to /run/linuxtm for the Network and Power columns and disk percentages.
+#     and disk time per process with eBPF. It writes them to /run/linuxtm for the
+#     Network and Power columns and disk percentages.
 set -e
 cd "$(dirname "$0")"
 
@@ -18,7 +18,7 @@ ROOT=1
 for a in "$@"; do
     case "$a" in
         --no-root) ROOT=0 ;;
-        -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
         *) echo "Unknown option: $a" >&2; exit 2 ;;
     esac
 done
