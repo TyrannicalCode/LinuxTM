@@ -99,10 +99,8 @@ pub fn sandbox_package(unit: &str) -> Option<PkgInfo> {
 }
 
 fn stdout_of(cmd: &str, args: &[String]) -> String {
-    std::process::Command::new(cmd)
+    crate::util::command(cmd)
         .args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default()

@@ -184,8 +184,8 @@ brings its window to the front.
 **Columns:** click a header to sort by it, and click again to flip the order. Right-click a header to
 choose columns on Processes, Users and Details. NPU columns are greyed out on a PC without an NPU.
 
-**Ending tasks:** End task on Processes acts at once. Details and Users ask first, unless you turn
-that off in Settings.
+**Ending tasks:** End task on Processes acts at once. Details and Users ask first, unless you turn that
+off in Settings. LinuxTM always asks before it ends a system process.
 
 **Tray icon:** hover for CPU and memory use, click to open, right-click for more. It works on
 Cinnamon, KDE, XFCE and MATE; GNOME needs the AppIndicator extension. On X11, *Hide when minimized*
@@ -220,7 +220,7 @@ adds two narrow things:
 
 | What | How it is limited | What it unlocks |
 |---|---|---|
-| File capabilities `cap_sys_ptrace` and `cap_sys_nice` on `linuxtm` | Off at start, then switched on only for the background threads that read data and carry out actions. Programs started from LinuxTM get none | Disk use and details of other users' processes; High and Realtime priority without a password |
+| File capabilities `cap_dac_read_search`, `cap_sys_ptrace` and `cap_sys_nice` on `linuxtm` | Before the window loads anything, a tiny helper process takes them over and the window gives them up for good. The helper answers a fixed list of questions about processes, and changes the priority of your own programs only. Programs started from LinuxTM get none | Disk use and details of other users' processes; High and Realtime priority for your own programs without a password |
 | `linuxtm-netd`, a small root service | A locked-down systemd unit with no network access. It loads small eBPF programs that count network bytes and time disk requests, reads the processor's energy meter once a second, and writes the totals to `/run/linuxtm` | Network use per process, disk percentages, power usage, and memory speed and slots |
 
 **Settings → Extra permissions** shows which are active. Check the service with

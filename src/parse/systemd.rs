@@ -89,26 +89,29 @@ pub fn parse_sessions(s: &str) -> Vec<Session> {
         .collect()
 }
 
-/// `loginctl show-session A B -p Id -p RemoteHost`: blocks of `Key=value` lines, blank-line separated.
-/// Returns session id → remote host for sessions that have one.
-pub fn parse_remote_hosts(s: &str) -> std::collections::HashMap<String, String> {
-    let mut out = std::collections::HashMap::new();
-    for block in s.split("\n\n") {
-        let mut id = None;
-        let mut host = None;
-        for l in block.lines() {
-            match l.split_once('=') {
-                Some(("Id", v)) => id = Some(v.trim().to_string()),
-                Some(("RemoteHost", v)) if !v.trim().is_empty() => host = Some(v.trim().to_string()),
-                _ => {}
-            }
+/// `loginctl show-session A B` with the properties below: blocks of `Key=value` lines with empty lines between.
+/// Its columns differ between versions of `list-sessions`, and newer ones leave the state out. The service
+/// manager of each user, which systemd lists as one more session, is not one.
+pub fn parse_session_details(s: &str) -> Vec<Session> {
+    let block = |b: &str| {
+        let get = |k: &str| b.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(str::trim).filter(|v| !v.is_empty()).map(String::from);
+        if get("Class").is_some_and(|c| c.starts_with("manager")) {
+            return None;
         }
-        if let (Some(i), Some(h)) = (id, host) {
-            out.insert(i, h);
-        }
-    }
-    out
+        Some(Session {
+            id: get("Id")?,
+            uid: get("User")?.parse().ok()?,
+            user: get("Name")?,
+            seat: get("Seat"),
+            tty: get("TTY"),
+            state: get("State"),
+            remote_host: get("RemoteHost"),
+        })
+    };
+    s.split("\n\n").filter_map(block).collect()
 }
+
+pub const SESSION_PROPERTIES: &str = "Id,User,Name,Seat,TTY,State,RemoteHost,Class";
 
 fn parse_time_token(t: &str) -> Option<Duration> {
     // "1min 2.5s", "1.203s", "512ms", "2h"
@@ -216,9 +219,15 @@ mod tests {
     }
 
     #[test]
-    fn remote_hosts_by_session() {
-        let m = super::parse_remote_hosts("Id=2\nRemoteHost=\n\nId=7\nRemoteHost=10.0.0.5\n");
-        assert_eq!(m.len(), 1);
-        assert_eq!(m.get("7").map(String::as_str), Some("10.0.0.5"));
+    fn session_details() {
+        let s = "Id=2\nUser=1000\nName=alice\nSeat=seat0\nTTY=tty2\nRemoteHost=\nClass=user\nState=active\n\n\
+                 Id=3\nUser=1000\nName=alice\nSeat=\nTTY=\nRemoteHost=\nClass=manager\nState=active\n\n\
+                 Id=c7\nUser=1001\nName=bob\nSeat=\nTTY=pts/3\nRemoteHost=10.0.0.5\nClass=user\nState=online\n";
+        let text = |s: &str| Some(s.to_string());
+        let alice = Session { id: "2".into(), uid: 1000, user: "alice".into(), seat: text("seat0"), tty: text("tty2"), state: text("active"), remote_host: None };
+        let bob = Session { id: "c7".into(), uid: 1001, user: "bob".into(), seat: None, tty: text("pts/3"), state: text("online"), remote_host: text("10.0.0.5") };
+        assert_eq!(super::parse_session_details(s), [alice, bob]);
+        assert!(super::parse_session_details("").is_empty());
+        assert!(super::SESSION_PROPERTIES.split(',').all(|p| s.contains(&format!("{p}="))));
     }
 }

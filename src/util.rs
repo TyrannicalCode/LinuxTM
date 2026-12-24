@@ -1,6 +1,7 @@
 //! Formatting helpers and XDG paths.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
@@ -132,19 +133,61 @@ pub fn own_command() -> Option<String> {
     own_exe().map(|e| shell_quote(&e))
 }
 
+/// Read a whole file. Bytes that are not UTF-8 (the kernel cuts process names in the middle of a character)
+/// become U+FFFD instead of failing the read.
+pub fn read_lossy(p: impl AsRef<Path>) -> Option<String> {
+    std::fs::read(p).ok().map(lossy)
+}
+
+/// Bytes as text, without a copy when they are UTF-8.
+pub fn lossy(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Replace a file in one step, so nobody ever sees half of it. A symlink is replaced, not written through.
+pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, text)?;
+    if let Ok(old) = std::fs::metadata(path) {
+        std::fs::set_permissions(&tmp, old.permissions())?;
+    }
+    std::fs::rename(tmp, path)
+}
+
+/// Longest wait for a program whose output is parsed; one that hangs must not stop the caller for good.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// A program whose output is parsed: it writes English whatever the desktop's language is.
+pub fn command(prog: &str) -> Command {
+    let mut c = Command::new(prog);
+    c.env("LC_ALL", "C.UTF-8").env_remove("LANGUAGE").stdin(Stdio::null()).stderr(Stdio::null());
+    c
+}
+
 /// Run a command and return stdout if it exited successfully.
 pub fn run_capture(prog: &str, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new(prog)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if out.status.success() {
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        None
+    capture(command(prog).args(args), CAPTURE_TIMEOUT)
+}
+
+fn capture(cmd: &mut Command, timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    let mut child = cmd.stdout(Stdio::piped()).spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = tx.send(out.read_to_end(&mut b).is_ok().then_some(b));
+    });
+    let text = rx.recv_timeout(timeout);
+    if text.is_err() {
+        let _ = child.kill();
     }
+    let ok = child.wait().is_ok_and(|s| s.success());
+    text.ok().flatten().filter(|_| ok).map(lossy)
 }
 
 pub fn now_unix() -> u64 {
@@ -176,6 +219,31 @@ pub fn fmt_unix_local(ts: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_gives_up_on_a_program_that_hangs() {
+        let t = std::time::Instant::now();
+        assert_eq!(capture(command("sleep").arg("30"), Duration::from_millis(100)), None);
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert_eq!(run_capture("sh", &["-c", "echo $LC_ALL$LANGUAGE"]).as_deref(), Some("C.UTF-8\n"));
+        assert_eq!(run_capture("sh", &["-c", "echo x; exit 1"]), None);
+        // More than a pipe holds.
+        assert_eq!(run_capture("sh", &["-c", "head -c 300000 /dev/zero"]).map(|s| s.len()), Some(300_000));
+    }
+
+    #[test]
+    fn files_are_replaced_not_written_through_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        let (real, link) = (d.path().join("real"), d.path().join("sub/link"));
+        std::fs::write(&real, "old").unwrap();
+        std::fs::create_dir(d.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_atomic(&link, "new").unwrap();
+        assert_eq!((std::fs::read_to_string(&real).unwrap(), std::fs::read_to_string(&link).unwrap()), ("old".into(), "new".into()));
+        assert_eq!(read_lossy(d.path().join("none")), None);
+        std::fs::write(&real, b"a\xffb").unwrap();
+        assert_eq!(read_lossy(&real).as_deref(), Some("a\u{FFFD}b"));
+    }
 
     #[test]
     fn bytes() {

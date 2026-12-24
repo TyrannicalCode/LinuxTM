@@ -9,7 +9,7 @@ use crate::settings::{Page, Settings};
 use crate::users::{aggregate_users, load_sessions, manage_users_command};
 use crate::util;
 use egui::RichText;
-use egui_extras::{Column, TableBuilder};
+use egui_extras::Column;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -172,6 +172,13 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
             rows.extend(pids.into_iter().map(|p| (i, Some(p))));
         }
     }
+    // Sign out must not act on a user whom the search hides, nor End task on a process in a closed list.
+    if st.selected_uid.is_some_and(|u| !users.iter().any(|x| x.uid == u)) {
+        st.selected_uid = None;
+    }
+    if selected.is_some_and(|s| !rows.iter().any(|r| r.1 == Some(s))) {
+        *selected = None;
+    }
     // ↑/↓ move over users and their processes; →, ← and Enter open or close a user.
     let cur = rows.iter().position(|&(i, pid)| match pid {
         Some(p) => *selected == Some(p),
@@ -192,12 +199,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
     }
     let mem_total = snap.mem.info.total.max(1) as f32;
     let cols = table::visible(COLUMNS, &settings.users_columns);
-    let mut tb = TableBuilder::new(ui)
-        .id_salt("users-v4")
-        .striped(false)
-        .resizable(true)
-        .sense(egui::Sense::click())
-        .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+    let mut tb = table::clickable(ui, "users-v4", false);
     if let Some(i) = moved {
         tb = tb.scroll_to_row(i, None);
     }
@@ -388,5 +390,21 @@ mod tests {
         assert_eq!((st.selected_uid, pid), (None, Some(42)));
         st.select(1000, None, &mut pid);
         assert_eq!((st.selected_uid, pid), (Some(1000), None));
+    }
+
+    /// Sign out and End task act on what is highlighted, and on nothing when nothing is.
+    #[test]
+    fn a_user_out_of_sight_is_not_selected() {
+        let mut st = State::default();
+        st.loader.value = Some(crate::parse::systemd::parse_sessions("1 1000 alice seat0 tty2 active no -\n2 1001 bob - pts/0 active no -\n"));
+        st.loader.last = Some(std::time::Instant::now());
+        let mut pid = None;
+        let (snap, mut settings) = (Snapshot::default(), Settings::default());
+        table::click_on_text("bob (0)", egui::PointerButton::Primary, |ui| show(ui, &mut st, &snap, &mut settings, "", &mut pid, &mut PageOut::default()));
+        assert_eq!(st.selected_uid, Some(1001), "by a click on the name");
+        pid = Some(1);
+        let draw = |ui: &mut egui::Ui| show(ui, &mut st, &snap, &mut settings, "alice", &mut pid, &mut PageOut::default());
+        egui::Context::default().run_ui(Default::default(), draw).drop_without_applying_deltas();
+        assert_eq!((st.selected_uid, pid), (None, None), "hidden by the search");
     }
 }

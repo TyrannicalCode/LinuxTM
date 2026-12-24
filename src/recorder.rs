@@ -167,12 +167,13 @@ impl Sampler {
         let mut snap = Snapshot { self_uid: uid, ..Default::default() };
         snap.cpu.uptime = std::fs::read_to_string("/proc/uptime").ok().and_then(|s| crate::parse::proc::parse_uptime(&s)).map(Duration::from_secs_f64).unwrap_or_default();
         let mut samples = self.procs.sample_all(Path::new("/proc"), SampleOpts { only_uid: Some(uid), ..Default::default() });
-        snap.net_helper = crate::collect::add_net(&mut samples);
+        let (helper, net_at) = crate::collect::add_net(Path::new(crate::collect::NETSTATS_PATH), &mut samples);
+        snap.net_helper = helper;
         if slow && self.gdbus && snap.net_helper == NetHelper::Running {
             self.metered = crate::collect::read_metered();
         }
         snap.metered = self.metered;
-        let processes = self.procs.update(samples, Instant::now(), 1);
+        let processes = self.procs.update(samples, Instant::now(), net_at, 1);
         let have_windows = !windows.is_empty();
         snap.kinds = Arc::new(processes.iter().map(|p| (p.pid(), self.classifier.classify(&p.sample, &windows, have_windows, uid))).collect());
         snap.display = Arc::new(processes.iter().map(|p| (p.pid(), self.classifier.display_name(&p.sample))).collect());
@@ -193,15 +194,17 @@ fn replaced() -> Option<PathBuf> {
 /// `sys::hold_signals` must have been called.
 pub fn run() {
     // One recorder per user; the listener also tells the window that one is running.
-    let Some(Ok(_single)) = address().map(|a| UnixListener::bind_addr(&a)) else { return };
+    let Some(Ok(single)) = address().map(|a| UnixListener::bind_addr(&a)) else { return };
+    let _ = single.set_nonblocking(true);
     let Some(session) = Session::find() else { return };
     let mut store = Store::new(crate::app_history::default_path());
-    crate::sys::raise_thread_caps();
     let mut sampler = Sampler::new();
     let notify = crate::notify_watch::spawn(crate::sys::wake);
     let mut pass = 0u64;
     let mut was_replaced = false;
     'record: loop {
+        // Once enough callers wait to be let in, the next one would hang.
+        while single.accept().is_ok() {}
         let slow = pass % (SAVE_EVERY.as_secs() / EVERY.as_secs()) == 0;
         pass += 1;
         let settings = Settings::load();
@@ -217,7 +220,7 @@ pub fn run() {
             if was_replaced {
                 store.with(true, |_| ());
                 if path.exists() {
-                    drop((notify, _single));
+                    drop((notify, single));
                     let _ = Command::new(path).arg("--record-history").exec();
                 }
                 return;

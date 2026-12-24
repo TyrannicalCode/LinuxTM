@@ -48,22 +48,28 @@ fn rd(p: impl AsRef<Path>) -> String {
 /// Data from slower sources (nmcli, resolv.conf), gathered off the collector thread.
 #[derive(Clone, Debug, Default)]
 pub struct NetExtra {
-    /// Active Wi-Fi network: (SSID, signal %).
-    pub wifi: Option<(String, u8)>,
+    /// The network each Wi-Fi card is connected to: (SSID, signal %).
+    pub wifi: HashMap<String, (String, u8)>,
     /// Per-device DNS domain from NetworkManager.
     pub domains: HashMap<String, String>,
     /// `search`/`domain` from /etc/resolv.conf.
     pub resolv_domain: Option<String>,
 }
 
-/// `nmcli -t -f active,ssid,signal dev wifi`: the active line. SSIDs may contain escaped colons.
-pub fn parse_nmcli_wifi(s: &str) -> Option<(String, u8)> {
-    for l in s.lines() {
-        let Some(rest) = l.strip_prefix("yes:").or_else(|| l.strip_prefix("ja:")) else { continue };
-        let (ssid, sig) = rest.rsplit_once(':')?;
-        return Some((ssid.replace("\\:", ":"), sig.trim().parse().unwrap_or(0)));
-    }
-    None
+/// `nmcli -t -f active,device,ssid,signal dev wifi`: the active lines, by device. nmcli puts a backslash before
+/// a colon or a backslash in a name.
+pub fn parse_nmcli_wifi(s: &str) -> HashMap<String, (String, u8)> {
+    let active = |l: &str| {
+        let (dev, rest) = l.strip_prefix("yes:")?.split_once(':')?;
+        let (ssid, signal) = rest.rsplit_once(':')?;
+        let mut escaped = false;
+        let plain = |c: &char| {
+            escaped = *c == '\\' && !escaped;
+            !escaped
+        };
+        Some((dev.to_string(), (ssid.chars().filter(plain).collect(), signal.trim().parse().unwrap_or(0))))
+    };
+    s.lines().filter_map(active).collect()
 }
 
 /// `nmcli -t -f GENERAL.DEVICE,IP4.DOMAIN dev show`
@@ -153,8 +159,7 @@ impl NetTracker {
                     .unwrap_or_default();
             }
             if kind == NetKind::WiFi {
-                st.ssid = extra.wifi.as_ref().map(|w| w.0.clone());
-                st.signal = extra.wifi.as_ref().map(|w| w.1);
+                (st.ssid, st.signal) = extra.wifi.get(&c.name).cloned().unzip();
             }
             st.dns_name = extra.domains.get(&c.name).cloned().or_else(|| extra.resolv_domain.clone()).filter(|_| up);
             if let Some(p) = self.prev.get(&c.name) {
@@ -175,8 +180,9 @@ mod extra_tests {
     use super::*;
     #[test]
     fn nmcli_and_resolv() {
-        assert_eq!(parse_nmcli_wifi("no:Other:40\nyes:Home\\:5G:78\n"), Some(("Home:5G".into(), 78)));
-        assert_eq!(parse_nmcli_wifi("no:x:1\n"), None);
+        let w = parse_nmcli_wifi("no:wlan0:Other:40\nyes:wlan0:Home\\:5G:78\nyes:wlan1:back\\\\slash:9\nno:wlan1:Home:70\n");
+        assert_eq!(w, [("wlan0".into(), ("Home:5G".into(), 78)), ("wlan1".into(), ("back\\slash".into(), 9))].into());
+        assert!(parse_nmcli_wifi("no:wlan0:x:1\n").is_empty());
         let d = parse_nmcli_domains("GENERAL.DEVICE:wlp2s0\nIP4.DOMAIN[1]:lan\nGENERAL.DEVICE:lo\n");
         assert_eq!(d.get("wlp2s0").map(String::as_str), Some("lan"));
         assert_eq!(parse_resolv_domain("nameserver 127.0.0.53\noptions edns0\nsearch home.arpa lan\n").as_deref(), Some("home.arpa"));

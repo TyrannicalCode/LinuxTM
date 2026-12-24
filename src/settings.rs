@@ -168,20 +168,22 @@ impl Settings {
     }
 
     pub fn load() -> Settings {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        std::fs::read_to_string(Self::path()).map(|s| Self::parse(&s)).unwrap_or_default()
+    }
+
+    /// A value that can't be read, such as one from a newer version, does not reset the other settings.
+    fn parse(s: &str) -> Settings {
+        use serde_json::{from_value, Map, Value};
+        if let Ok(all) = serde_json::from_str(s) {
+            return all;
+        }
+        let Ok(Value::Object(fields)) = serde_json::from_str(s) else { return Settings::default() };
+        let known = |k: &str, v: &Value| from_value::<Settings>(Value::Object(Map::from_iter([(k.to_string(), v.clone())]))).is_ok();
+        from_value(Value::Object(fields.into_iter().filter(|(k, v)| known(k, v)).collect())).unwrap_or_default()
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let p = Self::path();
-        if let Some(dir) = p.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self).unwrap_or_default())?;
-        std::fs::rename(tmp, p)
+        crate::util::write_atomic(&Self::path(), &serde_json::to_string_pretty(self)?)
     }
 }
 
@@ -222,6 +224,13 @@ mod tests {
         assert!(s.compact);
         assert_eq!(s.update_speed, UpdateSpeed::Normal);
         assert!(s.group_by_type);
+    }
+
+    #[test]
+    fn one_bad_value_does_not_reset_the_rest() {
+        let s = Settings::parse(r#"{"compact":true,"update_speed":"Warp","processes_columns":7,"always_on_top":true}"#);
+        assert_eq!(s, Settings { compact: true, always_on_top: true, ..Default::default() });
+        assert_eq!(Settings::parse("not json"), Settings::default());
     }
 
     #[test]

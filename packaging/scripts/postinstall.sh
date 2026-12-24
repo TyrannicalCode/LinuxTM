@@ -2,10 +2,10 @@
 # Runs after LinuxTM is installed or upgraded (deb, rpm and Arch packages).
 # Does what ./install.sh does for its system parts.
 
-# Capabilities in the permitted set only: LinuxTM raises them just on its background threads,
-# to read other users' disk usage and to set High/Realtime priority without a password.
+# Only a tiny helper process of LinuxTM keeps these, to read other users' disk usage and to set
+# High/Realtime priority for the user's own programs without a password.
 if command -v setcap >/dev/null 2>&1; then
-    setcap cap_sys_ptrace,cap_sys_nice+p /usr/bin/linuxtm || echo "linuxtm: setcap failed; disk usage of other users and raising priority will be unavailable." >&2
+    setcap cap_dac_read_search,cap_sys_ptrace,cap_sys_nice+p /usr/bin/linuxtm || echo "linuxtm: setcap failed; disk usage of other users and raising priority will be unavailable." >&2
 else
     echo "linuxtm: setcap not found; install libcap (or libcap2-bin) and reinstall LinuxTM for the extra permissions." >&2
 fi

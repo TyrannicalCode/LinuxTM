@@ -50,10 +50,10 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
       - name: Test
-        run: cargo test --release
+        run: cargo test --release --locked
 
       - name: Build
-        run: cargo build --release --bins
+        run: cargo build --release --locked --bins
 
       - name: Install packaging tools
         run: |
@@ -103,10 +103,14 @@ jobs:
         run: |
           linuxtm --help
           /usr/lib/linuxtm/linuxtm-netd --help
-          getcap /usr/bin/linuxtm | grep -q 'cap_sys_ptrace,cap_sys_nice=p'
+          getcap /usr/bin/linuxtm | grep -q 'cap_dac_read_search,cap_sys_ptrace,cap_sys_nice=p'
           test -f /usr/lib/systemd/system/linuxtm-netd.service
           grep -q '^ExecStart=/usr/lib/linuxtm/linuxtm-netd$' /usr/lib/systemd/system/linuxtm-netd.service
           test -f /etc/xdg/autostart/linuxtm-startup-recorder.desktop
+          case "${{ matrix.kind }}" in
+            deb) test -s /usr/share/doc/linuxtm/copyright ;;
+            *)   test -s /usr/share/licenses/linuxtm/LICENSE ;;
+          esac
 
       - name: Remove the package
         run: |

@@ -1,11 +1,14 @@
 //! Things the user can do to processes, services, startup items and sessions.
 //! All of them run on a worker thread; results come back to the UI as messages.
 
+use crate::collect::process::list_pids;
 use crate::parse::proc as pp;
+use crate::privsep;
 use crate::startup::StartupSource;
 use crate::sys;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -30,14 +33,15 @@ impl Priority {
         Priority::BelowNormal,
         Priority::Low,
     ];
-    pub fn nice(self) -> i32 {
+    /// The nice value to set. Realtime programs run before all others whatever theirs is.
+    fn nice(self) -> Option<i32> {
         match self {
-            Priority::Realtime => -20,
-            Priority::High => -10,
-            Priority::AboveNormal => -5,
-            Priority::Normal => 0,
-            Priority::BelowNormal => 5,
-            Priority::Low => 19,
+            Priority::Realtime => None,
+            Priority::High => Some(-10),
+            Priority::AboveNormal => Some(-5),
+            Priority::Normal => Some(0),
+            Priority::BelowNormal => Some(5),
+            Priority::Low => Some(19),
         }
     }
     pub fn from_nice(nice: i32, policy: u32) -> Priority {
@@ -93,23 +97,28 @@ pub enum SessionVerb {
     Activate,
 }
 
+/// A process and its start time. The number alone may belong to another program once the first has ended.
+pub type ProcId = (i32, u64);
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     EndTask { pid: i32, starttime: u64 },
+    /// End exactly these processes, shown together as `name`.
+    EndGroup { name: String, procs: Vec<ProcId> },
     EndTree { pid: i32, starttime: u64 },
-    Kill { pid: i32 },
-    SetPriority { pid: i32, prio: Priority },
-    SetAffinity { pid: i32, cpus: Vec<usize> },
-    Suspend { pid: i32 },
-    Resume { pid: i32 },
-    Efficiency { pid: i32, on: bool },
+    Kill { pid: i32, starttime: u64 },
+    SetPriority { pid: i32, starttime: u64, prio: Priority },
+    SetAffinity { pid: i32, starttime: u64, cpus: Vec<usize> },
+    Suspend { pid: i32, starttime: u64 },
+    Resume { pid: i32, starttime: u64 },
+    Efficiency { pid: i32, starttime: u64, on: bool },
     OpenLocation(PathBuf),
     SearchOnline(String),
     RunCommand { cmd: String, admin: bool },
     Service { unit: String, verb: ServiceVerb, user: bool },
     Startup { source: StartupSource, enable: bool },
     Session { id: String, verb: SessionVerb },
-    Dump { pid: i32, name: String },
+    Dump { pid: i32, starttime: u64, name: String },
     Raise { pid: i32 },
     OpenProgram(Vec<String>),
     /// Give Ctrl+Shift+Esc to LinuxTM, or take it away.
@@ -137,7 +146,7 @@ pub fn restart_argv(name: &str) -> Option<(bool, &'static [&'static str])> {
 }
 
 fn notify_argv(title: &str, body: &str) -> Vec<String> {
-    ["notify-send", "-a", "LinuxTM", "-i", "linuxtm", title, body].iter().map(|s| s.to_string()).collect()
+    ["notify-send", "-a", "LinuxTM", "-i", "linuxtm", "--", title, body].iter().map(|s| s.to_string()).collect()
 }
 
 impl Action {
@@ -145,12 +154,13 @@ impl Action {
         match self {
             Action::EndTask { pid, .. } => format!("End task (PID {pid})"),
             Action::EndTree { pid, .. } => format!("End process tree (PID {pid})"),
-            Action::Kill { pid } => format!("Kill (PID {pid})"),
-            Action::SetPriority { pid, prio } => format!("Set priority of PID {pid} to {}", prio.label()),
+            Action::EndGroup { name, procs } => format!("End {name} ({} processes)", procs.len()),
+            Action::Kill { pid, .. } => format!("Kill (PID {pid})"),
+            Action::SetPriority { pid, prio, .. } => format!("Set priority of PID {pid} to {}", prio.label()),
             Action::SetAffinity { pid, .. } => format!("Set affinity of PID {pid}"),
-            Action::Suspend { pid } => format!("Suspend PID {pid}"),
-            Action::Resume { pid } => format!("Resume PID {pid}"),
-            Action::Efficiency { pid, on } => format!("Efficiency mode {} for PID {pid}", if *on { "on" } else { "off" }),
+            Action::Suspend { pid, .. } => format!("Suspend PID {pid}"),
+            Action::Resume { pid, .. } => format!("Resume PID {pid}"),
+            Action::Efficiency { pid, on, .. } => format!("Efficiency mode {} for PID {pid}", if *on { "on" } else { "off" }),
             Action::OpenLocation(p) => format!("Open {}", p.display()),
             Action::SearchOnline(q) => format!("Search online for {q}"),
             Action::RunCommand { cmd, .. } => format!("Run {cmd}"),
@@ -193,9 +203,12 @@ fn map_err(e: io::Error, a: &Action) -> ActionError {
     }
 }
 
+fn stat_in(dir: &str) -> Option<pp::PidStat> {
+    pp::parse_pid_stat(&crate::util::read_lossy(format!("{dir}/stat"))?)
+}
+
 fn starttime_of(pid: i32) -> Option<u64> {
-    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    pp::parse_pid_stat(&s).map(|s| s.starttime)
+    stat_in(&format!("/proc/{pid}")).map(|s| s.starttime)
 }
 
 /// All descendants of `root` (children before parents), then root itself.
@@ -221,14 +234,103 @@ pub fn descendants(parent_of: &HashMap<i32, i32>, root: i32) -> Vec<i32> {
     out
 }
 
-fn live_parent_map() -> HashMap<i32, i32> {
-    crate::collect::process::list_pids(Path::new("/proc"))
-        .into_iter()
-        .filter_map(|pid| {
-            let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            Some((pid, pp::parse_pid_stat(&s)?.ppid))
-        })
-        .collect()
+/// `pid` and everything it started, children first.
+fn live_tree(pid: i32) -> Vec<ProcId> {
+    let live: HashMap<i32, pp::PidStat> =
+        list_pids(Path::new("/proc")).into_iter().filter_map(|p| Some((p, stat_in(&format!("/proc/{p}"))?))).collect();
+    let parents = live.iter().map(|(p, s)| (*p, s.ppid)).collect();
+    descendants(&parents, pid).into_iter().filter_map(|p| Some((p, live.get(&p)?.starttime))).collect()
+}
+
+/// The first process, or a part of the kernel: Linux can't do without them.
+fn is_vital(pid: i32) -> bool {
+    pid <= 2 || stat_in(&format!("/proc/{pid}")).is_some_and(|s| s.ppid == 2)
+}
+
+/// Ask processes to end, and kill those that still run three seconds later.
+fn end_all(name: &str, procs: &[ProcId]) -> Result<usize, ActionError> {
+    let mut procs: Vec<ProcId> = procs.iter().copied().filter(|p| starttime_of(p.0) == Some(p.1)).collect();
+    if procs.is_empty() {
+        return Err(ActionError::NoSuchProcess);
+    }
+    procs.retain(|p| !is_vital(p.0));
+    if procs.is_empty() {
+        return Err(vital(name));
+    }
+    // LinuxTM itself last, or the others would stay.
+    procs.sort_by_key(|p| p.0 == std::process::id() as i32);
+    let is_denied = |p: &ProcId| sys::kill(p.0, libc::SIGTERM).is_err_and(|e| e.raw_os_error() == Some(libc::EPERM));
+    let (denied, ended): (Vec<ProcId>, Vec<ProcId>) = procs.into_iter().partition(is_denied);
+    let n = ended.len();
+    if n > 0 {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            for (pid, _) in ended.into_iter().filter(|p| starttime_of(p.0) == Some(p.1)) {
+                let _ = sys::kill(pid, libc::SIGKILL);
+            }
+        });
+    }
+    if denied.is_empty() {
+        Ok(n)
+    } else {
+        Err(ActionError::PermissionDenied { action: Action::EndGroup { name: name.into(), procs: denied } })
+    }
+}
+
+fn vital(name: &str) -> ActionError {
+    ActionError::Failed(format!("Linux can't run without {name}, so it can't be ended."))
+}
+
+/// Do `f` to every thread of a process, also to those that start meanwhile. Linux keeps the priority and
+/// the allowed processors for each thread, and a new thread copies them from the one that starts it.
+fn each_thread(pid: i32, mut f: impl FnMut(i32, &pp::PidStat) -> io::Result<()>) -> io::Result<()> {
+    let task = format!("/proc/{pid}/task");
+    let mut done = HashSet::new();
+    let mut todo = vec![pid];
+    // A program that starts threads all the time must not keep this going for ever.
+    for _ in 0..10 {
+        for t in todo {
+            done.insert(t);
+            // The process itself must work; other threads may have ended.
+            match stat_in(&format!("{task}/{t}")).ok_or_else(|| io::Error::from_raw_os_error(libc::ESRCH)).and_then(|s| f(t, &s)) {
+                Err(e) if t == pid || e.raw_os_error() != Some(libc::ESRCH) => return Err(e),
+                _ => {}
+            }
+        }
+        todo = list_pids(Path::new(&task)).into_iter().filter(|t| !done.contains(t)).collect();
+        if todo.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The policy that goes with a priority class, for a process that has `old` now.
+fn policy_for(prio: Priority, old: u32) -> u32 {
+    match prio {
+        Priority::Realtime => sys::SCHED_RR,
+        _ if matches!(old, sys::SCHED_RR | sys::SCHED_FIFO | sys::SCHED_IDLE) => sys::SCHED_OTHER,
+        _ => old,
+    }
+}
+
+/// Set policy and nice value of a whole process. Threads with a policy of their own, such as the realtime
+/// ones that play sound, keep it.
+fn set_sched(pid: i32, policy: impl Fn(u32) -> u32, nice: Option<i32>) -> io::Result<()> {
+    let old = stat_in(&format!("/proc/{pid}")).ok_or_else(|| io::Error::from_raw_os_error(libc::ESRCH))?.policy;
+    let policy = policy(old);
+    each_thread(pid, |tid, s| {
+        if s.policy != old && s.policy != policy {
+            return Ok(());
+        }
+        if s.policy != policy {
+            privsep::set_scheduler(tid, policy, (policy == sys::SCHED_RR) as i32)?;
+        }
+        match nice {
+            Some(n) if n != s.nice => privsep::set_nice(tid, n),
+            _ => Ok(()),
+        }
+    })
 }
 
 fn service_argv(unit: &str, verb: ServiceVerb, user: bool, init_d: &Path) -> Vec<String> {
@@ -240,39 +342,100 @@ fn service_argv(unit: &str, verb: ServiceVerb, user: bool, init_d: &Path) -> Vec
     words.into_iter().flatten().map(String::from).collect()
 }
 
-/// The pkexec command line that performs `a` as root, when one exists.
-pub fn elevate(a: &Action) -> Option<Vec<String>> {
-    let v = |x: &[&str]| Some(x.iter().map(|s| s.to_string()).collect());
+/// Does an action on processes as root. A process is given as PID:START, because the number may belong to
+/// another program by the time the password is typed. In `/proc/PID/stat`, field 3 is the state, 19 the nice
+/// value, 22 the start time and 41 the policy; the name before them may hold anything, ") " too.
+const ROOT_SCRIPT: &str = r#"
+look() {
+    s=$(cat "$1/stat" 2>/dev/null) || return 1
+    set -- . . ${s##*") "}
+    state=$3 start=${22} policy=${41}
+}
+same() { look "/proc/${1%:*}" && [ "$start" = "${1#*:}" ] && [ "$state" != Z ]; }
+need() { same "$1" || { echo "The process is no longer running." >&2; exit 1; }; }
+verb=$1
+shift
+case $verb in
+end)
+    for p; do same "$p" && kill -TERM "${p%:*}"; done
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        left=
+        for p; do same "$p" && left=1; done
+        [ "$left" ] || exit 0
+        sleep 0.25
+    done
+    for p; do same "$p" && kill -KILL "${p%:*}"; done
+    exit 0 ;;
+signal)
+    need "$2"
+    kill "$1" "${2%:*}" ;;
+affinity)
+    need "$2"
+    taskset -a -p -c "$1" "${2%:*}" >/dev/null ;;
+sched)
+    need "$4"
+    pid=${4%:*} old=$policy
+    chrt "$1" -p "$2" "$pid" || exit 1
+    [ -z "$3" ] || renice -n "$3" -p "$pid" >/dev/null || exit 1
+    for round in 1 2; do
+        for t in "/proc/$pid/task"/*; do
+            look "$t" && [ "$policy" = "$old" ] || continue
+            chrt "$1" -p "$2" "${t##*/}"
+            [ -z "$3" ] || renice -n "$3" -p "${t##*/}"
+        done
+    done >/dev/null 2>&1
+    exit 0 ;;
+esac
+"#;
+
+/// The command line that performs `a` as root, without the program that asks for the password.
+fn root_argv(a: &Action) -> Option<Vec<String>> {
+    let script = |args: &[&str], procs: &[ProcId]| {
+        let mut v: Vec<String> = ["sh", "-c", ROOT_SCRIPT, "linuxtm"].iter().chain(args).map(|s| s.to_string()).collect();
+        v.extend(procs.iter().map(|(pid, start)| format!("{pid}:{start}")));
+        Some(v)
+    };
+    let sched = |pid: i32, starttime: u64, policy: u32, nice: Option<i32>| {
+        let (flag, rt) = match policy {
+            sys::SCHED_RR => ("-r", "1"),
+            sys::SCHED_IDLE => ("-i", "0"),
+            sys::SCHED_BATCH => ("-b", "0"),
+            _ => ("-o", "0"),
+        };
+        script(&["sched", flag, rt, &nice.map(|n| n.to_string()).unwrap_or_default()], &[(pid, starttime)])
+    };
     match a {
-        Action::EndTask { pid, .. } => v(&["pkexec", "kill", "-TERM", &pid.to_string()]),
-        Action::Kill { pid } => v(&["pkexec", "kill", "-KILL", &pid.to_string()]),
-        Action::EndTree { pid, .. } => {
-            let pids: Vec<String> = descendants(&live_parent_map(), *pid).iter().map(|p| p.to_string()).collect();
-            let mut out = vec!["pkexec".to_string(), "kill".into(), "-KILL".into()];
-            out.extend(pids);
-            Some(out)
+        Action::EndTask { pid, starttime } => script(&["end"], &[(*pid, *starttime)]),
+        Action::EndGroup { procs, .. } => script(&["end"], procs),
+        Action::Kill { pid, starttime } => script(&["signal", "-KILL"], &[(*pid, *starttime)]),
+        Action::Suspend { pid, starttime } => script(&["signal", "-STOP"], &[(*pid, *starttime)]),
+        Action::Resume { pid, starttime } => script(&["signal", "-CONT"], &[(*pid, *starttime)]),
+        Action::SetPriority { pid, starttime, prio } => {
+            let old = stat_in(&format!("/proc/{pid}")).map_or(sys::SCHED_OTHER, |s| s.policy);
+            sched(*pid, *starttime, policy_for(*prio, old), prio.nice())
         }
-        Action::SendMessage { user, uid, title, body } => {
-            let mut a: Vec<String> = ["pkexec", "runuser", "-u", user, "--", "env"].iter().map(|s| s.to_string()).collect();
-            a.push(format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"));
-            a.extend(notify_argv(title, body));
-            Some(a)
-        }
-        Action::SetPriority { pid, prio: Priority::Realtime } => v(&["pkexec", "chrt", "-r", "-p", "1", &pid.to_string()]),
-        Action::SetPriority { pid, prio } => v(&["pkexec", "renice", "-n", &prio.nice().to_string(), "-p", &pid.to_string()]),
-        Action::SetAffinity { pid, cpus } => {
+        Action::Efficiency { pid, starttime, on: true } => sched(*pid, *starttime, sys::SCHED_IDLE, Some(19)),
+        Action::Efficiency { pid, starttime, on: false } => sched(*pid, *starttime, sys::SCHED_OTHER, Some(0)),
+        Action::SetAffinity { pid, starttime, cpus } => {
             let mut mask = vec![false; cpus.iter().copied().max().unwrap_or(0) + 1];
             for &c in cpus {
                 mask[c] = true;
             }
-            v(&["pkexec", "taskset", "-pc", &pp::list_from_affinity(&mask), &pid.to_string()])
+            script(&["affinity", &pp::list_from_affinity(&mask)], &[(*pid, *starttime)])
         }
-        Action::Suspend { pid } => v(&["pkexec", "kill", "-STOP", &pid.to_string()]),
-        Action::Resume { pid } => v(&["pkexec", "kill", "-CONT", &pid.to_string()]),
-        Action::Efficiency { pid, on: true } => v(&["pkexec", "chrt", "-i", "-p", "0", &pid.to_string()]),
-        Action::Efficiency { pid, on: false } => v(&["pkexec", "chrt", "-o", "-p", "0", &pid.to_string()]),
+        Action::SendMessage { user, uid, title, body } => {
+            let mut v: Vec<String> = ["runuser", "-u", user, "--", "env"].iter().map(|s| s.to_string()).collect();
+            v.push(format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"));
+            v.extend(notify_argv(title, body));
+            Some(v)
+        }
         _ => None,
     }
+}
+
+/// The pkexec command line that performs `a` as root, when one exists.
+pub fn elevate(a: &Action) -> Option<Vec<String>> {
+    root_argv(a).map(|v| [vec!["pkexec".into()], v].concat())
 }
 
 fn spawn_detached(argv: &[String]) -> Result<String, ActionError> {
@@ -320,75 +483,73 @@ fn url_encode(s: &str) -> String {
 
 fn check_alive(pid: i32, starttime: u64) -> Result<(), ActionError> {
     match starttime_of(pid) {
-        Some(s) if s == starttime || starttime == 0 => Ok(()),
+        Some(s) if s == starttime => Ok(()),
         _ => Err(ActionError::NoSuchProcess),
     }
+}
+
+fn name_of(pid: i32) -> String {
+    crate::util::read_lossy(format!("/proc/{pid}/comm")).map_or_else(|| format!("PID {pid}"), |s| s.trim_end().to_string())
 }
 
 /// Perform an action (blocking).
 pub fn perform(a: &Action) -> Result<String, ActionError> {
     let e = |r: io::Result<()>| r.map_err(|err| map_err(err, a));
     match a {
-        Action::EndTask { pid, starttime } => {
-            check_alive(*pid, *starttime)?;
-            e(sys::kill(*pid, libc::SIGTERM))?;
-            let (pid, st) = (*pid, *starttime);
-            std::thread::spawn(move || {
-                sys::raise_thread_caps();
-                std::thread::sleep(Duration::from_secs(3));
-                if starttime_of(pid) == Some(st) || (st == 0 && starttime_of(pid).is_some()) {
-                    let _ = sys::kill(pid, libc::SIGKILL);
-                }
-            });
-            Ok("Process ended".into())
-        }
+        Action::EndTask { pid, starttime } => match end_all(&name_of(*pid), &[(*pid, *starttime)]) {
+            Err(ActionError::PermissionDenied { .. }) => Err(ActionError::PermissionDenied { action: a.clone() }),
+            r => r.map(|_| "Process ended".into()),
+        },
+        Action::EndGroup { name, procs } => end_all(name, procs).map(|n| format!("Ended {name} ({n} processes)")),
         Action::EndTree { pid, starttime } => {
             check_alive(*pid, *starttime)?;
-            let pids = descendants(&live_parent_map(), *pid);
-            let mut denied = false;
-            for p in &pids {
-                if let Err(err) = sys::kill(*p, libc::SIGKILL) {
-                    if err.raw_os_error() == Some(libc::EPERM) {
-                        denied = true;
-                    }
-                }
+            if is_vital(*pid) {
+                return Err(vital(&name_of(*pid)));
             }
-            if denied {
-                return Err(ActionError::PermissionDenied { action: a.clone() });
+            let mut tree = live_tree(*pid);
+            tree.sort_by_key(|p| p.0 == std::process::id() as i32);
+            let n = tree.len();
+            tree.retain(|p| sys::kill(p.0, libc::SIGKILL).is_err_and(|e| e.raw_os_error() == Some(libc::EPERM)));
+            if !tree.is_empty() {
+                return Err(ActionError::PermissionDenied { action: Action::EndGroup { name: name_of(*pid), procs: tree } });
             }
-            Ok(format!("Ended {} processes", pids.len()))
+            Ok(format!("Ended {n} processes"))
         }
-        Action::Kill { pid } => e(sys::kill(*pid, libc::SIGKILL)).map(|_| "Process killed".into()),
-        Action::SetPriority { pid, prio } => {
-            if *prio == Priority::Realtime {
-                e(sys::set_scheduler(*pid, sys::SCHED_RR, 1))?;
-            } else {
-                let cur = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| pp::parse_pid_stat(&s));
-                if cur.map(|c| c.policy != sys::SCHED_OTHER).unwrap_or(false) {
-                    e(sys::set_scheduler(*pid, sys::SCHED_OTHER, 0))?;
-                }
-                e(sys::set_nice(*pid, prio.nice()))?;
+        Action::Kill { pid, starttime } => {
+            check_alive(*pid, *starttime)?;
+            if is_vital(*pid) {
+                return Err(vital(&name_of(*pid)));
             }
+            e(sys::kill(*pid, libc::SIGKILL)).map(|_| "Process killed".into())
+        }
+        Action::SetPriority { pid, starttime, prio } => {
+            check_alive(*pid, *starttime)?;
+            e(set_sched(*pid, |old| policy_for(*prio, old), prio.nice()))?;
             Ok(format!("Priority set to {}", prio.label()))
         }
-        Action::SetAffinity { pid, cpus } => {
+        Action::SetAffinity { pid, starttime, cpus } => {
             if cpus.is_empty() {
                 return Err(ActionError::Failed("The process must be allowed to run on at least one processor.".into()));
             }
-            e(sys::set_affinity(*pid, cpus)).map(|_| "Affinity updated".into())
+            check_alive(*pid, *starttime)?;
+            e(each_thread(*pid, |tid, _| privsep::set_affinity(tid, cpus))).map(|_| "Affinity updated".into())
         }
-        Action::Suspend { pid } => e(sys::kill(*pid, libc::SIGSTOP)).map(|_| "Process suspended".into()),
-        Action::Resume { pid } => e(sys::kill(*pid, libc::SIGCONT)).map(|_| "Process resumed".into()),
-        Action::Efficiency { pid, on } => {
-            if *on {
-                e(sys::set_scheduler(*pid, sys::SCHED_IDLE, 0))?;
-                e(sys::set_nice(*pid, 19))?;
-                Ok("Efficiency mode on".into())
-            } else {
-                e(sys::set_scheduler(*pid, sys::SCHED_OTHER, 0))?;
-                e(sys::set_nice(*pid, 0))?;
-                Ok("Efficiency mode off".into())
+        Action::Suspend { pid, starttime } => {
+            check_alive(*pid, *starttime)?;
+            if *pid == std::process::id() as i32 {
+                return Err(ActionError::Failed("LinuxTM can't suspend itself: nothing could wake it up again.".into()));
             }
+            e(sys::kill(*pid, libc::SIGSTOP)).map(|_| "Process suspended".into())
+        }
+        Action::Resume { pid, starttime } => {
+            check_alive(*pid, *starttime)?;
+            e(sys::kill(*pid, libc::SIGCONT)).map(|_| "Process resumed".into())
+        }
+        Action::Efficiency { pid, starttime, on } => {
+            check_alive(*pid, *starttime)?;
+            let (policy, nice) = if *on { (sys::SCHED_IDLE, 19) } else { (sys::SCHED_OTHER, 0) };
+            e(set_sched(*pid, |_| policy, Some(nice)))?;
+            Ok((if *on { "Efficiency mode on" } else { "Efficiency mode off" }).into())
         }
         Action::OpenLocation(p) => {
             let dir = if p.is_dir() { p.clone() } else { p.parent().map(Path::to_path_buf).unwrap_or_else(|| p.clone()) };
@@ -427,12 +588,15 @@ pub fn perform(a: &Action) -> Result<String, ActionError> {
             };
             run_checked(&["loginctl".into(), v.into(), id.clone()]).map(|_| "Done".into())
         }
-        Action::Dump { pid, name } => {
+        Action::Dump { pid, starttime, name } => {
+            check_alive(*pid, *starttime)?;
             if crate::util::which("gcore").is_none() {
                 return Err(ActionError::Failed("Creating dump files needs gdb's gcore (install the gdb package).".into()));
             }
             let dir = crate::util::data_dir().join("dumps");
-            std::fs::create_dir_all(&dir).map_err(|e| ActionError::Failed(e.to_string()))?;
+            // A dump holds everything the program had in memory, passwords too.
+            let private = |d: &Path| std::fs::create_dir_all(d).and_then(|()| std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)));
+            private(&dir).map_err(|e| ActionError::Failed(e.to_string()))?;
             let base = dir.join(format!("{}-{}", name.replace('/', "_"), pid));
             run_checked(&["gcore".into(), "-o".into(), base.to_string_lossy().into_owned(), pid.to_string()])
                 .map(|_| format!("Dump written to {}.{pid}", base.display()))
@@ -493,32 +657,43 @@ pub fn perform(a: &Action) -> Result<String, ActionError> {
 
 pub type ActionResult = (Action, Result<String, ActionError>);
 
+/// May wait for a password, or for another program that takes its time.
+fn takes_long(a: &Action) -> bool {
+    use Action::*;
+    matches!(a, Elevated(_) | Service { .. } | Session { .. } | Startup { .. } | Dump { .. } | Shortcut { .. } | RestartShell { .. } | SendMessage { .. })
+}
+
+/// Two threads, so that End task works at once while a password window is open.
 pub struct Worker {
-    tx: Sender<Action>,
+    quick: Sender<Action>,
+    slow: Sender<Action>,
     results: Receiver<ActionResult>,
 }
 
 impl Worker {
     pub fn spawn(ctx: egui::Context) -> Worker {
-        let (tx, rx) = channel::<Action>();
-        let (rtx, rrx) = channel::<ActionResult>();
-        std::thread::Builder::new()
-            .name("linuxtm-actions".into())
-            .spawn(move || {
-                sys::raise_thread_caps();
-                for a in rx {
-                    let r = perform(&a);
-                    if rtx.send((a, r)).is_err() {
-                        return;
+        let (rtx, results) = channel::<ActionResult>();
+        let start = |name: &str| {
+            let (tx, rx) = channel::<Action>();
+            let (rtx, ctx) = (rtx.clone(), ctx.clone());
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    for a in rx {
+                        let r = perform(&a);
+                        if rtx.send((a, r)).is_err() {
+                            return;
+                        }
+                        ctx.request_repaint();
                     }
-                    ctx.request_repaint();
-                }
-            })
-            .expect("spawn worker");
-        Worker { tx, results: rrx }
+                })
+                .expect("spawn worker");
+            tx
+        };
+        Worker { quick: start("linuxtm-actions"), slow: start("linuxtm-slow"), results }
     }
     pub fn send(&self, a: Action) {
-        let _ = self.tx.send(a);
+        let _ = if takes_long(&a) { &self.slow } else { &self.quick }.send(a);
     }
     pub fn poll(&self) -> Vec<ActionResult> {
         self.results.try_iter().collect()
@@ -566,14 +741,18 @@ mod tests {
 
     #[test]
     fn elevate_argv() {
-        assert_eq!(
-            elevate(&Action::SetPriority { pid: 5, prio: Priority::High }).unwrap(),
-            vec!["pkexec", "renice", "-n", "-10", "-p", "5"]
-        );
-        assert_eq!(
-            elevate(&Action::SetAffinity { pid: 5, cpus: vec![0, 2] }).unwrap(),
-            vec!["pkexec", "taskset", "-pc", "0,2", "5"]
-        );
+        let words = |a: Action| {
+            let v = elevate(&a).unwrap();
+            assert_eq!(v[..5], ["pkexec", "sh", "-c", ROOT_SCRIPT, "linuxtm"].map(String::from));
+            v[5..].join(" ")
+        };
+        // No process has this number.
+        let (pid, starttime) = (i32::MAX, 7);
+        assert_eq!(words(Action::SetPriority { pid, starttime, prio: Priority::High }), format!("sched -o 0 -10 {pid}:7"));
+        assert_eq!(words(Action::SetPriority { pid, starttime, prio: Priority::Realtime }), format!("sched -r 1  {pid}:7"));
+        assert_eq!(words(Action::Efficiency { pid, starttime, on: true }), format!("sched -i 0 19 {pid}:7"));
+        assert_eq!(words(Action::SetAffinity { pid, starttime, cpus: vec![0, 2] }), format!("affinity 0,2 {pid}:7"));
+        assert_eq!(words(Action::EndGroup { name: "x".into(), procs: vec![(5, 6), (7, 8)] }), "end 5:6 7:8");
         assert!(elevate(&Action::SearchOnline("x".into())).is_none());
     }
 
@@ -592,13 +771,13 @@ mod tests {
         let mut child = spawn_sleep();
         let pid = child.id() as i32;
         std::thread::sleep(Duration::from_millis(50));
-        perform(&Action::SetPriority { pid, prio: Priority::Low }).unwrap();
+        let start = starttime_of(pid).unwrap();
+        perform(&Action::SetPriority { pid, starttime: start, prio: Priority::Low }).unwrap();
         let st = pp::parse_pid_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap()).unwrap();
         assert_eq!(st.nice, 19);
-        perform(&Action::SetAffinity { pid, cpus: vec![0] }).unwrap();
-        perform(&Action::Suspend { pid }).unwrap();
-        perform(&Action::Resume { pid }).unwrap();
-        let start = starttime_of(pid).unwrap();
+        perform(&Action::SetAffinity { pid, starttime: start, cpus: vec![first_cpu()] }).unwrap();
+        perform(&Action::Suspend { pid, starttime: start }).unwrap();
+        perform(&Action::Resume { pid, starttime: start }).unwrap();
         perform(&Action::EndTask { pid, starttime: start }).unwrap();
         let t = std::time::Instant::now();
         loop {
@@ -612,11 +791,160 @@ mod tests {
         assert_eq!(perform(&Action::EndTask { pid, starttime: start }), Err(ActionError::NoSuchProcess));
     }
 
+    /// The nice value that programs started by the tests have: not 0 in every shell.
+    fn own_nice() -> i32 {
+        stat_in("/proc/self").unwrap().nice
+    }
+
+    fn first_cpu() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let list = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap();
+        list.trim().split([',', '-']).next().unwrap().parse().unwrap()
+    }
+
+    /// A process that another one replaced under the same number is left alone.
     #[test]
-    fn kill_init_is_denied() {
-        if sys::euid() == 0 {
-            return;
+    fn only_the_process_that_was_shown_is_changed() {
+        let mut child = spawn_sleep();
+        let pid = child.id() as i32;
+        let start = starttime_of(pid).unwrap();
+        let starttime = start + 1;
+        for a in [
+            Action::EndTask { pid, starttime },
+            Action::EndTree { pid, starttime },
+            Action::EndGroup { name: "x".into(), procs: vec![(pid, starttime)] },
+            Action::Kill { pid, starttime },
+            Action::Suspend { pid, starttime },
+            Action::Resume { pid, starttime },
+            Action::SetPriority { pid, starttime, prio: Priority::Low },
+            Action::SetAffinity { pid, starttime, cpus: vec![0] },
+            Action::Efficiency { pid, starttime, on: true },
+            Action::Dump { pid, starttime, name: "x".into() },
+        ] {
+            assert_eq!(perform(&a), Err(ActionError::NoSuchProcess), "{a:?}");
+            if let Some(argv) = root_argv(&a) {
+                let r = run_checked(&argv);
+                assert!(matches!(a, Action::EndTask { .. } | Action::EndGroup { .. }) || r.is_err(), "{a:?}: {r:?}");
+            }
         }
-        assert!(matches!(perform(&Action::Kill { pid: 1 }), Err(ActionError::PermissionDenied { .. })));
+        let s = stat_in(&format!("/proc/{pid}")).unwrap();
+        let lives = child.try_wait().unwrap().is_none();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(lives);
+        assert_eq!((s.state, s.nice, s.policy), ('S', own_nice(), sys::SCHED_OTHER));
+    }
+
+    #[test]
+    fn a_group_ends_as_a_whole_and_nothing_else() {
+        let mut kids: Vec<_> = (0..3).map(|_| spawn_sleep()).collect();
+        let id = |c: &std::process::Child| (c.id() as i32, starttime_of(c.id() as i32).unwrap());
+        let procs = vec![id(&kids[0]), id(&kids[1]), (1, starttime_of(1).unwrap())];
+        assert_eq!(perform(&Action::EndGroup { name: "sleep".into(), procs }), Ok("Ended sleep (2 processes)".into()));
+        for c in &mut kids[..2] {
+            assert!(!c.wait().unwrap().success());
+        }
+        let other = kids[2].try_wait().unwrap();
+        // The same as root, by the script. The second one does not end by itself.
+        let mut stubborn = Command::new("sh").args(["-c", "trap '' TERM; echo; while :; do sleep 1; done"]).stdout(Stdio::piped()).spawn().unwrap();
+        io::Read::read_exact(stubborn.stdout.as_mut().unwrap(), &mut [0]).unwrap();
+        let procs = vec![id(&kids[2]), id(&stubborn)];
+        run_checked(&root_argv(&Action::EndGroup { name: "x".into(), procs }).unwrap()).unwrap();
+        assert!(other.is_none());
+        assert!(!kids[2].wait().unwrap().success());
+        assert!(!stubborn.wait().unwrap().success());
+    }
+
+    #[test]
+    fn the_first_process_and_the_kernel_are_never_ended() {
+        let (pid, starttime) = (1, starttime_of(1).unwrap());
+        for a in [
+            Action::EndTask { pid, starttime },
+            Action::EndTree { pid, starttime },
+            Action::EndGroup { name: "systemd".into(), procs: vec![(pid, starttime)] },
+            Action::Kill { pid, starttime },
+        ] {
+            assert!(matches!(perform(&a), Err(ActionError::Failed(_))), "{a:?}");
+        }
+        assert!(is_vital(1) && is_vital(2) && !is_vital(std::process::id() as i32));
+    }
+
+    /// Not a test: `all_threads_follow` runs this as a program with three more threads, one of which has a
+    /// policy of its own, like one that plays sound.
+    #[test]
+    #[ignore]
+    fn program_with_threads() {
+        let (ready, wait) = channel();
+        for own_policy in [false, false, true] {
+            let ready = ready.clone();
+            std::thread::spawn(move || {
+                if own_policy {
+                    sys::set_scheduler(0, sys::SCHED_BATCH, 0).unwrap();
+                }
+                ready.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(60));
+            });
+        }
+        for _ in 0..3 {
+            wait.recv().unwrap();
+        }
+        println!("ready");
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    /// Linux keeps priority, policy and affinity for each thread, so they must be set for all of them.
+    #[test]
+    fn all_threads_follow() {
+        use std::io::BufRead;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "actions::tests::program_with_threads", "--ignored", "--nocapture"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = io::BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(lines.any(|l| l.unwrap().ends_with("ready")));
+        let pid = child.id() as i32;
+        let starttime = starttime_of(pid).unwrap();
+        // (policy, nice, processors) of every thread, the one with its own policy last.
+        let threads = || {
+            let task = format!("/proc/{pid}/task");
+            let mut v: Vec<(u32, i32, String)> = list_pids(Path::new(&task))
+                .iter()
+                .map(|t| {
+                    let s = stat_in(&format!("{task}/{t}")).unwrap();
+                    let status = std::fs::read_to_string(format!("{task}/{t}/status")).unwrap();
+                    (s.policy, s.nice, status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:\t")).unwrap().to_string())
+                })
+                .collect();
+            v.sort_by_key(|t| t.0 == sys::SCHED_BATCH);
+            v
+        };
+        let all = threads()[0].2.clone();
+        let cpu = first_cpu();
+        let low = Action::SetPriority { pid, starttime, prio: Priority::Low };
+        let pin = Action::SetAffinity { pid, starttime, cpus: vec![cpu] };
+        let green = Action::Efficiency { pid, starttime, on: true };
+        let mut seen = vec![threads()];
+        for a in [&low, &pin] {
+            perform(a).unwrap();
+            seen.push(threads());
+        }
+        // This one the way root does it.
+        let by_script = run_checked(&root_argv(&green).unwrap());
+        seen.push(threads());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        by_script.unwrap();
+        // The test's own harness adds a thread, so there are five.
+        let expect = |policy, nice, cpus: &str| {
+            let mut v = vec![(policy, nice, cpus.to_string()); 4];
+            v.push((sys::SCHED_BATCH, own_nice(), cpus.to_string()));
+            v
+        };
+        let one = cpu.to_string();
+        assert_eq!(seen[0], expect(sys::SCHED_OTHER, own_nice(), &all));
+        assert_eq!(seen[1], expect(sys::SCHED_OTHER, 19, &all));
+        assert_eq!(seen[2], expect(sys::SCHED_OTHER, 19, &one));
+        assert_eq!(seen[3], expect(sys::SCHED_IDLE, 19, &one));
     }
 }

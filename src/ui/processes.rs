@@ -2,7 +2,7 @@
 
 use super::table::{self, col, ColumnDef, SortState};
 use super::{theme, PageOut};
-use crate::actions::Action;
+use crate::actions::{Action, ProcId};
 use crate::apps::ProcKind;
 use crate::collect::diskuse::busiest;
 use crate::collect::power::Power;
@@ -11,7 +11,7 @@ use crate::collect::Snapshot;
 use crate::settings::{Page, Settings};
 use crate::util;
 use egui::RichText;
-use egui_extras::{Column, TableBuilder};
+use egui_extras::Column;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -74,8 +74,9 @@ pub struct State {
     pub disk_pct: bool,
     pub expanded: HashSet<String>,
     pub collapsed_groups: HashSet<ProcKind>,
-    pub selected_is_group: bool,
     pub selected_key: Option<String>,
+    /// The rows last drawn.
+    shown: Rc<Vec<Row>>,
     /// The rows as last built, and what for: a redraw for a mouse move needs no new ones.
     rows: Option<(RowsKey, Rc<Vec<Row>>)>,
 }
@@ -91,6 +92,35 @@ struct RowsKey {
     collapsed_groups: HashSet<ProcKind>,
 }
 
+impl State {
+    /// The highlighted row, which may be gone by now.
+    pub fn selected_row(&self) -> Option<&Row> {
+        self.selected_key.as_ref().and_then(|k| self.shown.iter().find(|r| r.key == *k))
+    }
+}
+
+impl Row {
+    /// The processes behind a row that still run.
+    pub fn procs(&self, snap: &Snapshot) -> Vec<ProcId> {
+        let own = [self.pid.unwrap_or(-1)];
+        // The row of a window stands for the process that owns it.
+        let pids = if self.pids.is_empty() { &own[..] } else { &self.pids };
+        pids.iter().filter_map(|p| snap.proc(*p)).map(|p| (p.pid(), p.sample.starttime)).collect()
+    }
+
+    /// What End task does to this row, with the name to show: a group ends as a whole, just as it is listed.
+    pub fn end_task(&self, snap: &Snapshot) -> Option<(String, Action)> {
+        let procs = self.procs(snap);
+        let (pid, starttime) = (self.pid?, self.starttime);
+        // Threads of the kernel can't be ended.
+        if snap.proc(pid)?.sample.info.kernel_thread {
+            return None;
+        }
+        let name = if self.kind == RowKind::Parent { self.key.split_once(':')?.1.to_string() } else { snap.name_of(pid) };
+        Some(if procs.len() > 1 { (name.clone(), Action::EndGroup { name, procs }) } else { (name, Action::EndTask { pid, starttime }) })
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         State {
@@ -98,8 +128,8 @@ impl Default for State {
             disk_pct: false,
             expanded: HashSet::new(),
             collapsed_groups: HashSet::new(),
-            selected_is_group: false,
             selected_key: None,
+            shown: Rc::default(),
             rows: None,
         }
     }
@@ -419,8 +449,11 @@ fn row_menu(ui: &mut egui::Ui, r: &Row, st: &mut State, snap: &Snapshot, setting
         out.actions.push(Action::Raise { pid });
         ui.close();
     }
-    if ui.button("End task").clicked() {
-        out.actions.push(if group { Action::EndTree { pid, starttime: r.starttime } } else { Action::EndTask { pid, starttime: r.starttime } });
+    let end = r.end_task(snap);
+    if ui.add_enabled(end.is_some(), egui::Button::new("End task")).clicked() {
+        if let Some((name, action)) = end {
+            out.end_task(false, snap, &name, action);
+        }
         ui.close();
     }
     if let Some(p) = p {
@@ -433,22 +466,22 @@ fn row_menu(ui: &mut egui::Ui, r: &Row, st: &mut State, snap: &Snapshot, setting
     if let Some(p) = p {
         let on = p.efficiency;
         if ui.add(egui::Button::new("Efficiency mode").selected(on)).clicked() {
-            out.efficiency(settings, &snap.name_of(pid), r.pids.clone(), !on);
+            out.efficiency(settings, &snap.name_of(pid), r.procs(snap), !on);
             ui.close();
         }
         if p.sample.state == 'T' {
             if ui.button("Resume").clicked() {
-                out.actions.push(Action::Resume { pid });
+                out.actions.push(Action::Resume { pid, starttime: r.starttime });
                 ui.close();
             }
         } else if ui.button("Suspend").clicked() {
-            out.actions.push(Action::Suspend { pid });
+            out.actions.push(Action::Suspend { pid, starttime: r.starttime });
             ui.close();
         }
     }
     ui.separator();
     if ui.button("Create memory dump file").clicked() {
-        out.actions.push(Action::Dump { pid, name: p.map(|p| p.sample.info.name.clone()).unwrap_or_default() });
+        out.actions.push(Action::Dump { pid, starttime: r.starttime, name: p.map(|p| p.sample.info.name.clone()).unwrap_or_default() });
         ui.close();
     }
     ui.separator();
@@ -490,6 +523,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
         }
     }
     let rows = rows(snap, st, settings.group_by_type, q);
+    st.shown = rows.clone();
     if !snap.have_windows && std::env::var_os("WAYLAND_DISPLAY").is_some() {
         ui.label(
             RichText::new("Wayland session: apps are detected from their desktop entries, because Wayland does not let other programs list windows.")
@@ -544,7 +578,6 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
         if let Some(n) = next.and_then(|n| selectable.get(n)) {
             let r = &rows[*n];
             st.selected_key = Some(r.key.clone());
-            st.selected_is_group = r.kind == RowKind::Parent;
             *selected = r.pid;
             scroll_to = Some(*n);
         }
@@ -563,7 +596,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
             }
         }
     }
-    let mut tb = TableBuilder::new(ui).id_salt("processes").striped(false).resizable(true).sense(egui::Sense::click()).cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+    let mut tb = table::clickable(ui, "processes", false);
     if let Some(i) = scroll_to {
         tb = tb.scroll_to_row(i, None);
     }
@@ -600,7 +633,6 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, settings: &mut S
                     _ => {
                         *selected = r.pid;
                         st.selected_key = Some(r.key.clone());
-                        st.selected_is_group = r.kind == RowKind::Parent;
                     }
                 }
             }
@@ -652,7 +684,7 @@ fn cell(ui: &mut egui::Ui, c: &ColumnDef, r: &Row, snap: &Snapshot, usage: &supe
                 ui.add_space(18.0);
             }
             if r.kind == RowKind::Window {
-                ui.label(RichText::new("🗔").color(theme::ACCENT));
+                ui.label(RichText::new("🗖").color(theme::ACCENT));
             } else {
                 theme::app_icon(ui, r.pid.and_then(|p| snap.icons.get(&p)).map(|x| x.as_path()), &r.name, 16.0);
             }
@@ -723,6 +755,13 @@ fn cell(ui: &mut egui::Ui, c: &ColumnDef, r: &Row, snap: &Snapshot, usage: &supe
         _ => {}
     }
     let _ = dark;
+}
+
+/// What End task does in the compact list: everything that the Processes page shows as this app.
+pub fn end_app(snap: &Snapshot, pid: i32) -> Option<(String, Action)> {
+    let name = snap.name_of(pid);
+    let key = format!("{:?}:{name}", ProcKind::App);
+    build_rows(snap, &State::default(), true, "").iter().find(|r| r.key == key)?.end_task(snap)
 }
 
 /// The list shown in compact ("fewer details") mode.
@@ -922,5 +961,46 @@ mod tests {
         assert_eq!(power_text(0.5), "Very low (0.5 W)");
         assert_eq!(power_text(5.0), "Moderate (5.0 W)");
         assert_eq!(power_text(120.4), "Very high (120 W)");
+    }
+
+    /// End task on a group ends the processes listed under it: not the children that are apps of their own,
+    /// and not only the oldest one's.
+    #[test]
+    fn a_group_ends_as_it_is_shown() {
+        let mut s = snap();
+        let mut thread = p(12, 2, "kworker", 0.0);
+        thread.sample.info = Arc::new(StaticInfo { name: "kworker".into(), kernel_thread: true, ..Default::default() });
+        s.processes = Arc::new(vec![p(20, 1, "bash", 0.0), p(21, 1, "bash", 0.0), p(22, 20, "make", 0.0), thread]);
+        let rows = build_rows(&s, &State::default(), true, "");
+        let end = |name: &str| rows.iter().find(|r| r.name == name).unwrap().end_task(&s);
+        assert_eq!(end("bash (2)"), Some(("bash".into(), Action::EndGroup { name: "bash".into(), procs: vec![(20, 20), (21, 21)] })));
+        assert_eq!(end("make"), Some(("make".into(), Action::EndTask { pid: 22, starttime: 22 })));
+        assert_eq!(end("Linux kernel"), None);
+        // The highlighted row counts, and only while it is there.
+        let mut st = State { shown: Rc::new(rows), selected_key: Some("Background:bash".into()), ..Default::default() };
+        assert_eq!(st.selected_row().unwrap().procs(&s), [(20, 20), (21, 21)]);
+        st.shown = Rc::default();
+        assert!(st.selected_row().is_none());
+    }
+
+    /// The name is what people aim at, so a click on its letters must reach the row.
+    #[test]
+    fn a_click_on_the_name_selects_the_row() {
+        for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
+            let (mut st, mut selected, s) = (State::default(), None, snap());
+            table::click_on_text("syncthing", button, |ui| show(ui, &mut st, &s, &mut Settings::default(), "", &mut selected, &mut PageOut::default()));
+            assert_eq!((st.selected_key.as_deref(), selected), (Some("Background:syncthing"), Some(20)), "{button:?}");
+        }
+    }
+
+    #[test]
+    fn ending_system_processes_always_asks() {
+        let mut s = snap();
+        s.processes = Arc::new(vec![p(1, 0, "systemd", 0.0), p(20, 1, "bash", 0.0)]);
+        for (pid, asks) in [(1, true), (20, false)] {
+            let mut out = PageOut::default();
+            out.end_task(false, &s, "x", Action::EndTask { pid, starttime: 0 });
+            assert_eq!((out.dialogs.len(), out.actions.len()), (asks as usize, !asks as usize));
+        }
     }
 }

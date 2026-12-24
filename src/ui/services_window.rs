@@ -119,15 +119,12 @@ impl ServicesWindow {
             return;
         };
         let force = self.asked.as_ref() != Some(&id);
-        let (ask, before) = (id.clone(), self.info.last);
+        let ask = id.clone();
         self.info.ensure(ui.ctx(), Duration::from_secs(3), force, move || {
             let info = load_info(&ask.0, ask.1);
             (ask, info)
         });
-        // A load that is still running is not interrupted; then this is asked again.
-        if self.info.last != before {
-            self.asked = Some(id.clone());
-        }
+        self.asked = Some(id.clone());
         ui.add_space(8.0);
         ui.label(RichText::new(id.0.trim_end_matches(".service")).size(17.0).strong());
         ui.horizontal(|ui| {
@@ -202,11 +199,7 @@ impl eframe::App for ServicesWindow {
         let frame = |x| egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(x, 6));
         egui::Panel::top("toolbar").frame(frame(12)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                let user = self.list.user;
                 services::toolbar(ui, &mut self.list, &mut out);
-                if self.list.user != user {
-                    self.list.selected = None;
-                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍  Type a service name to search").desired_width(260.0));
                 });

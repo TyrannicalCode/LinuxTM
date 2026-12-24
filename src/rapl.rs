@@ -4,6 +4,7 @@
 //! Some PCs have a rule that opens the meter to everyone; there the app reads it without the helper.
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 struct Package {
     energy: PathBuf,
@@ -15,10 +16,17 @@ struct Package {
 pub struct Rapl {
     packages: Vec<Package>,
     total_uj: u64,
+    /// The last reading: seconds since the PC started, sleep included, and a clock that stops in sleep.
+    read_at: (f64, Instant),
 }
 
 fn num(p: &Path) -> Option<u64> {
     std::fs::read_to_string(p).ok()?.trim().parse().ok()
+}
+
+fn clocks() -> (f64, Instant) {
+    let up = std::fs::read_to_string("/proc/uptime").ok().and_then(|s| s.split_whitespace().next()?.parse().ok());
+    (up.unwrap_or(0.0), Instant::now())
 }
 
 impl Rapl {
@@ -37,14 +45,22 @@ impl Rapl {
             // A package that can't be read would make the total too low.
             packages.push(Package { last: num(&energy)?, max: num(&e.path().join("max_energy_range_uj"))?, energy });
         }
-        (!packages.is_empty()).then_some(Rapl { packages, total_uj: 0 })
+        (!packages.is_empty()).then_some(Rapl { packages, total_uj: 0, read_at: clocks() })
     }
 
-    /// Joules used since `open`. Call it at least once a minute: the counters start again.
+    /// Joules used since `open`, without the time the PC slept. Call it at least once a minute: the
+    /// counters start again.
     pub fn joules(&mut self) -> Option<f64> {
+        let now = clocks();
+        // Sleep resets the counter of some processors, which looks like a full round of it, and on others it
+        // adds up hours. Either way the difference is not what was used in the second between two readings.
+        let slept = now.0 - self.read_at.0 > (now.1 - self.read_at.1).as_secs_f64() + 1.0;
+        self.read_at = now;
         for p in &mut self.packages {
             let now = num(&p.energy)?;
-            self.total_uj += if now >= p.last { now - p.last } else { (p.max + now).saturating_sub(p.last) };
+            if !slept {
+                self.total_uj += if now >= p.last { now - p.last } else { (p.max + now).saturating_sub(p.last) };
+            }
             p.last = now;
         }
         Some(self.total_uj as f64 / 1e6)
@@ -81,6 +97,12 @@ mod tests {
         zone("intel-rapl:0", "package-0\n", "15000000\n");
         zone("intel-rapl:1", "package-1\n", "4000000\n");
         assert_eq!(r.joules(), Some(15.0));
+        // An hour of sleep, with the counter reset.
+        r.read_at.0 -= 3600.0;
+        zone("intel-rapl:0", "package-0\n", "9000000\n");
+        assert_eq!(r.joules(), Some(15.0));
+        zone("intel-rapl:0", "package-0\n", "12000000\n");
+        assert_eq!(r.joules(), Some(18.0));
         assert_eq!(render(1500, 15.04), "# linuxtm-netd power 1\nt 1500\ncpu 15.0\n");
         std::fs::remove_file(d.path().join("intel-rapl:1/energy_uj")).unwrap();
         assert_eq!(r.joules(), None);

@@ -5,7 +5,7 @@ use super::{theme, PageOut};
 use crate::collect::Snapshot;
 use crate::settings::Settings;
 use crate::util::{fmt_bits, fmt_bytes, fmt_duration, fmt_rate_auto};
-use egui::{Color32, RichText, Ui};
+use egui::{Color32, RichText, Sense, Stroke, Ui};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Device {
@@ -473,10 +473,7 @@ fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &mut Settings,
             axis_labels(ui, "Disk transfer rate", &fmt_rate_auto(m as f64));
             let r = Graph::new(egui::vec2(w, h), m, theme::DISK).line(&d.read, theme::DISK, true).dashed(&d.write, theme::SECONDARY).show(ui);
             graph_menu(&r, st, snap, settings, out);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("━ Read").small().color(theme::DISK));
-                ui.label(RichText::new("┅ Write").small().color(theme::SECONDARY));
-            });
+            legend(ui, ("Read", theme::DISK), ("Write", theme::SECONDARY));
             ui.horizontal_top(|ui| {
                 egui::Grid::new("disk-big").num_columns(2).spacing([28.0, 8.0]).show(ui, |ui| {
                     stat(ui, "Active time", format!("{:.0}%", d.active.last()), true);
@@ -508,10 +505,7 @@ fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &mut Settings,
             let h = (ui.available_height() - 280.0).max(130.0);
             let r = Graph::new(egui::vec2(w, h), m, theme::NET).line(&n.recv, theme::NET, true).dashed(&n.send, theme::SECONDARY).show(ui);
             graph_menu(&r, st, snap, settings, out);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("━ Receive").small().color(theme::NET));
-                ui.label(RichText::new("┅ Send").small().color(theme::SECONDARY));
-            });
+            legend(ui, ("Receive", theme::NET), ("Send", theme::SECONDARY));
             ui.horizontal_top(|ui| {
                 egui::Grid::new("net-big").num_columns(1).spacing([28.0, 8.0]).show(ui, |ui| {
                     stat(ui, "Send", fmt_bits(n.send.last() as f64), true);
@@ -646,11 +640,26 @@ fn detail(ui: &mut Ui, st: &mut State, snap: &Snapshot, settings: &mut Settings,
     }
 }
 
-/// "78% ▂▄▆█" style signal display.
+/// What the full line and the dashed line of a graph show.
+fn legend(ui: &mut Ui, full: (&str, Color32), dashed: (&str, Color32)) {
+    ui.horizontal(|ui| {
+        for ((name, color), is_dashed) in [(full, false), (dashed, true)] {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 10.0), Sense::hover());
+            let (line, stroke) = ([r.left_center(), r.right_center()], Stroke::new(1.5, color));
+            if is_dashed {
+                ui.painter().extend(egui::Shape::dashed_line(&line, stroke, 4.0, 2.0));
+            } else {
+                ui.painter().line_segment(line, stroke);
+            }
+            ui.label(RichText::new(name).small().color(color));
+        }
+    });
+}
+
+/// "78%  ■■■■" style signal display.
 fn signal_bars(sig: u8) -> String {
-    let bars = ["▁", "▂", "▄", "▆", "█"];
     let n = (sig as usize * 5).div_ceil(100).clamp(1, 5);
-    format!("{sig}%  {}", bars[..n].concat())
+    format!("{sig}%  {}", "■".repeat(n))
 }
 
 fn composition_bar(ui: &mut Ui, snap: &Snapshot, w: f32) {
@@ -743,7 +752,7 @@ mod tests {
         assert!(t.contains("Logical processors:"));
         assert!(t.contains("Up time:"));
         assert!(stats_text(&s, Device::Memory).contains("Slots used:"));
-        assert_eq!(signal_bars(100), "100%  ▁▂▄▆█");
-        assert_eq!(signal_bars(10), "10%  ▁");
+        assert_eq!(signal_bars(100), "100%  ■■■■■");
+        assert_eq!(signal_bars(10), "10%  ■");
     }
 }

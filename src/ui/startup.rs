@@ -5,7 +5,7 @@ use super::{theme, Loader, PageOut};
 use crate::actions::Action;
 use crate::startup::{load_startup, StartupItem};
 use egui::RichText;
-use egui_extras::{Column, TableBuilder};
+use egui_extras::Column;
 use std::time::Duration;
 
 const COLUMNS: &[ColumnDef] = &[
@@ -23,7 +23,8 @@ const COLUMNS: &[ColumnDef] = &[
 
 pub struct State {
     pub force_reload: bool,
-    selected: Option<usize>,
+    /// Its key: the list may be another one after the next look.
+    selected: Option<String>,
     sort: SortState,
     loader: Loader<(Vec<StartupItem>, Option<Duration>)>,
     cols: Vec<String>,
@@ -43,7 +44,7 @@ impl Default for State {
 }
 
 pub fn toolbar(ui: &mut egui::Ui, st: &mut State, out: &mut PageOut) {
-    let item = st.selected.and_then(|i| st.loader.value.as_ref().and_then(|v| v.0.get(i)));
+    let item = st.selected.as_deref().and_then(|s| st.loader.value.as_ref()?.0.iter().find(|i| i.key() == s));
     let (en, dis) = match item {
         Some(it) => (!it.enabled, it.enabled),
         None => (false, false),
@@ -102,12 +103,17 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, q: &str, out: &mut PageOut) {
         };
         sort.apply(o)
     });
-    let moved = super::arrow_target(ui.ctx(), idx.iter().position(|&i| Some(i) == st.selected), idx.len());
+    let cur = idx.iter().position(|&i| Some(items[i].key()) == st.selected.as_deref());
+    // Enable and Disable must not act on an entry that the search hides.
+    if cur.is_none() {
+        st.selected = None;
+    }
+    let moved = super::arrow_target(ui.ctx(), cur, idx.len());
     if let Some(i) = moved {
-        st.selected = Some(idx[i]);
+        st.selected = Some(items[idx[i]].key().to_string());
     }
     let cols = table::visible(COLUMNS, &st.cols);
-    let mut tb = TableBuilder::new(ui).id_salt("startup-v2").striped(true).resizable(true).sense(egui::Sense::click()).cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+    let mut tb = table::clickable(ui, "startup-v2", true);
     if let Some(i) = moved {
         tb = tb.scroll_to_row(i, None);
     }
@@ -124,7 +130,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, q: &str, out: &mut PageOut) {
         body.rows(24.0, idx.len(), |mut row| {
             let i = idx[row.index()];
             let it = &items[i];
-            row.set_selected(st.selected == Some(i));
+            row.set_selected(st.selected.as_deref() == Some(it.key()));
             for c in &cols {
                 row.col(|ui| match c.id {
                     "name" => {
@@ -154,7 +160,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, q: &str, out: &mut PageOut) {
             }
             let r = row.response();
             if r.clicked() || r.secondary_clicked() {
-                st.selected = Some(i);
+                st.selected = Some(it.key().to_string());
             }
             r.context_menu(|ui| {
                 if ui.button(if it.enabled { "Disable" } else { "Enable" }).clicked() {
@@ -179,4 +185,36 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, q: &str, out: &mut PageOut) {
         });
     });
     st.cols = ids;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::startup::{Impact, StartupSource};
+
+    /// Enable and Disable act on the highlighted entry, and on nothing when none is.
+    #[test]
+    fn an_entry_out_of_sight_is_not_selected() {
+        let item = |name: &str| StartupItem {
+            name: name.into(),
+            publisher: None,
+            enabled: true,
+            impact: Impact::NotMeasured,
+            source: StartupSource::UserUnit(name.into()),
+            command: String::new(),
+            comment: None,
+            file: None,
+            icon: None,
+            measured: None,
+            running: false,
+            disabled_at: None,
+        };
+        let mut st = State::default();
+        st.loader.value = Some((vec![item("alpha"), item("beta")], None));
+        st.loader.last = Some(std::time::Instant::now());
+        table::click_on_text("beta", egui::PointerButton::Primary, |ui| show(ui, &mut st, "", &mut PageOut::default()));
+        assert_eq!(st.selected.as_deref(), Some("beta"), "by a click on its name");
+        egui::Context::default().run_ui(Default::default(), |ui| show(ui, &mut st, "alpha", &mut PageOut::default())).drop_without_applying_deltas();
+        assert_eq!(st.selected, None, "hidden by the search");
+    }
 }

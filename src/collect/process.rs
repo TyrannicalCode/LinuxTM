@@ -4,12 +4,15 @@ use crate::parse::proc::{self as pp, PidIo, PidStatus};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-/// Information that does not change during a process's life; cached per (pid, starttime).
+/// Information that changes only when a process starts another program (exec), which gives it another `comm`;
+/// cached per (pid, starttime).
 #[derive(Clone, Debug, Default)]
 pub struct StaticInfo {
     pub name: String,
+    /// The kernel's name for it, at most 15 bytes, that this was read under.
+    pub comm: String,
     pub cmdline: Vec<String>,
     pub exe: Option<PathBuf>,
     pub cgroup_unit: Option<String>,
@@ -149,7 +152,7 @@ pub fn list_pids(root: &Path) -> Vec<i32> {
 }
 
 fn read(p: &Path) -> Option<String> {
-    std::fs::read_to_string(p).ok()
+    crate::util::read_lossy(p)
 }
 
 fn elf_arch(exe: &Path) -> (&'static str, Option<u8>) {
@@ -194,7 +197,7 @@ fn package_isolation(cgroup_path: &str, dir: &Path) -> Option<&'static str> {
 
 /// Whether a process shut itself in: it can't see other processes (own PID namespace), or it has its own
 /// user namespace and a system call filter, as Firefox's content processes do.
-fn sandboxed(status: &PidStatus, dir: &mut PathBuf) -> bool {
+fn sandboxed(status: &PidStatus, dir: &mut PathBuf, pid: i32) -> bool {
     static OUR_USER_NS: OnceLock<Option<PathBuf>> = OnceLock::new();
     if status.own_pid_ns {
         return true;
@@ -203,7 +206,7 @@ fn sandboxed(status: &PidStatus, dir: &mut PathBuf) -> bool {
         return false;
     }
     dir.push("ns/user");
-    let theirs = std::fs::read_link(&*dir).ok();
+    let theirs = std::fs::read_link(&*dir).or_else(|_| crate::privsep::user_ns(pid)).ok();
     dir.pop();
     let ours = OUR_USER_NS.get_or_init(|| std::fs::read_link("/proc/self/ns/user").ok());
     theirs.is_some() && ours.is_some() && theirs != *ours
@@ -218,26 +221,29 @@ fn load_static(dir: &Path, comm: &str, ppid: i32, pid: i32) -> StaticInfo {
                 .collect()
         })
         .unwrap_or_default();
-    let exe = std::fs::read_link(dir.join("exe")).ok().map(|p| {
+    let exe = std::fs::read_link(dir.join("exe")).or_else(|_| crate::privsep::exe(pid)).ok().map(|p| {
         // strip " (deleted)" suffix
         let s = p.to_string_lossy();
         PathBuf::from(s.trim_end_matches(" (deleted)"))
     });
     let kernel_thread = pid == 2 || ppid == 2 || (cmdline.is_empty() && exe.is_none() && ppid == 0 && pid != 1);
-    // Prefer the untruncated basename of argv[0] (or exe) when it extends comm.
+    // Prefer the untruncated basename of argv[0] (or exe) when it extends comm. The kernel cuts comm after
+    // 15 bytes, if need be in the middle of a character, which then reads as U+FFFD.
+    let cut = comm.len() >= 15;
+    let stem = comm.trim_end_matches('\u{FFFD}');
     let mut name = comm.to_string();
     let cand = cmdline
         .first()
         .map(|a| a.rsplit('/').next().unwrap_or(a).split(' ').next().unwrap_or("").to_string())
         .filter(|a| !a.is_empty());
     if let Some(c) = cand {
-        if c.starts_with(comm) || (comm.len() >= 15 && c.starts_with(&comm[..15.min(comm.len())])) {
+        if c.starts_with(stem) {
             name = c;
         }
     }
-    if name == comm && comm.len() == 15 {
+    if name == comm && cut {
         if let Some(e) = exe.as_ref().and_then(|e| e.file_name()).map(|s| s.to_string_lossy().into_owned()) {
-            if e.starts_with(comm) {
+            if e.starts_with(stem) {
                 name = e;
             }
         }
@@ -247,6 +253,7 @@ fn load_static(dir: &Path, comm: &str, ppid: i32, pid: i32) -> StaticInfo {
     let cgroup_path = pp::parse_cgroup_path(&cg);
     StaticInfo {
         name,
+        comm: comm.to_string(),
         cmdline,
         exe,
         cgroup_unit: pp::parse_cgroup_unit(&cg),
@@ -296,11 +303,15 @@ fn reread_due(pid: i32, tick: u64, drm: bool) -> bool {
     (pid as u64).wrapping_add(tick) % 10 == 0 || (drm && needs_full_drm_scan(false, pid, tick))
 }
 
-/// Read a file into `buf` (cleared first).
+/// Read a file into `buf` (cleared first, its memory is used again). A process may have any bytes in its name,
+/// so what is not UTF-8 is replaced: such a process must not go missing from the list.
 fn read_into(path: &Path, buf: &mut String) -> bool {
     use std::io::Read;
-    buf.clear();
-    std::fs::File::open(path).and_then(|mut f| f.read_to_string(buf)).is_ok()
+    let mut bytes = std::mem::take(buf).into_bytes();
+    bytes.clear();
+    let ok = std::fs::File::open(path).and_then(|mut f| f.read_to_end(&mut bytes)).is_ok();
+    *buf = crate::util::lossy(bytes);
+    ok
 }
 
 /// Fold one fd's fdinfo into `sum`, skipping DRM clients already counted. Returns whether it parsed as DRM.
@@ -441,6 +452,8 @@ struct PrevSample {
     vm_rss: u64,
     page_faults: u64,
     net: Option<(u64, u64)>,
+    /// Bytes per second (sent, received) as last found.
+    net_bps: (f64, f64),
     at: Instant,
 }
 
@@ -457,6 +470,8 @@ pub struct ProcessTracker {
     kept: HashMap<i32, ProcSample>,
     kept_opts: SampleOpts,
     tick: u64,
+    /// When the network counters of the last pass were written.
+    net_at: Option<SystemTime>,
     /// Read buffer and path reused across a whole pass.
     buf: String,
     path: PathBuf,
@@ -499,7 +514,7 @@ impl ProcessTracker {
         self.read_pid(root, pid, crate::sys::process_run_ns(pid), opts, &mut PathBuf::new(), &mut String::new())
     }
 
-    /// Read one process; static info comes from the cache if this (pid, starttime) was seen before.
+    /// Read one process; static info comes from the cache if this (pid, starttime, name) was seen before.
     fn read_pid(&mut self, root: &Path, pid: i32, run_ns: Option<u64>, opts: SampleOpts, dir: &mut PathBuf, buf: &mut String) -> Option<ProcSample> {
         dir.clear();
         dir.push(root);
@@ -516,9 +531,16 @@ impl ProcessTracker {
             return None;
         }
         let key = (pid, st.starttime);
-        let info = self.cache.get(&key).cloned().unwrap_or_else(|| Arc::new(load_static(dir, &st.comm, st.ppid, pid)));
+        // exec() keeps the pid and the start time but makes it another program, with another name. Threads of
+        // the kernel only change the name, some of them all the time.
+        let known = self.cache.get(&key).filter(|i| i.kernel_thread || i.comm == st.comm).cloned();
+        let info = known.unwrap_or_else(|| Arc::new(load_static(dir, &st.comm, st.ppid, pid)));
         let kernel = info.kernel_thread;
-        let io = if !kernel && read(dir, buf, "io") { pp::parse_pid_io(buf) } else { None };
+        let io = match kernel {
+            true => None,
+            false if read(dir, buf, "io") => pp::parse_pid_io(buf),
+            false => crate::privsep::io(pid).and_then(|s| pp::parse_pid_io(&s)),
+        };
         let fds = if kernel { None } else { fd_count(dir) };
         let used = if kernel || !opts.drm {
             DrmUse::default()
@@ -538,7 +560,7 @@ impl ProcessTracker {
             }
             used
         };
-        let isolation = if kernel { None } else { info.isolation.or_else(|| sandboxed(&status, dir).then_some("Sandbox")) };
+        let isolation = if kernel { None } else { info.isolation.or_else(|| sandboxed(&status, dir, pid).then_some("Sandbox")) };
         Some(ProcSample {
             pid,
             ppid: st.ppid,
@@ -563,7 +585,12 @@ impl ProcessTracker {
         })
     }
 
-    pub fn update(&mut self, samples: Vec<ProcSample>, now: Instant, ncpu: usize) -> Vec<ProcessInfo> {
+    /// Compute rates since the last pass. `net_at` is when the network counters in `samples` were written.
+    pub fn update(&mut self, samples: Vec<ProcSample>, now: Instant, net_at: Option<SystemTime>, ncpu: usize) -> Vec<ProcessInfo> {
+        // The root helper writes them once a second at times of its own, so between two passes there may be
+        // no new counters, or those of two seconds.
+        let net_secs = self.net_at.zip(net_at).and_then(|(a, b)| b.duration_since(a).ok()).map(|d| d.as_secs_f64());
+        self.net_at = net_at;
         let clk = crate::sys::clk_tck();
         let mut out = Vec::with_capacity(samples.len());
         let mut next = HashMap::with_capacity(samples.len());
@@ -571,7 +598,7 @@ impl ProcessTracker {
         for s in samples {
             let key = s.key();
             let mut extra = Extra::default();
-            let (cpu, rd, wr, ntx, nrx) = match self.prev.get(&key) {
+            let (cpu, rd, wr, net_bps) = match self.prev.get(&key) {
                 Some(p) => {
                     let dt = now.saturating_duration_since(p.at);
                     let secs = dt.as_secs_f64().max(1e-3);
@@ -594,17 +621,18 @@ impl ProcessTracker {
                     extra.ws_delta = s.mem.vm_rss as i64 - p.vm_rss as i64;
                     extra.pf_delta = s.page_faults.saturating_sub(p.page_faults);
                     // A counter that went backwards (helper restarted) counts as no traffic.
-                    let (ntx, nrx) = match (p.net, s.net) {
-                        (Some(a), Some(b)) => (Some(b.0.saturating_sub(a.0) as f64 / secs), Some(b.1.saturating_sub(a.1) as f64 / secs)),
-                        (_, Some(_)) => (Some(0.0), Some(0.0)),
-                        _ => (None, None),
+                    let net = match (p.net, s.net, net_secs) {
+                        (Some(_), Some(_), Some(0.0)) => p.net_bps,
+                        (Some(a), Some(b), Some(t)) => (b.0.saturating_sub(a.0) as f64 / t, b.1.saturating_sub(a.1) as f64 / t),
+                        _ => (0.0, 0.0),
                     };
-                    (cpu_pct(p.cpu_ticks, s.cpu_ticks, dt, clk, ncpu), rd, wr, ntx, nrx)
+                    // The same time as the ticks, but these come in steps of 10 ms.
+                    let cpu = extra.cycle.unwrap_or_else(|| cpu_pct(p.cpu_ticks, s.cpu_ticks, dt, clk, ncpu));
+                    (cpu, rd, wr, net)
                 }
                 None => {
-                    let z = s.net.map(|_| 0.0);
                     extra.cycle = s.run_ns.map(|_| 0.0);
-                    (0.0, 0.0, 0.0, z, z)
+                    (0.0, 0.0, 0.0, (0.0, 0.0))
                 }
             };
             let npu_busy_ns = s.npu.as_ref().and_then(|n| n.busy_ns);
@@ -621,6 +649,7 @@ impl ProcessTracker {
                     vm_rss: s.mem.vm_rss,
                     page_faults: s.page_faults,
                     net: s.net,
+                    net_bps,
                     at: now,
                 },
             );
@@ -643,8 +672,8 @@ impl ProcessTracker {
                 power_avg: None,
                 ws_delta: extra.ws_delta,
                 pf_delta: extra.pf_delta,
-                net_tx_bps: ntx,
-                net_rx_bps: nrx,
+                net_tx_bps: s.net.map(|_| net_bps.0),
+                net_rx_bps: s.net.map(|_| net_bps.1),
                 efficiency,
                 sample: s,
             });
@@ -702,20 +731,36 @@ mod tests {
         let mut t = ProcessTracker::default();
         let t0 = Instant::now();
         let with = |pid, start, tx, rx| ProcSample { net: Some((tx, rx)), ..fake(pid, start, 0) };
-        let out = t.update(vec![with(7, 1, 1000, 5000)], t0, 1);
-        assert_eq!(out[0].net_bps(), Some(0.0), "first sample is a baseline, not a spike");
-        let out = t.update(vec![with(7, 1, 3000, 9000)], t0 + Duration::from_secs(2), 1);
-        assert_eq!(out[0].net_tx_bps, Some(1000.0));
-        assert_eq!(out[0].net_rx_bps, Some(2000.0));
+        // Passes and counters each have times of their own.
+        let mut update = |s: ProcSample, pass: f64, written: Option<f64>| {
+            let written = written.map(|w| SystemTime::UNIX_EPOCH + Duration::from_secs_f64(w));
+            let p = t.update(vec![s], t0 + Duration::from_secs_f64(pass), written, 1).remove(0);
+            p.net_tx_bps.zip(p.net_rx_bps)
+        };
+        assert_eq!(update(with(7, 1, 1000, 5000), 0.0, Some(10.0)), Some((0.0, 0.0)), "first sample is a baseline, not a spike");
+        assert_eq!(update(with(7, 1, 3000, 9000), 1.0, Some(12.0)), Some((1000.0, 2000.0)));
+        // No new counters since: the rate stands, and the next one is over their time, not the pass's.
+        assert_eq!(update(with(7, 1, 3000, 9000), 2.0, Some(12.0)), Some((1000.0, 2000.0)));
+        assert_eq!(update(with(7, 1, 5000, 9000), 2.1, Some(14.0)), Some((1000.0, 0.0)));
         // helper restarted: counters dropped
-        let out = t.update(vec![with(7, 1, 10, 10)], t0 + Duration::from_secs(3), 1);
-        assert_eq!(out[0].net_bps(), Some(0.0));
+        assert_eq!(update(with(7, 1, 10, 10), 3.0, Some(15.0)), Some((0.0, 0.0)));
         // pid reused by another process: baseline again
-        let out = t.update(vec![with(7, 2, 999_999, 999_999)], t0 + Duration::from_secs(4), 1);
-        assert_eq!(out[0].net_bps(), Some(0.0));
+        assert_eq!(update(with(7, 2, 999_999, 999_999), 4.0, Some(16.0)), Some((0.0, 0.0)));
+        // the clock was set back
+        assert_eq!(update(with(7, 2, 1_999_999, 999_999), 5.0, Some(1.0)), Some((0.0, 0.0)));
         // helper not running
-        let out = t.update(vec![fake(7, 2, 0)], t0 + Duration::from_secs(5), 1);
-        assert_eq!(out[0].net_bps(), None);
+        assert_eq!(update(fake(7, 2, 0), 6.0, None), None);
+        assert_eq!(update(with(7, 2, 5, 5), 7.0, Some(20.0)), Some((0.0, 0.0)));
+    }
+
+    #[test]
+    fn cpu_use_is_finer_than_the_ticks() {
+        let mut t = ProcessTracker::default();
+        let t0 = Instant::now();
+        let s = |ticks, ms: u64| ProcSample { run_ns: Some(ms * 1_000_000), ..fake(7, 1, ticks) };
+        t.update(vec![s(100, 1000)], t0, None, 2);
+        let out = t.update(vec![s(101, 1002)], t0 + Duration::from_millis(100), None, 2);
+        assert!((out[0].cpu_pct - 1.0).abs() < 0.01, "2 ms of 200, not one tick of 20: {}", out[0].cpu_pct);
     }
 
     #[test]
@@ -728,11 +773,11 @@ mod tests {
     fn cpu_pct_resets_on_pid_reuse() {
         let mut t = ProcessTracker::default();
         let t0 = Instant::now();
-        t.update(vec![fake(42, 1, 1000)], t0, 1);
-        let out = t.update(vec![fake(42, 9, 5)], t0 + Duration::from_secs(1), 1);
+        t.update(vec![fake(42, 1, 1000)], t0, None, 1);
+        let out = t.update(vec![fake(42, 9, 5)], t0 + Duration::from_secs(1), None, 1);
         assert_eq!(out[0].cpu_pct, 0.0);
         // same process twice → real rate
-        let out = t.update(vec![fake(42, 9, 5 + crate::sys::clk_tck() / 2)], t0 + Duration::from_secs(2), 1);
+        let out = t.update(vec![fake(42, 9, 5 + crate::sys::clk_tck() / 2)], t0 + Duration::from_secs(2), None, 1);
         assert!((out[0].cpu_pct - 50.0).abs() < 0.5, "{}", out[0].cpu_pct);
     }
 
@@ -741,8 +786,8 @@ mod tests {
         let mut t = ProcessTracker::default();
         let t0 = Instant::now();
         let clk = crate::sys::clk_tck();
-        t.update(vec![fake(42, 1, 1000)], t0, 1);
-        let out = t.update(vec![fake(42, 1, 1500)], t0 + Duration::from_secs(5), 1);
+        t.update(vec![fake(42, 1, 1000)], t0, None, 1);
+        let out = t.update(vec![fake(42, 1, 1500)], t0 + Duration::from_secs(5), None, 1);
         assert_eq!(out[0].cpu_pct, cpu_pct(0, 500, Duration::from_secs(5), clk, 1));
         assert!(t.prev[&(42, 1)].at == t0 + Duration::from_secs(5));
     }
@@ -791,6 +836,64 @@ mod tests {
         assert!(!t.sample_all(Path::new("/proc"), SampleOpts::default()).iter().any(|s| s.pid == pid), "it has ended");
     }
 
+    /// A copy of `sleep` named `name`, running until it is killed.
+    fn sleep_named(dir: &Path, name: &std::ffi::OsStr) -> std::process::Child {
+        let exe = dir.join(name);
+        std::fs::copy(crate::util::which("sleep").unwrap(), &exe).unwrap();
+        // Another test may be between fork and exec with the copy still open for writing.
+        (0..100)
+            .find_map(|_| {
+                std::thread::sleep(Duration::from_millis(5));
+                std::process::Command::new(&exe).arg("60").spawn().ok()
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn names_with_cut_or_odd_characters_are_listed() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tempfile::tempdir().unwrap();
+        // The kernel cuts the first after 15 bytes, inside its last character; the second is not UTF-8 at all.
+        for (raw, shown) in [("aübersetzungsprögramm".as_bytes(), "aübersetzungsprögramm"), (&b"\xff\xfeodd"[..], "\u{FFFD}\u{FFFD}odd"), ("abcdefghijklmnöx".as_bytes(), "abcdefghijklmnöx")] {
+            let mut child = sleep_named(d.path(), std::ffi::OsStr::from_bytes(raw));
+            let pid = child.id() as i32;
+            let s = ProcessTracker::default().sample_all(Path::new("/proc"), SampleOpts::default()).into_iter().find(|s| s.pid == pid);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let s = s.expect("in the list");
+            assert_eq!(s.name(), shown);
+            assert_eq!(s.uid, crate::sys::uid());
+        }
+    }
+
+    #[test]
+    fn exec_gives_a_process_its_new_name() {
+        use std::io::Write;
+        // The shell becomes `sleep` once it reads a line; pid and start time stay the same.
+        let mut child = std::process::Command::new("sh").args(["-c", "read x; exec sleep 60"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let pid = child.id() as i32;
+        let mut t = ProcessTracker::default();
+        let mut name = || {
+            let s = t.sample_all(Path::new("/proc"), SampleOpts::default());
+            let out = t.update(s, Instant::now(), None, 1);
+            out.iter().find(|p| p.pid() == pid).map(|p| (p.sample.info.name.clone(), p.sample.starttime)).unwrap()
+        };
+        let wait = Instant::now();
+        while name().0.is_empty() || std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap().trim() != "sh" {
+            assert!(wait.elapsed() < Duration::from_secs(5));
+        }
+        let before = name();
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        while std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap().trim() != "sleep" {
+            assert!(wait.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let after = name();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!((before.0.as_str(), after.0.as_str(), before.1), ("sh", "sleep", after.1));
+    }
+
     #[test]
     fn a_process_that_ran_is_read_again() {
         let me = std::process::id() as i32;
@@ -808,7 +911,7 @@ mod tests {
         let mut s = fake(7, 1, 0);
         s.nice = 19;
         s.policy = crate::sys::SCHED_IDLE;
-        let out = t.update(vec![s, fake(8, 1, 0)], Instant::now(), 1);
+        let out = t.update(vec![s, fake(8, 1, 0)], Instant::now(), None, 1);
         assert!(out[0].efficiency);
         assert!(!out[1].efficiency);
     }
@@ -904,12 +1007,12 @@ mod fd_tests {
         let s = t.sample_all(root.path(), opts);
         assert_eq!(s[0].npu, Some(NpuSample { pdev: Some("0000:c5:00.1".into()), busy_ns: Some(1_000_000_000), dedicated: Some(0), shared: Some(1 << 20) }));
         assert_eq!(s[0].gpu.as_ref().unwrap().engines, vec![("gfx".to_string(), 5)]);
-        assert_eq!(t.update(s, t0, 1)[0].npu_pct, Some(0.0), "first sample is a baseline");
+        assert_eq!(t.update(s, t0, None, 1)[0].npu_pct, Some(0.0), "first sample is a baseline");
         for fd in ["5", "6"] {
             std::fs::write(d.join("fdinfo").join(fd), fdinfo(1_500_000_000)).unwrap();
         }
         let s = t.sample_all(root.path(), opts);
-        assert_eq!(t.update(s, t0 + Duration::from_secs(2), 1)[0].npu_pct, Some(25.0));
+        assert_eq!(t.update(s, t0 + Duration::from_secs(2), None, 1)[0].npu_pct, Some(25.0));
     }
 
     #[test]
@@ -919,7 +1022,7 @@ mod fd_tests {
         std::fs::write(d.join("fdinfo/5"), "drm-driver:\tintel_vpu\ndrm-client-id:\t9\ndrm-resident-memory:\t2 MiB\n").unwrap();
         let mut t = ProcessTracker::default();
         let s = t.sample_all(root.path(), SampleOpts { drm: true, ..Default::default() });
-        let p = t.update(s, Instant::now(), 1);
+        let p = t.update(s, Instant::now(), None, 1);
         assert_eq!((p[0].npu_pct, p[0].gpu_pct), (None, None));
         assert_eq!(p[0].sample.npu.as_ref().unwrap().shared, Some(2 << 20));
     }
@@ -962,10 +1065,10 @@ mod fd_tests {
         let mut t = ProcessTracker::default();
         let on = SampleOpts { drm: true, ..Default::default() };
         let s = t.sample_all(root.path(), on);
-        t.update(s, Instant::now(), 1);
+        t.update(s, Instant::now(), None, 1);
         // Window hidden: no DRM reads; the process starts using the GPU meanwhile.
         let s = t.sample_all(root.path(), SampleOpts::default());
-        t.update(s, Instant::now(), 1);
+        t.update(s, Instant::now(), None, 1);
         std::os::unix::fs::symlink("/dev/dri/renderD128", d.join("fd/5")).unwrap();
         std::fs::write(d.join("fdinfo/5"), "drm-driver:\tamdgpu\ndrm-client-id:\t42\ndrm-engine-gfx:\t1000 ns\n").unwrap();
         assert!(!needs_full_drm_scan(false, 42, t.tick));

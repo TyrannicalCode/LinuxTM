@@ -180,7 +180,7 @@ mod tests {
         let mut t = ProcessTracker::default();
         let mut s = t.sample_all(Path::new("/proc"), SampleOpts::default());
         s.retain(|s| s.pid == 1 || s.pid == std::process::id() as i32);
-        let mut p = t.update(s, Instant::now(), 1);
+        let mut p = t.update(s, Instant::now(), None, 1);
         p.sort_by_key(|p| p.pid());
         assert_eq!(p.len(), 2);
         (p[0].cycle_pct, p[1].cycle_pct) = (Some(a), Some(b));

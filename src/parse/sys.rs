@@ -132,7 +132,19 @@ pub fn parse_cache_size(s: &str) -> Option<u32> {
 
 /// Lines of /proc/swaps (excluding header): device/file paths.
 pub fn parse_swaps(s: &str) -> Vec<String> {
-    s.lines().skip(1).filter_map(|l| l.split_whitespace().next().map(str::to_string)).collect()
+    s.lines().skip(1).filter_map(|l| l.split_whitespace().next().map(unescape)).collect()
+}
+
+/// The kernel writes spaces and some other characters of a path as a backslash and three octal digits.
+fn unescape(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let mut rest = s.as_bytes();
+    while let Some((&c, after)) = rest.split_first() {
+        let code = (c == b'\\').then(|| after.get(..3)).flatten().and_then(|d| u8::from_str_radix(std::str::from_utf8(d).ok()?, 8).ok());
+        out.push(code.unwrap_or(c));
+        rest = if code.is_some() { &after[3..] } else { after };
+    }
+    crate::util::lossy(out)
 }
 
 /// /proc/mounts entries: (device, mountpoint, fstype).
@@ -141,8 +153,8 @@ pub fn parse_mounts(s: &str) -> Vec<(String, String, String)> {
         .filter_map(|l| {
             let mut it = l.split_whitespace();
             Some((
-                it.next()?.to_string(),
-                it.next()?.replace("\\040", " "),
+                unescape(it.next()?),
+                unescape(it.next()?),
                 it.next()?.to_string(),
             ))
         })
@@ -196,6 +208,7 @@ mod tests {
     fn misc() {
         assert_eq!(parse_cache_size("32K"), Some(32));
         assert_eq!(parse_cache_size("8M"), Some(8192));
+        assert_eq!(unescape("/mnt/a\\040b\\134c\\"), "/mnt/a b\\c\\");
         assert_eq!(parse_swaps("Filename Type Size Used Priority\n/swapfile file 2097148 0 -2\n"), vec!["/swapfile"]);
     }
 }
