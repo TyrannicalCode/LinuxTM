@@ -62,10 +62,11 @@ pub fn aggregate_users(snap: &Snapshot, sessions: &[Session]) -> Vec<UserRow> {
                 name: ss.first().map(|s| s.user.clone()).unwrap_or_else(|| snap.user_name(uid)),
                 full_name: gecos_name(&passwd, uid),
                 status: if active { "Active" } else { "Disconnected" },
-                cpu_pct: mine.iter().map(|p| p.cpu_pct).sum::<f32>().min(100.0),
+                // Not sum(): that makes -0 of nothing.
+                cpu_pct: mine.iter().fold(0.0, |a, p| a + p.cpu_pct).min(100.0),
                 mem_bytes: mine.iter().map(|p| p.private_bytes).sum(),
                 disk_pct: crate::collect::diskuse::busiest(mine.iter().map(|p| &p.disk_use)),
-                disk_bps: mine.iter().map(|p| p.disk_bps()).sum(),
+                disk_bps: mine.iter().fold(0.0, |a, p| a + p.disk_bps()),
                 net_bps: mine.iter().filter_map(|p| p.net_bps()).reduce(|a, b| a + b),
                 gpu_pct: (!gpus.is_empty()).then(|| gpus.iter().sum::<f32>().min(100.0)),
                 npu_pct: crate::ui::npu_sum(mine.iter().copied()),
@@ -142,6 +143,13 @@ mod tests {
             private_bytes: 100,
             efficiency: false,
         }
+    }
+
+    #[test]
+    fn a_user_without_processes_uses_nothing() {
+        let rows = aggregate_users(&Snapshot::default(), &parse_sessions("3 7 bob - pts/0 active no -\n"));
+        let bob = rows.iter().find(|u| u.uid == 7).unwrap();
+        assert_eq!((format!("{:.1}%", bob.cpu_pct), format!("{:.1}", bob.disk_bps)), ("0.0%".into(), "0.0".into()));
     }
 
     #[test]

@@ -87,9 +87,13 @@ pub fn heat(frac: f32, dark: bool) -> Color32 {
 /// The icon for an app or process: its theme icon when known, else a letter badge.
 pub fn app_icon(ui: &mut egui::Ui, icon: Option<&Path>, name: &str, size: f32) {
     if let Some(p) = icon {
-        let uri = format!("file://{}", p.display());
-        ui.add(egui::Image::new(uri).fit_to_exact_size(egui::vec2(size, size)));
-        return;
+        let size = egui::vec2(size, size);
+        let image = egui::Image::new(format!("file://{}", p.display())).fit_to_exact_size(size);
+        // Not every icon file can be drawn; some are in formats of old.
+        if image.load_for_size(ui.ctx(), size).is_ok() {
+            ui.add(image);
+            return;
+        }
     }
     initial_badge(ui, name, size);
 }
@@ -108,6 +112,28 @@ pub fn initial_badge(ui: &mut egui::Ui, name: &str, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Python's icon on Debian is an XPM file, which can't be drawn.
+    #[test]
+    fn an_icon_that_cannot_be_read_becomes_a_letter() {
+        let file = std::env::temp_dir().join(format!("linuxtm-icon-{}.xpm", std::process::id()));
+        std::fs::write(&file, "/* XPM */").unwrap();
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let mut texts = vec![];
+        for _ in 0..50 {
+            let out = ctx.run_ui(Default::default(), |ui| app_icon(ui, Some(&file), "python3", 16.0));
+            texts = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect();
+            out.drop_without_applying_deltas();
+            if !texts.is_empty() {
+                break;
+            }
+            // The file is read by another thread.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(texts, ["P"]);
+    }
+
     #[test]
     fn heat_ramp() {
         let lo = heat(0.0, false);
