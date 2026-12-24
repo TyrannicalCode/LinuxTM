@@ -684,7 +684,7 @@ fn cell(ui: &mut egui::Ui, c: &ColumnDef, r: &Row, snap: &Snapshot, usage: &supe
                 ui.add_space(18.0);
             }
             if r.kind == RowKind::Window {
-                ui.label(RichText::new("🗔").color(theme::ACCENT));
+                ui.label(RichText::new("🗖").color(theme::ACCENT));
             } else {
                 theme::app_icon(ui, r.pid.and_then(|p| snap.icons.get(&p)).map(|x| x.as_path()), &r.name, 16.0);
             }

@@ -286,6 +286,7 @@ impl LinuxTmApp {
             if pid.is_some() {
                 self.selected = pid;
                 self.details.scroll_to_selected = true;
+                self.search.clear();
             }
         }
         if let Some((unit, user)) = out.select_service {

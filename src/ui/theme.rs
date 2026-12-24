@@ -134,6 +134,20 @@ mod tests {
         assert_eq!(texts, ["P"]);
     }
 
+    /// A sign that the fonts don't have comes out as an empty box.
+    #[test]
+    fn every_sign_on_the_pages_can_be_drawn() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |_| {}).drop_without_applying_deltas();
+        let mut missing = std::collections::BTreeSet::new();
+        for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui")).unwrap() {
+            let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+            let signs = text.lines().filter(|l| !l.trim_start().starts_with("//")).flat_map(str::chars).filter(|c| !c.is_ascii());
+            missing.extend(signs.filter(|c| !ctx.fonts_mut(|f| f.has_glyph(&egui::FontId::default(), *c))));
+        }
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
     #[test]
     fn heat_ramp() {
         let lo = heat(0.0, false);

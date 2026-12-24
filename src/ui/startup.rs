@@ -103,7 +103,12 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, q: &str, out: &mut PageOut) {
         };
         sort.apply(o)
     });
-    let moved = super::arrow_target(ui.ctx(), idx.iter().position(|&i| Some(items[i].key()) == st.selected.as_deref()), idx.len());
+    let cur = idx.iter().position(|&i| Some(items[i].key()) == st.selected.as_deref());
+    // Enable and Disable must not act on an entry that the search hides.
+    if cur.is_none() {
+        st.selected = None;
+    }
+    let moved = super::arrow_target(ui.ctx(), cur, idx.len());
     if let Some(i) = moved {
         st.selected = Some(items[idx[i]].key().to_string());
     }
@@ -180,4 +185,36 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, q: &str, out: &mut PageOut) {
         });
     });
     st.cols = ids;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::startup::{Impact, StartupSource};
+
+    /// Enable and Disable act on the highlighted entry, and on nothing when none is.
+    #[test]
+    fn an_entry_out_of_sight_is_not_selected() {
+        let item = |name: &str| StartupItem {
+            name: name.into(),
+            publisher: None,
+            enabled: true,
+            impact: Impact::NotMeasured,
+            source: StartupSource::UserUnit(name.into()),
+            command: String::new(),
+            comment: None,
+            file: None,
+            icon: None,
+            measured: None,
+            running: false,
+            disabled_at: None,
+        };
+        let mut st = State::default();
+        st.loader.value = Some((vec![item("alpha"), item("beta")], None));
+        st.loader.last = Some(std::time::Instant::now());
+        table::click_on_text("beta", egui::PointerButton::Primary, |ui| show(ui, &mut st, "", &mut PageOut::default()));
+        assert_eq!(st.selected.as_deref(), Some("beta"), "by a click on its name");
+        egui::Context::default().run_ui(Default::default(), |ui| show(ui, &mut st, "alpha", &mut PageOut::default())).drop_without_applying_deltas();
+        assert_eq!(st.selected, None, "hidden by the search");
+    }
 }

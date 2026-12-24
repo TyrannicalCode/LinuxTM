@@ -68,13 +68,13 @@ fn open_window(unit: Option<&str>, user: bool, out: &mut PageOut) {
 }
 
 pub fn toolbar(ui: &mut egui::Ui, st: &mut State, out: &mut PageOut) {
-    if ui.selectable_label(!st.user, "System services").clicked() && st.user {
-        st.user = false;
-        st.force_reload = true;
-    }
-    if ui.selectable_label(st.user, "My services").clicked() && !st.user {
-        st.user = true;
-        st.force_reload = true;
+    for (user, label) in [(false, "System services"), (true, "My services")] {
+        if ui.selectable_label(st.user == user, label).clicked() && st.user != user {
+            st.user = user;
+            st.force_reload = true;
+            // The buttons must not act on a service of the other list.
+            st.selected = None;
+        }
     }
     ui.separator();
     let sel = st.selected.clone();
@@ -196,6 +196,10 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, q: &str, out: &m
     let running = rows.iter().filter(|s| s.status == ServiceStatus::Running).count();
     ui.label(RichText::new(format!("{} services, {} running", rows.len(), running)).small().color(super::muted(ui)));
     let cur = rows.iter().position(|s| Some(&s.unit) == st.selected.as_ref());
+    // Nor on one that the search hides. The Services window names the one it shows beside the list.
+    if cur.is_none() && !in_window {
+        st.selected = None;
+    }
     let moved = super::arrow_target(ui.ctx(), cur, rows.len());
     if let Some(i) = moved {
         st.selected = Some(rows[i].unit.clone());
@@ -249,4 +253,30 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, q: &str, out: &m
         });
     });
     st.cols = ids;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Start, Stop and Restart act on the highlighted service, and on nothing when none is.
+    #[test]
+    fn a_service_out_of_sight_is_not_selected() {
+        let service = |unit: &str| Service { unit: unit.into(), description: String::new(), status: ServiceStatus::Running, startup: "enabled".into(), pid: None };
+        let mut st = State::default();
+        st.loader.value = Some(Some(vec![service("cron.service"), service("ssh.service")]));
+        st.loader.last = Some(std::time::Instant::now());
+        let list = |st: &mut State, q: &str| table::click_on_text("ssh", egui::PointerButton::Primary, |ui| show(ui, st, &Snapshot::default(), q, &mut PageOut::default()));
+        list(&mut st, "");
+        assert_eq!(st.selected.as_deref(), Some("ssh.service"), "by a click on its name");
+        st.selected = Some("cron.service".into());
+        egui::Context::default().run_ui(Default::default(), |ui| show(ui, &mut st, &Snapshot::default(), "ssh", &mut PageOut::default())).drop_without_applying_deltas();
+        assert_eq!(st.selected, None, "hidden by the search");
+
+        st.selected = Some("cron.service".into());
+        table::click_on_text("My services", egui::PointerButton::Primary, |ui| {
+            ui.horizontal(|ui| toolbar(ui, &mut st, &mut PageOut::default()));
+        });
+        assert_eq!((st.user, st.selected), (true, None), "the other list");
+    }
 }

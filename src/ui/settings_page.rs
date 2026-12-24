@@ -104,7 +104,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, s: &mut Settings, snap: &crate::c
                     ("Hold Ctrl", "Pause the display so the list stops moving"),
                     ("Delete / Alt+E", "End the selected task"),
                     ("Ctrl+Tab", "Next page (Ctrl+Shift+Tab: previous)"),
-                    ("↑ / ↓", "Move the selection"),
+                    ("Up / Down", "Move the selection"),
                     ("Enter", "Switch to (Processes) / Properties (Details)"),
                     ("F5", "Refresh now"),
                     ("Esc", "Clear search / leave graph summary view"),

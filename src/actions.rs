@@ -791,6 +791,11 @@ mod tests {
         assert_eq!(perform(&Action::EndTask { pid, starttime: start }), Err(ActionError::NoSuchProcess));
     }
 
+    /// The nice value that programs started by the tests have: not 0 in every shell.
+    fn own_nice() -> i32 {
+        stat_in("/proc/self").unwrap().nice
+    }
+
     fn first_cpu() -> usize {
         let status = std::fs::read_to_string("/proc/self/status").unwrap();
         let list = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap();
@@ -827,7 +832,7 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(lives);
-        assert_eq!((s.state, s.nice, s.policy), ('S', 0, sys::SCHED_OTHER));
+        assert_eq!((s.state, s.nice, s.policy), ('S', own_nice(), sys::SCHED_OTHER));
     }
 
     #[test]
@@ -933,11 +938,11 @@ mod tests {
         // The test's own harness adds a thread, so there are five.
         let expect = |policy, nice, cpus: &str| {
             let mut v = vec![(policy, nice, cpus.to_string()); 4];
-            v.push((sys::SCHED_BATCH, 0, cpus.to_string()));
+            v.push((sys::SCHED_BATCH, own_nice(), cpus.to_string()));
             v
         };
         let one = cpu.to_string();
-        assert_eq!(seen[0], expect(sys::SCHED_OTHER, 0, &all));
+        assert_eq!(seen[0], expect(sys::SCHED_OTHER, own_nice(), &all));
         assert_eq!(seen[1], expect(sys::SCHED_OTHER, 19, &all));
         assert_eq!(seen[2], expect(sys::SCHED_OTHER, 19, &one));
         assert_eq!(seen[3], expect(sys::SCHED_IDLE, 19, &one));

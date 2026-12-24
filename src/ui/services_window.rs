@@ -199,11 +199,7 @@ impl eframe::App for ServicesWindow {
         let frame = |x| egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(x, 6));
         egui::Panel::top("toolbar").frame(frame(12)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                let user = self.list.user;
                 services::toolbar(ui, &mut self.list, &mut out);
-                if self.list.user != user {
-                    self.list.selected = None;
-                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍  Type a service name to search").desired_width(260.0));
                 });
