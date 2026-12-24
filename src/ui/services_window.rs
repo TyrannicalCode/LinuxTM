@@ -119,15 +119,12 @@ impl ServicesWindow {
             return;
         };
         let force = self.asked.as_ref() != Some(&id);
-        let (ask, before) = (id.clone(), self.info.last);
+        let ask = id.clone();
         self.info.ensure(ui.ctx(), Duration::from_secs(3), force, move || {
             let info = load_info(&ask.0, ask.1);
             (ask, info)
         });
-        // A load that is still running is not interrupted; then this is asked again.
-        if self.info.last != before {
-            self.asked = Some(id.clone());
-        }
+        self.asked = Some(id.clone());
         ui.add_space(8.0);
         ui.label(RichText::new(id.0.trim_end_matches(".service")).size(17.0).strong());
         ui.horizontal(|ui| {

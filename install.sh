@@ -5,9 +5,9 @@
 #   ./install.sh --no-root  user install only, nothing needs root
 #
 # Extra permissions (default):
-#   * /usr/local/bin/linuxtm gets the file capabilities cap_sys_ptrace,cap_sys_nice in the
-#     *permitted* set only. LinuxTM switches them on just for its background threads, to read
-#     other users' disk usage and to set High/Realtime priority without a password prompt.
+#   * /usr/local/bin/linuxtm gets the file capabilities cap_dac_read_search,cap_sys_ptrace,cap_sys_nice. Only
+#     a tiny helper process keeps them, to read other users' disk usage and to set High/Realtime
+#     priority for your own programs without a password prompt. The window has no extra rights.
 #   * linuxtm-netd, a small root service, reads the processor's energy meter, and counts network bytes
 #     and disk time per process with eBPF. It writes them to /run/linuxtm for the
 #     Network and Power columns and disk percentages.
@@ -71,7 +71,7 @@ echo "Installing system parts (you may be asked for your password)..."
 
 # The app: root-owned so nobody can swap the capable binary, caps permitted only.
 $SUDO install -o root -g root -m 0755 $OUT/linuxtm /usr/local/bin/linuxtm
-$SUDO setcap cap_sys_ptrace,cap_sys_nice+p /usr/local/bin/linuxtm
+$SUDO setcap cap_dac_read_search,cap_sys_ptrace,cap_sys_nice+p /usr/local/bin/linuxtm
 # A copy in ~/.local/bin would shadow the capable one on PATH.
 rm -f "$BIN/linuxtm"
 

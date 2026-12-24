@@ -114,6 +114,13 @@ pub struct DiskTracker {
     static_age: u32,
 }
 
+/// The device of the file system that a file is on.
+fn device_of<'a>(file: &str, mounts: &'a [(String, String, String)]) -> Option<&'a str> {
+    let holds = |m: &&(String, String, String)| Path::new(file).starts_with(&m.1);
+    // Of two mounts at the same place, the later one covers the other.
+    mounts.iter().filter(holds).max_by_key(|m| Path::new(&m.1).components().count()).map(|m| m.0.as_str())
+}
+
 impl DiskTracker {
     fn refresh_static(&mut self) {
         let mounts = ps::parse_mounts(&std::fs::read_to_string("/proc/mounts").unwrap_or_default());
@@ -146,8 +153,7 @@ impl DiskTracker {
             }
             let page_file = swaps.iter().any(|s| {
                 dev_block_name(s).map(|b| mem.contains(&b)).unwrap_or(false)
-                    || mounts.iter().any(|(d, mp, _)| s.starts_with(mp.as_str()) && mp != "/" && dev_block_name(d).map(|b| mem.contains(&b)).unwrap_or(false))
-                    || (s.starts_with('/') && !s.starts_with("/dev/") && mps.iter().any(|m| m == "/"))
+                    || device_of(s, &mounts).and_then(dev_block_name).is_some_and(|b| mem.contains(&b))
             });
             let kind = if rd(sys.join("removable")) == "1" {
                 DiskKind::Removable
@@ -213,5 +219,20 @@ mod tests {
     fn active() {
         assert_eq!(super::active_pct(500.0, 1.0), 50.0);
         assert_eq!(super::active_pct(5000.0, 1.0), 100.0);
+    }
+}
+
+#[cfg(test)]
+mod mount_tests {
+    use super::*;
+
+    #[test]
+    fn a_swap_file_is_on_the_innermost_mount() {
+        let m = |d: &str, p: &str| (d.to_string(), p.to_string(), "ext4".to_string());
+        let mounts = [m("/dev/sda1", "/"), m("/dev/sdb1", "/home"), m("/dev/sdc1", "/home/me")];
+        assert_eq!(device_of("/swapfile", &mounts), Some("/dev/sda1"));
+        assert_eq!(device_of("/home2/swapfile", &mounts), Some("/dev/sda1"), "not on /home");
+        assert_eq!(device_of("/home/me/swapfile", &mounts), Some("/dev/sdc1"));
+        assert_eq!(device_of("/dev/sdd1", &[]), None);
     }
 }

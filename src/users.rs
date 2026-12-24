@@ -1,7 +1,7 @@
 //! Logged-in users and per-user resource totals.
 
 use crate::collect::Snapshot;
-use crate::parse::systemd::{parse_sessions, Session};
+use crate::parse::systemd::{parse_session_details, parse_sessions, Session, SESSION_PROPERTIES};
 
 #[derive(Clone, Debug)]
 pub struct UserRow {
@@ -22,21 +22,14 @@ pub struct UserRow {
 }
 
 pub fn load_sessions() -> Vec<Session> {
-    let mut v = crate::util::run_capture("loginctl", &["list-sessions", "--no-legend", "--no-pager"])
-        .map(|s| parse_sessions(&s))
-        .unwrap_or_default();
-    if !v.is_empty() {
-        let mut args: Vec<&str> = vec!["show-session", "--no-pager"];
-        args.extend(v.iter().map(|s| s.id.as_str()));
-        args.extend(["-p", "Id", "-p", "RemoteHost"]);
-        if let Some(out) = crate::util::run_capture("loginctl", &args) {
-            let hosts = crate::parse::systemd::parse_remote_hosts(&out);
-            for s in &mut v {
-                s.remote_host = hosts.get(&s.id).cloned();
-            }
-        }
+    let listed = crate::util::run_capture("loginctl", &["list-sessions", "--no-legend", "--no-pager"]).map(|s| parse_sessions(&s)).unwrap_or_default();
+    if listed.is_empty() {
+        return listed;
     }
-    v
+    let mut args = vec!["show-session", "--no-pager", "-p", SESSION_PROPERTIES];
+    args.extend(listed.iter().map(|s| s.id.as_str()));
+    let details = crate::util::run_capture("loginctl", &args).map(|s| parse_session_details(&s)).unwrap_or_default();
+    if details.is_empty() { listed } else { details }
 }
 
 /// Full name (first GECOS field) for `uid` from passwd-format text.

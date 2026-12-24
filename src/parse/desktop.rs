@@ -59,7 +59,30 @@ pub fn parse_desktop(id: &str, path: PathBuf, s: &str) -> Option<DesktopEntry> {
     Some(e)
 }
 
-/// The program name an Exec line launches: skips `env`, `VAR=val`, and resolves `flatpak run <app>`.
+fn base(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The script that a command line like `python3 -u /usr/bin/foo` runs. The interpreter's own name says nothing.
+pub fn script(argv: &[String]) -> Option<&str> {
+    let (program, args) = argv.split_first()?;
+    let program = base(program);
+    if !program.starts_with("python") && !matches!(program, "perl" | "ruby" | "node" | "gjs") {
+        return None;
+    }
+    // With -c or -e the next argument is code.
+    let arg = args.iter().find(|a| !a.starts_with('-') || matches!(a.as_str(), "-c" | "-e"))?;
+    (!arg.starts_with('-')).then(|| base(arg))
+}
+
+/// The program that a shell's `-c` command is for: the last one, as in `sleep 5 && exec foo`.
+fn shell_program(command: &str) -> Option<String> {
+    let last = command.split("&&").flat_map(|p| p.split(';')).map(str::trim).filter(|p| !p.is_empty()).last()?;
+    exec_program(last.strip_prefix("exec ").unwrap_or(last))
+}
+
+/// The program name an Exec line launches: skips `env`, `VAR=val`, shells and interpreters, and resolves
+/// `flatpak run <app>`.
 pub fn exec_program(exec: &str) -> Option<String> {
     let owned = tokenize(exec);
     let toks: Vec<&str> = owned.iter().map(String::as_str).collect();
@@ -81,9 +104,12 @@ pub fn exec_program(exec: &str) -> Option<String> {
         }
         if base == "sh" || base == "bash" {
             i += 1;
+            if let Some(c) = toks[i..].iter().position(|t| t.starts_with('-') && t.ends_with('c')).filter(|c| toks[i..i + c].iter().all(|t| t.starts_with('-'))) {
+                return shell_program(toks.get(i + c + 1)?);
+            }
             continue;
         }
-        return Some(base.to_string());
+        return Some(script(&owned[i..]).unwrap_or(base).to_string());
     }
     None
 }
@@ -183,6 +209,12 @@ mod tests {
         assert_eq!(exec_program("flatpak run org.gimp.GIMP").as_deref(), Some("org.gimp.GIMP"));
         assert_eq!(exec_program("/usr/bin/flatpak run --branch=stable --command=gimp org.gimp.GIMP %U").as_deref(), Some("org.gimp.GIMP"));
         assert_eq!(exec_program("\"/opt/My App/app\"").as_deref(), Some("app"));
+        // Not the interpreter, or every Python program would count as this one.
+        assert_eq!(exec_program("/usr/bin/python3 -u /usr/share/foo/foo.py --tray").as_deref(), Some("foo.py"));
+        assert_eq!(exec_program("python3 -c \"import x\"").as_deref(), Some("python3"));
+        assert_eq!(exec_program("sh -c \"sleep 5 && exec /usr/bin/nm-applet --indicator\"").as_deref(), Some("nm-applet"));
+        assert_eq!(exec_program("bash -lc foo").as_deref(), Some("foo"));
+        assert_eq!(exec_program("sh /opt/x/run.sh").as_deref(), Some("run.sh"));
     }
 
     #[test]

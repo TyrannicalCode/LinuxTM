@@ -2,8 +2,8 @@
 //!
 //! Linux has no single wait-chain API, so this puts together the waits the kernel does show:
 //! mutexes and thread joins (futex arguments), file locks (/proc/locks), pipes, and waiting for a
-//! child process. Reading another process's futex needs the same rights as a debugger, so
-//! [`analyze`] should run on a background thread that called `raise_thread_caps`.
+//! child process. Reading another process's futex needs the same rights as a debugger, which
+//! `privsep` has.
 
 use crate::parse::proc::parse_pid_stat;
 use std::collections::{HashMap, HashSet};
@@ -136,23 +136,80 @@ const FUTEX_WAIT_BITSET: u64 = 9;
 const FUTEX_LOCK_PI: [u64; 2] = [6, 13];
 const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
 
-/// The thread that a futex wait is for, and why: a held glibc mutex, or a thread being joined.
+/// What a futex wait is for: a held glibc mutex, or a thread being joined.
 /// `words` are the first three 32-bit words at the futex address.
-fn futex_owner(op: u64, val: u64, words: [u32; 3], is_thread: &dyn Fn(i32) -> bool) -> Option<(i32, &'static str)> {
+fn futex_owner(op: u64, val: u64, words: [u32; 3], is_thread: &dyn Fn(i32) -> bool) -> Option<Call> {
     let cmd = op & 0x7f;
     if FUTEX_LOCK_PI.contains(&cmd) {
         let t = (words[0] & FUTEX_TID_MASK) as i32;
-        return is_thread(t).then_some((t, "waiting for a mutex it holds"));
+        return is_thread(t).then_some(Call::Mutex(t));
     }
     if cmd != FUTEX_WAIT && cmd != FUTEX_WAIT_BITSET {
         return None;
     }
     // pthread_join waits (never "private") for the thread's own id to be cleared.
     if op & FUTEX_PRIVATE == 0 && words[0] as u64 == val & 0xffff_ffff && is_thread(words[0] as i32) {
-        return Some((words[0] as i32, "waiting for this thread to finish"));
+        return Some(Call::Join(words[0] as i32));
     }
     // pthread_mutex_t: lock word (2 = locked with waiters), recursion count, owner thread id.
-    (words[0] == 2 && val == 2 && is_thread(words[2] as i32)).then_some((words[2] as i32, "waiting for a mutex it holds"))
+    (words[0] == 2 && val == 2 && is_thread(words[2] as i32)).then_some(Call::Mutex(words[2] as i32))
+}
+
+/// The system call a thread waits in, as far as it tells whom the thread waits for. Nothing else of what the
+/// kernel shows (registers, memory) leaves the helper process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Call {
+    /// Waiting for a child process: this one, or any when it is not above 0.
+    Child(i32),
+    Read(i32),
+    Write(i32),
+    /// A mutex that this thread holds.
+    Mutex(i32),
+    /// The end of this thread.
+    Join(i32),
+    Other,
+}
+
+impl Call {
+    pub fn read(pid: i32, tid: i32) -> std::io::Result<Call> {
+        let Some((nr, a)) = parse_syscall(&std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/syscall"))?) else { return Ok(Call::Other) };
+        let same_process = |tid: i32| tid > 0 && Path::new(&format!("/proc/{pid}/task/{tid}")).exists();
+        Ok(match nr {
+            libc::SYS_wait4 => Call::Child(a[0] as i32),
+            libc::SYS_waitid if a[0] == libc::P_PID as u64 => Call::Child(a[1] as i32),
+            libc::SYS_waitid => Call::Child(-1),
+            libc::SYS_read => Call::Read(a[0] as i32),
+            libc::SYS_write => Call::Write(a[0] as i32),
+            libc::SYS_futex => read_words(pid, a[0]).and_then(|w| futex_owner(a[1], a[2], w, &same_process)).unwrap_or(Call::Other),
+            _ => Call::Other,
+        })
+    }
+
+    pub fn to_bytes(self) -> Vec<u8> {
+        let (kind, n) = match self {
+            Call::Child(n) => (0, n),
+            Call::Read(n) => (1, n),
+            Call::Write(n) => (2, n),
+            Call::Mutex(n) => (3, n),
+            Call::Join(n) => (4, n),
+            Call::Other => (5, 0),
+        };
+        [&[kind][..], &n.to_ne_bytes()].concat()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Call> {
+        let (kind, n) = b.split_first()?;
+        let n = i32::from_ne_bytes(n.try_into().ok()?);
+        Some(match kind {
+            0 => Call::Child(n),
+            1 => Call::Read(n),
+            2 => Call::Write(n),
+            3 => Call::Mutex(n),
+            4 => Call::Join(n),
+            5 => Call::Other,
+            _ => return None,
+        })
+    }
 }
 
 struct Thread {
@@ -160,12 +217,12 @@ struct Thread {
     name: String,
     state: char,
     wchan: String,
-    syscall: Option<(libc::c_long, [u64; 6])>,
-    readable: bool,
+    /// None when it may not be read.
+    call: Option<Call>,
 }
 
 fn read(p: String) -> Option<String> {
-    std::fs::read_to_string(p).ok()
+    crate::util::read_lossy(p)
 }
 
 fn threads(pid: i32) -> Vec<Thread> {
@@ -177,14 +234,12 @@ fn threads(pid: i32) -> Vec<Thread> {
         .filter_map(|tid| {
             let base = format!("/proc/{pid}/task/{tid}");
             let st = parse_pid_stat(&read(format!("{base}/stat"))?)?;
-            let sys = read(format!("{base}/syscall"));
             Some(Thread {
                 tid,
                 name: st.comm,
                 state: st.state,
-                wchan: read(format!("{base}/wchan")).filter(|w| w != "0").unwrap_or_default(),
-                readable: sys.is_some(),
-                syscall: sys.and_then(|s| parse_syscall(&s)),
+                wchan: crate::privsep::wchan(pid, tid),
+                call: crate::privsep::call(pid, tid).ok(),
             })
         })
         .collect()
@@ -256,36 +311,30 @@ impl Scan {
 
     fn thread_waits(&mut self, pid: i32, t: &Thread, out: &mut Vec<Wait>) {
         let mut push = |on: Target, why: &str| out.push(Wait { tid: t.tid, on, why: why.to_string() });
-        let nr = t.syscall.map(|s| s.0);
-        let is = |n: libc::c_long| nr == Some(n);
-        if is(libc::SYS_wait4) || is(libc::SYS_waitid) || (nr.is_none() && t.wchan == "do_wait") {
-            // wait4(pid, ..) and waitid(P_PID, pid, ..) name one child; other forms wait for any.
-            let only = t.syscall.and_then(|(n, a)| {
-                let id = if n == libc::SYS_wait4 { a[0] as i32 } else if a[0] == libc::P_PID as u64 { a[1] as i32 } else { -1 };
-                (id > 0).then_some(id)
-            });
-            for &c in self.children.get(&pid).into_iter().flatten().filter(|c| only.is_none_or(|o| o == **c)) {
-                push(Target { pid: c, tid: None }, "waiting for this child process to end");
+        let call = match t.call {
+            None if t.wchan == "do_wait" => Call::Child(-1),
+            c => c.unwrap_or(Call::Other),
+        };
+        match call {
+            Call::Child(only) => {
+                for &c in self.children.get(&pid).into_iter().flatten().filter(|c| only <= 0 || only == **c) {
+                    push(Target { pid: c, tid: None }, "waiting for this child process to end");
+                }
             }
-            return;
-        }
-        let Some((_, a)) = t.syscall else { return };
-        if is(libc::SYS_futex) {
-            let same_process = |tid: i32| tid > 0 && Path::new(&format!("/proc/{pid}/task/{tid}")).exists();
-            if let Some((tid, why)) = read_words(pid, a[0]).and_then(|w| futex_owner(a[1], a[2], w, &same_process)) {
-                push(Target { pid, tid: Some(tid) }, why);
+            Call::Mutex(tid) => push(Target { pid, tid: Some(tid) }, "waiting for a mutex it holds"),
+            Call::Join(tid) => push(Target { pid, tid: Some(tid) }, "waiting for this thread to finish"),
+            Call::Read(fd) | Call::Write(fd) => {
+                let Some(ino) = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok().and_then(|l| pipe_inode(&l)) else { return };
+                let Some(ends) = self.pipes.get_or_insert_with(scan_pipes).get(&ino) else { return };
+                let (others, why) = match call {
+                    Call::Read(_) => (&ends.writers, "waiting for it to write to a pipe"),
+                    _ => (&ends.readers, "waiting for it to read from a full pipe"),
+                };
+                for &p in others.iter().filter(|p| **p != pid) {
+                    push(Target { pid: p, tid: None }, why);
+                }
             }
-        } else if is(libc::SYS_read) || is(libc::SYS_write) {
-            let Some(ino) = std::fs::read_link(format!("/proc/{pid}/fd/{}", a[0])).ok().and_then(|l| pipe_inode(&l)) else { return };
-            let Some(ends) = self.pipes.get_or_insert_with(scan_pipes).get(&ino) else { return };
-            let (others, why) = if is(libc::SYS_read) {
-                (&ends.writers, "waiting for it to write to a pipe")
-            } else {
-                (&ends.readers, "waiting for it to read from a full pipe")
-            };
-            for &p in others.iter().filter(|p| **p != pid) {
-                push(Target { pid: p, tid: None }, why);
-            }
+            Call::Other => {}
         }
     }
 }
@@ -313,7 +362,7 @@ pub fn analyze(pid: i32) -> Report {
     fill_names(&mut root);
     Report {
         root,
-        limited: !ths.is_empty() && ths.iter().all(|t| !t.readable),
+        limited: !ths.is_empty() && ths.iter().all(|t| t.call.is_none()),
         threads: ths
             .iter()
             .map(|t| {
@@ -399,11 +448,15 @@ mod tests {
     #[test]
     fn futex_words() {
         let th = |t: i32| t == 77;
-        assert_eq!(futex_owner(128, 2, [2, 1, 77], &th).unwrap().0, 77);
+        assert_eq!(futex_owner(128, 2, [2, 1, 77], &th), Some(Call::Mutex(77)));
         assert!(futex_owner(128, 2, [2, 1, 78], &th).is_none(), "owner is not a thread");
         assert!(futex_owner(128 | 9, 0, [0, 0, 77], &th).is_none(), "condition variable");
-        assert_eq!(futex_owner(6 | 128, 0, [0x8000_0000 | 77, 0, 0], &th).unwrap().0, 77);
-        assert_eq!(futex_owner(9 | 256, 77, [77, 0, 0], &th).unwrap().1, "waiting for this thread to finish");
+        assert_eq!(futex_owner(6 | 128, 0, [0x8000_0000 | 77, 0, 0], &th), Some(Call::Mutex(77)));
+        assert_eq!(futex_owner(9 | 256, 77, [77, 0, 0], &th), Some(Call::Join(77)));
+        for c in [Call::Child(-1), Call::Read(3), Call::Write(4), Call::Mutex(5), Call::Join(6), Call::Other] {
+            assert_eq!(Call::from_bytes(&c.to_bytes()), Some(c));
+        }
+        assert_eq!((Call::from_bytes(&[]), Call::from_bytes(&[9, 0, 0, 0, 0])), (None, None));
     }
 
     #[test]

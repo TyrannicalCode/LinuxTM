@@ -131,7 +131,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, s: &mut Settings, snap: &crate::c
 }
 
 fn extra_permissions(ui: &mut egui::Ui, snap: &crate::collect::Snapshot) {
-    let caps = crate::sys::permitted_caps();
+    let caps = crate::privsep::caps();
     let ok = |ui: &mut egui::Ui, on: bool, what: &str, off_hint: &str| {
         ui.horizontal(|ui| {
             if on {
@@ -146,8 +146,8 @@ fn extra_permissions(ui: &mut egui::Ui, snap: &crate::collect::Snapshot) {
     };
     let root = crate::sys::uid() == 0;
     let hint = if root { "" } else { "(run ./install.sh to grant)" };
-    ok(ui, caps.ptrace, "Disk usage and details of other users' processes", hint);
-    ok(ui, caps.nice, "High and Realtime priority without a password prompt", hint);
+    ok(ui, caps.read && caps.ptrace, "Disk usage and details of other users' processes", hint);
+    ok(ui, caps.nice, "High and Realtime priority for your own programs without a password prompt", hint);
     let (net_on, net_hint) = match snap.net_helper {
         crate::collect::NetHelper::Running => (true, ""),
         crate::collect::NetHelper::Stale => (false, "(helper stopped: systemctl status linuxtm-netd)"),
@@ -157,7 +157,7 @@ fn extra_permissions(ui: &mut egui::Ui, snap: &crate::collect::Snapshot) {
     ok(ui, snap.disk_times, "Disk time per process, for disk percents", if snap.disk_times { "" } else { "(run ./install.sh to install or update the helper)" });
     ok(ui, snap.cpu_watts.is_some(), "Processor power, for the Power usage columns", if snap.cpu_watts.is_some() { "" } else if net_on { "(not reported by this processor, or the helper is too old)" } else { "(run ./install.sh to install the helper)" });
     ui.label(
-        RichText::new("LinuxTM never runs as root. The installer gives the app two narrow abilities that are switched on only for its background threads, and a small separate service counts network bytes and disk time per process and reads the processor's energy meter.")
+        RichText::new("LinuxTM never runs as root. The installer gives the app three narrow abilities, which only a tiny helper process keeps, and a small separate service counts network bytes and disk time per process and reads the processor's energy meter.")
             .small()
             .color(super::muted(ui)),
     );

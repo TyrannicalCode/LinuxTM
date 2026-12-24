@@ -23,11 +23,12 @@ use memory::MemState;
 use net::{NetState, NetTracker};
 use process::{ProcessInfo, ProcessTracker};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
@@ -82,28 +83,24 @@ pub const POWER_PATH: &str = "/run/linuxtm/power";
 const POWERCAP: &str = "/sys/class/powercap";
 pub const HWINFO_PATH: &str = "/run/linuxtm/hwinfo";
 
-/// Read the helper's counters if the file is fresh (updated in the last 5 seconds).
-pub fn read_netstats(path: &Path) -> (NetHelper, HashMap<i32, (u64, u64)>) {
-    let Ok(meta) = std::fs::metadata(path) else { return (NetHelper::Missing, HashMap::new()) };
-    let age = meta.modified().ok().and_then(|m| m.elapsed().ok()).unwrap_or(Duration::ZERO);
-    if age > Duration::from_secs(5) {
-        return (NetHelper::Stale, HashMap::new());
+/// Fill in each process's network counters, if the helper runs (it writes them every second). Also tells
+/// when they were written.
+pub fn add_net(path: &Path, samples: &mut [process::ProcSample]) -> (NetHelper, Option<SystemTime>) {
+    // The opened file stays the same one while the helper puts a new one in its place.
+    let Ok(mut f) = std::fs::File::open(path) else { return (NetHelper::Missing, None) };
+    let written = f.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+    if written.elapsed().is_ok_and(|age| age > Duration::from_secs(5)) {
+        return (NetHelper::Stale, None);
     }
-    match std::fs::read_to_string(path) {
-        Ok(s) => (NetHelper::Running, crate::parse::net::parse_netstats(&s)),
-        Err(_) => (NetHelper::Missing, HashMap::new()),
+    let mut text = String::new();
+    if f.read_to_string(&mut text).is_err() {
+        return (NetHelper::Missing, None);
     }
-}
-
-/// Fill in each process's network counters from the helper, if it is running.
-pub fn add_net(samples: &mut [process::ProcSample]) -> NetHelper {
-    let (helper, netstats) = read_netstats(Path::new(NETSTATS_PATH));
-    if helper == NetHelper::Running {
-        for s in samples.iter_mut().filter(|s| !s.info.kernel_thread) {
-            s.net = Some(netstats.get(&s.pid).copied().unwrap_or((0, 0)));
-        }
+    let counts = crate::parse::net::parse_netstats(&text);
+    for s in samples.iter_mut().filter(|s| !s.info.kernel_thread) {
+        s.net = Some(counts.get(&s.pid).copied().unwrap_or((0, 0)));
     }
-    helper
+    (NetHelper::Running, Some(written))
 }
 
 impl Snapshot {
@@ -176,7 +173,50 @@ pub fn wants_repaint(quiet: bool, full_pass: bool) -> bool {
 
 pub enum CollectorCmd {
     Speed(UpdateSpeed),
+    /// The user asked for new numbers, or changed something.
     RefreshNow,
+    /// The window shows something that was not read lately. Means nothing while updates are paused.
+    Shown,
+}
+
+/// Shorter readings are not worth much: the kernel counts some times in steps of 10 ms.
+const MIN_GAP: Duration = Duration::from_millis(250);
+
+/// Wait until the next reading is due after the last one; `None` when the window is gone.
+/// `Some(true)` when somebody asked for it.
+fn wait_for_next(rx: &Receiver<CollectorCmd>, speed: &mut UpdateSpeed, last: Instant) -> Option<bool> {
+    let asked = loop {
+        let cmd = match speed.interval() {
+            Some(iv) => match rx.recv_timeout((last + iv).saturating_duration_since(Instant::now())) {
+                Ok(c) => c,
+                Err(RecvTimeoutError::Timeout) => break false,
+                Err(RecvTimeoutError::Disconnected) => return None,
+            },
+            None => rx.recv().ok()?,
+        };
+        match cmd {
+            CollectorCmd::Speed(s) if s != *speed => {
+                *speed = s;
+                if s.interval().is_some() {
+                    break false;
+                }
+            }
+            CollectorCmd::RefreshNow => break true,
+            CollectorCmd::Shown if speed.interval().is_some() => break true,
+            _ => {}
+        }
+    };
+    std::thread::sleep((last + MIN_GAP).saturating_duration_since(Instant::now()));
+    // One reading answers everything that was asked until now, as after ending many tasks at once.
+    let mut asked = asked;
+    for c in rx.try_iter() {
+        match c {
+            CollectorCmd::Speed(s) => *speed = s,
+            CollectorCmd::RefreshNow => asked = true,
+            CollectorCmd::Shown => {}
+        }
+    }
+    Some(asked)
 }
 
 #[derive(Clone, Default)]
@@ -236,7 +276,6 @@ fn have_wireless() -> bool {
 /// Sources that are slow to read or need a process spawn, each on its own cadence.
 /// `nv_devs`: (PCI slot, PCI device dir) of the NVIDIA GPUs, to leave runtime-suspended ones asleep.
 fn slow_loop(slow: Arc<Mutex<SlowData>>, want_nv: bool, flags: Arc<CollectorFlags>, nv_devs: Vec<(String, std::path::PathBuf)>) {
-    crate::sys::raise_thread_caps();
     let have = |c: &str| crate::util::which(c).is_some();
     let (nmcli, gdbus) = (have("nmcli"), have("gdbus"));
     let wifi = nmcli && have_wireless();
@@ -275,7 +314,9 @@ fn slow_loop(slow: Arc<Mutex<SlowData>>, want_nv: bool, flags: Arc<CollectorFlag
         }
         if wifi && !quiet && due(t_wifi, 10) {
             t_wifi = Some(Instant::now());
-            d.net.wifi = crate::util::run_capture("nmcli", &["-t", "-f", "active,ssid,signal", "dev", "wifi"]).and_then(|s| net::parse_nmcli_wifi(&s));
+            // What NetworkManager knows already: a scan would interrupt the connection every time.
+            let args = ["-t", "-f", "active,device,ssid,signal", "dev", "wifi", "list", "--rescan", "no"];
+            d.net.wifi = crate::util::run_capture("nmcli", &args).map(|s| net::parse_nmcli_wifi(&s)).unwrap_or_default();
         }
         if nmcli && !quiet && due(t_show, 30) {
             t_show = Some(Instant::now());
@@ -301,7 +342,7 @@ fn slow_loop(slow: Arc<Mutex<SlowData>>, want_nv: bool, flags: Arc<CollectorFlag
         if woken {
             // NVIDIA numbers are fresh now; let the collector show them.
             if let Some(tx) = flags.refresh.lock().ok().and_then(|g| g.clone()) {
-                let _ = tx.send(CollectorCmd::RefreshNow);
+                let _ = tx.send(CollectorCmd::Shown);
             }
         }
         woken = flags.wait_slow(Duration::from_secs(1));
@@ -331,7 +372,7 @@ pub struct Collector {
     mem_hw: Option<crate::parse::hwinfo::MemHw>,
     tick: u64,
     interval: Duration,
-    /// Classifier results per process, computed once per (pid, starttime).
+    /// Classifier results per process, computed once per (pid, starttime) and program.
     names: HashMap<(i32, u64), Arc<Names>>,
     /// Newest mtime of the .desktop dirs when the classifier was loaded.
     apps_mtime: Option<std::time::SystemTime>,
@@ -356,6 +397,8 @@ struct ProcData {
 }
 
 struct Names {
+    /// What they were looked up for; another one after exec.
+    info: Arc<process::StaticInfo>,
     display: Option<String>,
     description: Option<String>,
     icon: Option<std::path::PathBuf>,
@@ -438,6 +481,7 @@ impl Collector {
         let s = &p.sample;
         let kernel = s.info.kernel_thread;
         Names {
+            info: s.info.clone(),
             display: (!kernel).then(|| self.classifier.display_name(s)).filter(|d| *d != s.info.name),
             description: if kernel { None } else { self.classifier.description(s) },
             icon: self.classifier.icon(s, if system { ProcKind::System } else { ProcKind::Background }),
@@ -459,7 +503,7 @@ impl Collector {
             kinds.insert(p.pid(), k);
             let system = p.sample.info.kernel_thread || k == ProcKind::System;
             let n = match self.names.remove(&p.sample.key()) {
-                Some(n) if n.system == system => n,
+                Some(n) if n.system == system && Arc::ptr_eq(&n.info, &p.sample.info) => n,
                 _ => Arc::new(self.names_of(p, system)),
             };
             if let Some(i) = &n.icon {
@@ -559,8 +603,8 @@ impl Collector {
             let quiet = self.flags.quiet();
             let opts = process::SampleOpts { drm: !quiet && !(self.gpu_devs.is_empty() && self.npus.is_empty()), only_uid: None };
             let mut samples = self.procs.sample_all(Path::new("/proc"), opts);
-            let net_helper = add_net(&mut samples);
-            let mut processes = self.procs.update(samples, now, self.cpu.per_core.len().max(1));
+            let (net_helper, net_at) = add_net(Path::new(NETSTATS_PATH), &mut samples);
+            let mut processes = self.procs.update(samples, now, net_at, self.cpu.per_core.len().max(1));
             self.cpu.processes = processes.iter().filter(|p| !p.sample.info.kernel_thread).count() as u32;
             self.cpu.threads = processes.iter().map(|p| p.sample.threads).sum();
             if let Some(pm) = &pmon {
@@ -693,7 +737,6 @@ impl CollectorHandle {
         std::thread::Builder::new()
             .name("linuxtm-collector".into())
             .spawn(move || {
-                crate::sys::raise_thread_caps();
                 let mut c = Collector::new(f2.clone());
                 let mut speed = speed;
                 // Two quick samples so rates are available immediately.
@@ -721,22 +764,11 @@ impl CollectorHandle {
                         // A zero delay makes egui paint twice per request; any non-zero delay paints once.
                         ctx.request_repaint_after(Duration::from_millis(1));
                     }
-                    let cmd = match speed.interval() {
-                        Some(iv) => match rx.recv_timeout(iv) {
-                            Ok(c) => Some(c),
-                            Err(RecvTimeoutError::Timeout) => None,
-                            Err(RecvTimeoutError::Disconnected) => return,
-                        },
-                        None => match rx.recv() {
-                            Ok(c) => Some(c),
-                            Err(_) => return,
-                        },
-                    };
-                    match cmd {
-                        Some(CollectorCmd::Speed(s)) => speed = s,
+                    match wait_for_next(&rx, &mut speed, Instant::now()) {
                         // Asked for, or something was just changed: idle processes are read too.
-                        Some(CollectorCmd::RefreshNow) => c.procs.forget_idle(),
-                        None => {}
+                        Some(true) => c.procs.forget_idle(),
+                        Some(false) => {}
+                        None => return,
                     }
                 }
             })
@@ -764,7 +796,7 @@ impl CollectorHandle {
     /// instead of waiting for the next tick or the next coverage check.
     pub fn focus_gained(&self) {
         self.flags.covered.store(false, Ordering::Relaxed);
-        self.refresh_now();
+        let _ = self.ctl.send(CollectorCmd::Shown);
         self.flags.wake_slow();
     }
     /// Tell the collector whether the window is visible and whether a static page is shown.
@@ -774,7 +806,7 @@ impl CollectorHandle {
         self.flags.hidden.store(hidden, Ordering::Relaxed);
         self.flags.static_page.store(static_page, Ordering::Relaxed);
         if was && !self.flags.quiet() {
-            self.refresh_now();
+            let _ = self.ctl.send(CollectorCmd::Shown);
         }
     }
     /// Run `hook` after every sample, light or full, on the collector thread.
@@ -812,6 +844,44 @@ mod tests {
     }
 
     #[test]
+    fn waits_for_the_next_reading() {
+        let (tx, rx) = channel();
+        let next = |cmds: Vec<CollectorCmd>, speed: UpdateSpeed| {
+            cmds.into_iter().for_each(|c| tx.send(c).unwrap());
+            let (t, mut s) = (Instant::now(), speed);
+            let asked = wait_for_next(&rx, &mut s, t);
+            (asked, s, t.elapsed())
+        };
+        use CollectorCmd::*;
+        // Many requests make one reading, and not at once: over a few ms the numbers would only be noise.
+        let (asked, _, took) = next(vec![RefreshNow, RefreshNow, RefreshNow], UpdateSpeed::Normal);
+        assert!(asked == Some(true) && took >= MIN_GAP && took < Duration::from_millis(900), "{took:?}");
+        // The same speed again (any changed setting sends it) is no reason to read early.
+        let (asked, _, took) = next(vec![Speed(UpdateSpeed::High)], UpdateSpeed::High);
+        assert!(asked == Some(false) && took >= Duration::from_millis(500), "{took:?}");
+        // Paused: focus does not count, F5 does, and so does another speed.
+        assert_eq!(next(vec![Shown, Speed(UpdateSpeed::Paused), RefreshNow], UpdateSpeed::Paused).0, Some(true));
+        let (asked, speed, took) = next(vec![Speed(UpdateSpeed::Low)], UpdateSpeed::Paused);
+        assert!(asked == Some(false) && speed == UpdateSpeed::Low && took < Duration::from_secs(1));
+        drop(tx);
+        assert_eq!(wait_for_next(&rx, &mut UpdateSpeed::Paused, Instant::now()), None);
+    }
+
+    #[test]
+    fn network_counters_come_with_their_time() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("netstats");
+        let mut s = ProcessTracker::default().sample_all(Path::new("/proc"), Default::default());
+        assert_eq!(add_net(&path, &mut s), (NetHelper::Missing, None));
+        std::fs::write(&path, format!("# linuxtm-netd 1\n{} 5 6\n", std::process::id())).unwrap();
+        let (helper, at) = add_net(&path, &mut s);
+        assert_eq!((helper, at), (NetHelper::Running, Some(std::fs::metadata(&path).unwrap().modified().unwrap())));
+        assert_eq!(s.iter().find(|s| s.pid == std::process::id() as i32).unwrap().net, Some((5, 6)));
+        std::fs::File::open(&path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(9)).unwrap();
+        assert_eq!(add_net(&path, &mut s), (NetHelper::Stale, None));
+    }
+
+    #[test]
     fn view_change_requests_refresh() {
         let (h, rx) = CollectorHandle::test_handle();
         h.set_view(true, false);
@@ -822,7 +892,7 @@ mod tests {
         h.set_view(false, false);
         let cmds: Vec<_> = rx.try_iter().collect();
         assert_eq!(cmds.len(), 1);
-        assert!(matches!(cmds[0], CollectorCmd::RefreshNow));
+        assert!(matches!(cmds[0], CollectorCmd::Shown));
         assert!(!h.flags().quiet());
     }
 
@@ -832,7 +902,7 @@ mod tests {
         h.flags().covered.store(true, Ordering::Relaxed);
         h.focus_gained();
         assert!(!h.flags().quiet());
-        assert!(matches!(rx.try_iter().collect::<Vec<_>>()[..], [CollectorCmd::RefreshNow]));
+        assert!(matches!(rx.try_iter().collect::<Vec<_>>()[..], [CollectorCmd::Shown]));
         let t = Instant::now();
         assert!(h.flags().wait_slow(Duration::from_secs(5)), "woken, not timed out");
         assert!(t.elapsed() < Duration::from_secs(1));

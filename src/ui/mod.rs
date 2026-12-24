@@ -15,7 +15,7 @@ pub mod table;
 pub mod theme;
 pub mod users;
 
-use crate::actions::{elevate, Action, ActionError, Worker};
+use crate::actions::{elevate, Action, ActionError, ProcId, Worker};
 use crate::app_history::AppHistory;
 use crate::collect::{CollectorHandle, Snapshot};
 use crate::settings::{Page, Settings, UpdateSpeed};
@@ -28,42 +28,57 @@ use std::time::{Duration, Instant};
 /// Result of a background load (services, startup items, sessions).
 pub struct Loader<T> {
     slot: Arc<Mutex<Option<T>>>,
+    /// Asked for while another load was running, which may have looked too early or for something else.
+    next: Option<Load<T>>,
     pub value: Option<T>,
     pub loading: bool,
     pub last: Option<Instant>,
 }
 
+type Load<T> = Box<dyn FnOnce() -> T + Send>;
+
 impl<T: Send + 'static> Default for Loader<T> {
     fn default() -> Self {
-        Loader { slot: Arc::new(Mutex::new(None)), value: None, loading: false, last: None }
+        Loader { slot: Arc::new(Mutex::new(None)), next: None, value: None, loading: false, last: None }
     }
 }
 
 impl<T: Send + 'static> Loader<T> {
-    /// Start a load if none is running and the last one is older than `max_age` (or `force`).
+    /// Start a load if none is running and the last one is older than `max_age`. With `force`, because
+    /// something has changed, `f` runs in any case: after the running load, whose result is then dropped.
     pub fn ensure(&mut self, ctx: &egui::Context, max_age: Duration, force: bool, f: impl FnOnce() -> T + Send + 'static) {
         if let Some(v) = self.slot.lock().ok().and_then(|mut g| g.take()) {
-            self.value = Some(v);
             self.loading = false;
+            match self.next.take() {
+                Some(next) => self.start(ctx, next),
+                None => self.value = Some(v),
+            }
         }
         let stale = self.last.map(|t| t.elapsed() > max_age).unwrap_or(true);
-        if !self.loading && (stale || force) {
-            self.loading = true;
-            self.last = Some(Instant::now());
-            let slot = self.slot.clone();
-            let ctx = ctx.clone();
-            std::thread::spawn(move || {
-                let v = f();
-                if let Ok(mut g) = slot.lock() {
-                    *g = Some(v);
-                }
-                ctx.request_repaint_after(Duration::from_millis(1));
-            });
-        } else if !self.loading && self.value.is_some() {
+        if self.loading {
+            if force {
+                self.next = Some(Box::new(f));
+            }
+        } else if stale || force {
+            self.start(ctx, Box::new(f));
+        } else if self.value.is_some() {
             // Come back when the value goes stale: quiet pages get no collector frames.
             let age = self.last.map(|t| t.elapsed()).unwrap_or_default();
             ctx.request_repaint_after(max_age.saturating_sub(age).max(Duration::from_millis(1)));
         }
+    }
+
+    fn start(&mut self, ctx: &egui::Context, f: Load<T>) {
+        self.loading = true;
+        self.last = Some(Instant::now());
+        let (slot, ctx) = (self.slot.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let v = f();
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(v);
+            }
+            ctx.request_repaint_after(Duration::from_millis(1));
+        });
     }
 }
 
@@ -88,33 +103,53 @@ pub struct PageOut {
 }
 
 impl PageOut {
-    /// Turn Efficiency mode on or off for `pids`, asking first (turning on only) when the user wants that.
-    pub fn efficiency(&mut self, settings: &Settings, name: &str, pids: Vec<i32>, on: bool) {
+    /// Turn Efficiency mode on or off for `procs`, asking first (turning on only) when the user wants that.
+    pub fn efficiency(&mut self, settings: &Settings, name: &str, procs: Vec<ProcId>, on: bool) {
         if on && settings.confirm_efficiency {
-            self.dialogs.push(Dialog::Efficiency { name: name.to_string(), pids, dont_ask: false });
+            self.dialogs.push(Dialog::Efficiency { name: name.to_string(), procs, dont_ask: false });
         } else {
-            self.actions.extend(pids.into_iter().map(|pid| Action::Efficiency { pid, on }));
+            self.actions.extend(procs.into_iter().map(|(pid, starttime)| Action::Efficiency { pid, starttime, on }));
         }
     }
 
-    /// End a process, asking first when the user wants confirmation.
-    pub fn end_task(&mut self, settings: &Settings, name: &str, action: Action) {
-        if settings.confirm_end_task {
-            let tree = matches!(action, Action::EndTree { .. });
-            self.dialogs.push(Dialog::Confirm {
-                title: if tree { format!("End process tree of “{name}”?") } else { format!("End “{name}”?") },
-                body: if tree {
-                    "This ends the process and every process it started. Unsaved data will be lost.".into()
-                } else {
-                    "If an open program is associated with this process, it will close and you will lose any unsaved data.".into()
-                },
-                yes: if tree { "End process tree".into() } else { "End process".into() },
-                action,
-            });
-        } else {
+    /// End a process. With `ask` the user confirms it first, and always when the system may need it.
+    pub fn end_task(&mut self, ask: bool, snap: &Snapshot, name: &str, action: Action) {
+        let pids: Vec<i32> = match &action {
+            Action::EndTask { pid, .. } | Action::EndTree { pid, .. } | Action::Kill { pid, .. } => vec![*pid],
+            Action::EndGroup { procs, .. } => procs.iter().map(|p| p.0).collect(),
+            _ => vec![],
+        };
+        let system = pids.iter().any(|p| needed_by_system(snap, *p));
+        if !ask && !system {
             self.actions.push(action);
+            return;
         }
+        let what = match &action {
+            Action::EndTree { .. } => "process tree",
+            Action::EndGroup { .. } => "all processes",
+            _ => "process",
+        };
+        self.dialogs.push(Dialog::Confirm {
+            title: match &action {
+                Action::EndTree { .. } => format!("End process tree of “{name}”?"),
+                Action::EndGroup { procs, .. } if procs.len() > 1 => format!("End all {} processes of “{name}”?", procs.len()),
+                _ => format!("End “{name}”?"),
+            },
+            body: match &action {
+                _ if system => "This is a system process. Ending it can sign you out, or stop parts of the system until you restart. Unsaved data will be lost.",
+                Action::EndTree { .. } => "This ends the process and every process it started. Unsaved data will be lost.",
+                _ => "If an open program is associated with this process, it will close and you will lose any unsaved data.",
+            }
+            .into(),
+            yes: format!("End {what}"),
+            action,
+        });
     }
+}
+
+/// The system, or the user's own session, may stop working without this process.
+fn needed_by_system(snap: &Snapshot, pid: i32) -> bool {
+    pid == 1 || snap.kind(pid) == crate::apps::ProcKind::System || snap.proc(pid).is_some_and(|p| p.sample.info.name == "systemd")
 }
 
 pub struct LinuxTmApp {
@@ -296,9 +331,7 @@ impl LinuxTmApp {
             )
         });
         if alt_v && !modal && matches!(self.page, Page::Processes | Page::Details | Page::Users) {
-            if let Some(p) = self.selected.and_then(|pid| snap.proc(pid)) {
-                out.efficiency(&self.settings, &snap.name_of(p.pid()), vec![p.pid()], !p.efficiency);
-            }
+            self.toggle_efficiency(snap, out);
         }
         if ctrl_f {
             ctx.memory_mut(|m| m.request_focus(egui::Id::unique("linuxtm-search")));
@@ -333,18 +366,30 @@ impl LinuxTmApp {
     /// End the selected process. Like the classic task manager, End task on the Processes page acts at
     /// once; on Details and Users it asks first (when "Ask before ending" is on).
     fn end_selected(&mut self, snap: &Snapshot, out: &mut PageOut) {
-        let Some(pid) = self.selected else { return };
-        let Some(p) = snap.proc(pid) else { return };
         if self.page == Page::Processes {
-            let a = if self.processes.selected_is_group {
-                Action::EndTree { pid, starttime: p.sample.starttime }
-            } else {
-                Action::EndTask { pid, starttime: p.sample.starttime }
-            };
-            out.actions.push(a);
-        } else {
-            out.end_task(&self.settings, &snap.name_of(pid), Action::EndTask { pid, starttime: p.sample.starttime });
+            if let Some((name, action)) = self.processes.selected_row().and_then(|r| r.end_task(snap)) {
+                out.end_task(false, snap, &name, action);
+            }
+        } else if let Some(&(pid, starttime)) = self.selection(snap).first() {
+            out.end_task(self.settings.confirm_end_task, snap, &snap.name_of(pid), Action::EndTask { pid, starttime });
         }
+    }
+
+    /// The processes that the highlighted row of this page stands for.
+    fn selection(&self, snap: &Snapshot) -> Vec<ProcId> {
+        if self.page == Page::Processes {
+            return self.processes.selected_row().map(|r| r.procs(snap)).unwrap_or_default();
+        }
+        // The other pages show no processes, so Delete has nothing to end there.
+        let pid = self.selected.filter(|_| matches!(self.page, Page::Details | Page::Users));
+        pid.and_then(|pid| snap.proc(pid)).map(|p| (p.pid(), p.sample.starttime)).into_iter().collect()
+    }
+
+    fn toggle_efficiency(&self, snap: &Snapshot, out: &mut PageOut) {
+        let procs = self.selection(snap);
+        let Some(&(first, _)) = procs.first() else { return };
+        let on = procs.iter().all(|p| snap.proc(p.0).is_some_and(|p| p.efficiency));
+        out.efficiency(&self.settings, &snap.name_of(first), procs, !on);
     }
 
     fn title_strip(&mut self, ui: &mut egui::Ui) {
@@ -466,20 +511,18 @@ impl LinuxTmApp {
                                 out.dialogs.push(dialogs::run_task());
                             }
                             if proc_page {
-                                let sel = self.selected.and_then(|pid| snap.proc(pid));
-                                if ui.add_enabled(sel.is_some(), egui::Button::new("✖ End task")).on_hover_text("Delete or Alt+E").clicked() {
+                                let sel = self.selection(snap);
+                                if ui.add_enabled(!sel.is_empty(), egui::Button::new("✖ End task")).on_hover_text("Delete or Alt+E").clicked() {
                                     self.end_selected(snap, out);
                                 }
-                                let on = sel.map(|p| p.efficiency).unwrap_or(false);
+                                let on = !sel.is_empty() && sel.iter().all(|p| snap.proc(p.0).is_some_and(|p| p.efficiency));
                                 let label = RichText::new("🍃 Efficiency mode").color(if on { theme::LEAF } else { ui.visuals().text_color() });
                                 if ui
-                                    .add_enabled(sel.is_some(), egui::Button::selectable(on, label))
+                                    .add_enabled(!sel.is_empty(), egui::Button::selectable(on, label))
                                     .on_hover_text("Lower this process's priority so it uses less power (nice 19, idle scheduling)")
                                     .clicked()
                                 {
-                                    if let Some(p) = sel {
-                                        out.efficiency(&self.settings, &snap.name_of(p.pid()), vec![p.pid()], !on);
-                                    }
+                                    self.toggle_efficiency(snap, out);
                                 }
                             }
                             match self.page {
@@ -531,10 +574,11 @@ impl LinuxTmApp {
                     out.settings_changed = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let sel = self.selected.and_then(|p| snap.proc(p));
-                    if ui.add_enabled(sel.is_some(), egui::Button::new("End task")).clicked() {
-                        if let Some(p) = sel {
-                            out.actions.push(Action::EndTree { pid: p.pid(), starttime: p.sample.starttime });
+                    // Only what the list shows: another page may have left a process selected.
+                    let app = self.selected.filter(|p| snap.kind(*p) == crate::apps::ProcKind::App);
+                    if ui.add_enabled(app.is_some(), egui::Button::new("End task")).clicked() {
+                        if let Some((name, action)) = app.and_then(|p| processes::end_app(snap, p)) {
+                            out.end_task(false, snap, &name, action);
                         }
                     }
                 });
@@ -968,5 +1012,28 @@ mod tests {
         assert_eq!(l.value, Some(1));
         assert!(!l.loading);
         assert!(ctx.has_requested_repaint());
+    }
+
+    /// "My services" must not show the system's because these were still being read at the click.
+    #[test]
+    fn a_forced_load_replaces_the_one_that_runs() {
+        let ctx = egui::Context::default();
+        let mut l = Loader::<u32>::default();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        l.ensure(&ctx, Duration::from_secs(5), false, move || {
+            let _ = wait.recv();
+            1
+        });
+        l.ensure(&ctx, Duration::from_secs(5), true, || 2);
+        l.ensure(&ctx, Duration::from_secs(5), true, || 3);
+        l.ensure(&ctx, Duration::from_secs(5), false, || 4);
+        assert!(l.loading && l.value.is_none());
+        drop(go);
+        let t = Instant::now();
+        while l.value.is_none() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+            l.ensure(&ctx, Duration::from_secs(5), false, || 4);
+        }
+        assert_eq!((l.value, l.loading), (Some(3), false));
     }
 }

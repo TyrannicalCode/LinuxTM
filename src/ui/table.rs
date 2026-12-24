@@ -142,6 +142,18 @@ pub fn header_col(h: &mut egui_extras::TableRow<'_, '_>, c: &ColumnDef, sort: &m
     header_response(&resp, c, sort, all, ids)
 }
 
+/// The table of a page whose rows can be clicked, also on the text in them.
+pub fn clickable<'a>(ui: &'a mut Ui, id: &str, striped: bool) -> egui_extras::TableBuilder<'a> {
+    // By default the text can be marked with the mouse, and so takes the clicks from its row.
+    ui.style_mut().interaction.selectable_labels = false;
+    egui_extras::TableBuilder::new(ui)
+        .id_salt(id)
+        .striped(striped)
+        .resizable(true)
+        .sense(egui::Sense::click())
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+}
+
 /// Cell text aligned for numeric columns.
 pub fn cell_text(ui: &mut Ui, numeric: bool, text: impl Into<egui::WidgetText>) {
     let layout = if numeric {
@@ -159,6 +171,32 @@ pub fn heat_bg(ui: &mut Ui, frac: f32) {
     let dark = ui.visuals().dark_mode;
     let r = ui.max_rect().expand2(egui::vec2(4.0, 2.0));
     ui.painter().rect_filled(r, 0, super::theme::heat(frac, dark));
+}
+
+/// Draws a page without a window, clicks on a text in it with the mouse, and draws it once more.
+#[cfg(test)]
+pub fn click_on_text(text: &str, button: egui::PointerButton, mut draw: impl FnMut(&mut Ui)) {
+    fn find(s: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+        match s {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()),
+            egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, text)),
+            _ => None,
+        }
+    }
+    let ctx = egui::Context::default();
+    let mut frame = |events: Vec<egui::Event>| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0));
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, &mut draw);
+        let at = out.shapes.iter().find_map(|s| find(&s.shape, text));
+        out.drop_without_applying_deltas();
+        at
+    };
+    frame(vec![]);
+    let pos = frame(vec![]).expect("the text is there");
+    let press = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+    for events in [vec![egui::Event::PointerMoved(pos)], vec![press(true)], vec![press(false)], vec![]] {
+        frame(events);
+    }
 }
 
 #[cfg(test)]

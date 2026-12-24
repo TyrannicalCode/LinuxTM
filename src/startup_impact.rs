@@ -65,10 +65,7 @@ pub fn note_enabled(path: &Path, key: &str, enabled: bool, now: u64) -> std::io:
     } else {
         m.insert(key.to_string(), now);
     }
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    std::fs::write(path, serde_json::to_string_pretty(&m).unwrap_or_default())
+    crate::util::write_atomic(path, &serde_json::to_string_pretty(&m)?)
 }
 
 /// What a startup item launches, for matching it to running processes.
@@ -112,8 +109,7 @@ impl Matcher {
                 p.comm == short
                     || p.exe_base.as_deref() == Some(prog.as_str())
                     || p.argv.first().map(|a| base(a) == prog).unwrap_or(false)
-                    // Interpreted programs: `python3 /usr/bin/foo`.
-                    || p.argv.get(1).map(|a| base(a) == prog).unwrap_or(false)
+                    || crate::parse::desktop::script(&p.argv).is_some_and(|s| s == prog)
             }
         }
     }
@@ -162,7 +158,7 @@ pub fn scan_procs(uid: u32) -> Vec<ProcView> {
         if std::fs::metadata(&dir).map(|m| std::os::unix::fs::MetadataExt::uid(&m)).ok() != Some(uid) {
             continue;
         }
-        let Some(st) = std::fs::read_to_string(dir.join("stat")).ok().and_then(|s| parse_pid_stat(&s)) else { continue };
+        let Some(st) = crate::util::read_lossy(dir.join("stat")).and_then(|s| parse_pid_stat(&s)) else { continue };
         let io = std::fs::read_to_string(dir.join("io")).ok().and_then(|s| parse_pid_io(&s));
         v.push(ProcView {
             pid,
@@ -192,7 +188,7 @@ pub fn matchers(items: &[crate::startup::StartupItem]) -> Vec<(String, Matcher)>
 
 /// `linuxtm --record-startup`: wait out the sign-in window, then measure and save.
 pub fn run_recorder() {
-    let uid = unsafe { libc::getuid() };
+    let uid = crate::sys::uid();
     let clk = crate::sys::clk_tck();
     let me = std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| parse_pid_stat(&s));
     let Some(me) = me else { return };
@@ -206,11 +202,9 @@ pub fn run_recorder() {
     let ms = matchers(&items);
     let procs = scan_procs(uid);
     let file = ImpactFile { recorded_at: crate::util::now_unix(), items: measure(&procs, &ms, from, to, clk) };
-    let p = impact_path();
-    if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
+    if let Ok(text) = serde_json::to_string_pretty(&file) {
+        let _ = crate::util::write_atomic(&impact_path(), &text);
     }
-    let _ = std::fs::write(&p, serde_json::to_string_pretty(&file).unwrap_or_default());
 }
 
 /// Which items have a process running right now (autostart by program, units by cgroup).

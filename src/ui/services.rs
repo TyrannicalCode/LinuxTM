@@ -8,7 +8,7 @@ use crate::collect::Snapshot;
 use crate::services::{load_services, Service, ServiceStatus};
 use crate::settings::Page;
 use egui::RichText;
-use egui_extras::{Column, TableBuilder};
+use egui_extras::Column;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -201,7 +201,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, snap: &Snapshot, q: &str, out: &m
         st.selected = Some(rows[i].unit.clone());
     }
     let cols = table::visible(COLUMNS, &st.cols);
-    let mut tb = TableBuilder::new(ui).id_salt("services").striped(true).resizable(true).sense(egui::Sense::click()).cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+    let mut tb = table::clickable(ui, "services", true);
     if let Some(i) = moved {
         tb = tb.scroll_to_row(i, None);
     }

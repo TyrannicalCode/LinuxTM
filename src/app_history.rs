@@ -43,7 +43,8 @@ struct Counted {
     pid: i32,
     starttime: u64,
     cpu_ticks: u64,
-    disk: u64,
+    /// Bytes read and written; None while they can't be read.
+    disk: Option<u64>,
     /// (sent, received)
     net: Option<(u64, u64)>,
     /// Its launch was counted, or it was already running when recording first began.
@@ -107,13 +108,7 @@ impl AppHistory {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        // Renamed into place, so a crash never leaves half a file.
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string(self).unwrap_or_default())?;
-        std::fs::rename(tmp, path)
+        crate::util::write_atomic(path, &serde_json::to_string(self)?)
     }
 
     pub fn reset(&mut self) {
@@ -155,11 +150,11 @@ impl AppHistory {
                 continue;
             }
             let s = &p.sample;
-            let disk = s.io.map(|i| i.read_bytes + i.write_bytes).unwrap_or(0);
+            let disk = s.io.map(|i| i.read_bytes + i.write_bytes);
             let cur = Counted { pid: s.pid, starttime: s.starttime, cpu_ticks: s.cpu_ticks, disk, net: s.net, launched: false };
             let prev = last.get(&s.key()).copied().unwrap_or_else(|| {
                 if is_new(s.starttime) {
-                    Counted { cpu_ticks: 0, disk: 0, net: Some((0, 0)), ..cur }
+                    Counted { cpu_ticks: 0, disk: Some(0), net: Some((0, 0)), ..cur }
                 } else {
                     // Already running when recording began: count from here on.
                     Counted { launched: prev_at.is_none(), ..cur }
@@ -177,7 +172,7 @@ impl AppHistory {
             let entry = self.apps.entry(app.clone()).or_insert_with(|| AppUsage { is_app, ..Default::default() });
             entry.is_app |= is_app;
             entry.cpu_time_ms += cur.cpu_ticks.saturating_sub(prev.cpu_ticks) * 1000 / clk;
-            entry.disk_bytes += cur.disk.saturating_sub(prev.disk);
+            entry.disk_bytes += prev.disk.zip(cur.disk).map_or(0, |(a, b)| b.saturating_sub(a));
             if let (Some((atx, arx)), Some((btx, brx))) = (prev.net, cur.net) {
                 let (dtx, drx) = (btx.saturating_sub(atx), brx.saturating_sub(arx));
                 entry.net_bytes += dtx + drx;
@@ -194,7 +189,7 @@ impl AppHistory {
                 entry.launches += 1;
             }
             entry.last_seen = now;
-            self.last.insert(s.key(), Counted { launched: true, net: cur.net.or(prev.net), ..cur });
+            self.last.insert(s.key(), Counted { launched: true, disk: cur.disk.or(prev.disk), net: cur.net.or(prev.net), ..cur });
         }
         // Processes that have ended are dropped with `last`.
     }
@@ -320,6 +315,21 @@ mod tests {
         assert_eq!((rec.apps["Editor"].cpu_time_ms, rec.apps["Editor"].launches), (5000, 1));
         rec.record(&at(snap(3, 2 * clk), 1030 * clk, 1015 * clk), &f, false);
         assert_eq!((rec.apps["Editor"].cpu_time_ms, rec.apps["Editor"].launches), (5000, 1), "nothing twice");
+    }
+
+    /// A program that starts another one can make its counters unreadable for a while, as sudo does.
+    #[test]
+    fn disk_use_is_counted_once_when_it_was_hidden_for_a_while() {
+        let f = |pid: i32| (pid == 10).then(|| "Editor".to_string());
+        let mut h = AppHistory::default();
+        for (i, read) in [Some(1000), Some(1500), None, Some(1700)].into_iter().enumerate() {
+            let mut s = snap(i as u64 + 1, 0);
+            let mut p = s.processes.to_vec();
+            p[0].sample.io = read.map(|read_bytes| crate::parse::proc::PidIo { read_bytes, ..Default::default() });
+            s.processes = p.into();
+            h.record(&s, &f, false);
+        }
+        assert_eq!(h.apps["Editor"].disk_bytes, 700);
     }
 
     #[test]

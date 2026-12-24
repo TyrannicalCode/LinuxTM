@@ -292,8 +292,8 @@ pub fn set_autostart_enabled(
     let text = std::fs::read_to_string(src)?;
     let text = set_key(&text, "Hidden", if enable { "false" } else { "true" });
     let text = set_key(&text, "X-GNOME-Autostart-enabled", if enable { "true" } else { "false" });
-    std::fs::create_dir_all(user_dir)?;
-    std::fs::write(target, text)
+    // Often a link to the program's own launcher, which must stay in the menu.
+    crate::util::write_atomic(&target, &text)
 }
 
 #[cfg(test)]
@@ -321,6 +321,18 @@ mod tests {
         set_autostart_enabled(&user, id, system_path.as_deref(), user_path.as_deref(), true).unwrap();
         let items = load_autostart(&user, &[sys], "X-Cinnamon");
         assert!(items[0].enabled);
+    }
+
+    #[test]
+    fn disabling_a_linked_entry_leaves_the_launcher_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (launcher, user) = (tmp.path().join("foo.desktop"), tmp.path().join("autostart"));
+        std::fs::create_dir(&user).unwrap();
+        std::fs::write(&launcher, "[Desktop Entry]\nName=Foo\nExec=foo\n").unwrap();
+        std::os::unix::fs::symlink(&launcher, user.join("foo.desktop")).unwrap();
+        set_autostart_enabled(&user, "foo.desktop", None, Some(&user.join("foo.desktop")), false).unwrap();
+        assert!(!load_autostart(&user, &[], "X-Cinnamon")[0].enabled);
+        assert!(!std::fs::read_to_string(&launcher).unwrap().contains("Hidden"));
     }
 
     #[test]

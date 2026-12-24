@@ -1,7 +1,7 @@
 //! Modal dialogs: confirmations, Run new task, affinity, wait chain, errors.
 
 use super::PageOut;
-use crate::actions::Action;
+use crate::actions::{Action, ProcId};
 use crate::collect::Snapshot;
 use crate::settings::Settings;
 use crate::util;
@@ -16,12 +16,12 @@ pub type Browse = Arc<Mutex<Option<Option<String>>>>;
 pub enum Dialog {
     Confirm { title: String, body: String, yes: String, action: Action },
     RunTask { cmd: String, admin: bool, browse: Option<Browse> },
-    Efficiency { name: String, pids: Vec<i32>, dont_ask: bool },
+    Efficiency { name: String, procs: Vec<ProcId>, dont_ask: bool },
     SendMessage { user: String, uid: u32, title: String, body: String },
-    Affinity { pid: i32, name: String, mask: Vec<bool> },
+    Affinity { pid: i32, starttime: u64, name: String, cpus: Vec<(usize, bool)> },
     Error { title: String, body: String, retry: Option<Vec<String>> },
     Properties(super::properties::Properties),
-    WaitChain { pid: i32, name: String, slot: WaitSlot, report: Option<Report>, checked: BTreeSet<(i32, u64)> },
+    WaitChain { pid: i32, name: String, slot: WaitSlot, report: Option<Report>, checked: BTreeSet<ProcId> },
 }
 
 pub fn run_task() -> Dialog {
@@ -69,7 +69,6 @@ fn start_analysis(ctx: &egui::Context, pid: i32) -> WaitSlot {
     let slot = WaitSlot::default();
     let (s2, ctx) = (slot.clone(), ctx.clone());
     std::thread::spawn(move || {
-        crate::sys::raise_thread_caps();
         let r = waitchain::analyze(pid);
         if let Ok(mut g) = s2.lock() {
             *g = Some(r);
@@ -83,7 +82,7 @@ pub fn wait_chain(ctx: &egui::Context, snap: &Snapshot, pid: i32) -> Dialog {
     Dialog::WaitChain { pid, name: snap.name_of(pid), slot: start_analysis(ctx, pid), report: None, checked: BTreeSet::new() }
 }
 
-fn wait_node(ui: &mut egui::Ui, n: &Node, depth: usize, checked: &mut BTreeSet<(i32, u64)>) {
+fn wait_node(ui: &mut egui::Ui, n: &Node, depth: usize, checked: &mut BTreeSet<ProcId>) {
     ui.horizontal(|ui| {
         ui.add_space(depth as f32 * 22.0);
         let key = (n.pid, n.starttime);
@@ -113,6 +112,11 @@ pub fn kv_grid(ui: &mut egui::Ui, rows: &[(String, String)]) {
     });
 }
 
+/// Enter means the main button, unless the keyboard is on another one: then it presses that.
+fn enter_pressed(ui: &egui::Ui) -> bool {
+    ui.memory(|m| m.focused().is_none()) && ui.input(|i| i.key_pressed(egui::Key::Enter))
+}
+
 /// Show the top dialog. Pops it when closed.
 pub fn show(ctx: &egui::Context, stack: &mut Vec<Dialog>, _snap: &Snapshot, settings: &mut Settings, out: &mut PageOut) {
     let Some(top) = stack.last_mut() else { return };
@@ -125,7 +129,7 @@ pub fn show(ctx: &egui::Context, stack: &mut Vec<Dialog>, _snap: &Snapshot, sett
                 ui.add_space(6.0);
                 ui.label(body.as_str());
                 ui.add_space(12.0);
-                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let enter = enter_pressed(ui);
                 ui.horizontal(|ui| {
                     if ui.button(RichText::new(yes.as_str()).strong()).clicked() || enter {
                         out.actions.push(action.clone());
@@ -194,17 +198,17 @@ pub fn show(ctx: &egui::Context, stack: &mut Vec<Dialog>, _snap: &Snapshot, sett
                     }
                 });
             }
-            Dialog::Efficiency { name, pids, dont_ask } => {
+            Dialog::Efficiency { name, procs, dont_ask } => {
                 ui.label(RichText::new(format!("Turn on Efficiency mode for “{name}”?")).size(17.0).strong());
                 ui.add_space(6.0);
                 ui.label("Efficiency mode lowers the process's priority (nice 19, idle scheduling). It uses less power but may run slower or become unstable while other work is busy.");
                 ui.add_space(6.0);
                 ui.checkbox(dont_ask, "Don't show again");
                 ui.add_space(8.0);
-                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let enter = enter_pressed(ui);
                 ui.horizontal(|ui| {
                     if ui.button(RichText::new("Turn on Efficiency mode").strong()).clicked() || enter {
-                        out.actions.extend(pids.iter().map(|&pid| Action::Efficiency { pid, on: true }));
+                        out.actions.extend(procs.iter().map(|&(pid, starttime)| Action::Efficiency { pid, starttime, on: true }));
                         if *dont_ask {
                             settings.confirm_efficiency = false;
                             out.settings_changed = true;
@@ -234,18 +238,18 @@ pub fn show(ctx: &egui::Context, stack: &mut Vec<Dialog>, _snap: &Snapshot, sett
                     }
                 });
             }
-            Dialog::Affinity { pid, name, mask } => {
+            Dialog::Affinity { pid, starttime, name, cpus } => {
                 ui.label(RichText::new("Processor affinity").size(17.0).strong());
                 ui.label(format!("Which processors are allowed to run “{name}” (PID {pid})?"));
                 ui.add_space(6.0);
-                let mut all = mask.iter().all(|b| *b);
+                let mut all = cpus.iter().all(|c| c.1);
                 if ui.checkbox(&mut all, "<All processors>").changed() {
-                    mask.iter_mut().for_each(|b| *b = all);
+                    cpus.iter_mut().for_each(|c| c.1 = all);
                 }
                 egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                     egui::Grid::new("aff").num_columns(4).show(ui, |ui| {
-                        for (i, b) in mask.iter_mut().enumerate() {
-                            ui.checkbox(b, format!("CPU {i}"));
+                        for (i, (cpu, on)) in cpus.iter_mut().enumerate() {
+                            ui.checkbox(on, format!("CPU {cpu}"));
                             if i % 4 == 3 {
                                 ui.end_row();
                             }
@@ -254,10 +258,10 @@ pub fn show(ctx: &egui::Context, stack: &mut Vec<Dialog>, _snap: &Snapshot, sett
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let any = mask.iter().any(|b| *b);
+                    let any = cpus.iter().any(|c| c.1);
                     if ui.add_enabled(any, egui::Button::new(RichText::new("OK").strong())).clicked() {
-                        let cpus = mask.iter().enumerate().filter(|(_, b)| **b).map(|(i, _)| i).collect();
-                        out.actions.push(Action::SetAffinity { pid: *pid, cpus });
+                        let cpus = cpus.iter().filter(|c| c.1).map(|c| c.0).collect();
+                        out.actions.push(Action::SetAffinity { pid: *pid, starttime: *starttime, cpus });
                         close = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -352,6 +356,34 @@ pub fn show(ctx: &egui::Context, stack: &mut Vec<Dialog>, _snap: &Snapshot, sett
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// The actions that a question leads to when these keys are pressed one after the other.
+    fn answer(keys: &[egui::Key]) -> (Vec<Action>, bool) {
+        let ctx = egui::Context::default();
+        let action = Action::Kill { pid: 1, starttime: 1 };
+        let mut stack = vec![Dialog::Confirm { title: "End?".into(), body: "…".into(), yes: "End".into(), action }];
+        let mut out = PageOut::default();
+        // A first look without a key, as when the question comes up.
+        for key in std::iter::once(None).chain(keys.iter().map(Some)) {
+            let event = |pressed| key.map(|&key| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+            for pressed in [true, false] {
+                let input = egui::RawInput { events: event(pressed).into_iter().collect(), ..Default::default() };
+                ctx.run_ui(input, |ui| show(ui.ctx(), &mut stack, &Snapshot::default(), &mut Settings::default(), &mut out)).drop_without_applying_deltas();
+            }
+        }
+        (out.actions, stack.is_empty())
+    }
+
+    #[test]
+    fn enter_on_cancel_cancels() {
+        use egui::Key::{Enter, Tab};
+        assert_eq!(answer(&[]), (vec![], false));
+        assert_eq!(answer(&[Enter]).0.len(), 1);
+        assert_eq!(answer(&[Tab, Enter]).0.len(), 1, "on the main button");
+        assert_eq!(answer(&[Tab, Tab, Enter]), (vec![], true), "on Cancel");
+    }
+
     #[test]
     fn shell_quote_only_when_needed() {
         assert_eq!(crate::util::shell_quote("/usr/bin/gimp"), "/usr/bin/gimp");

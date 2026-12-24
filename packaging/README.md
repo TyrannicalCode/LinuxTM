@@ -17,7 +17,7 @@ All are x86-64 and need glibc 2.35 or newer (the build runs on Ubuntu 22.04 for 
 
 The same system parts as `./install.sh`, in the standard system paths:
 
-- `/usr/bin/linuxtm`, with `cap_sys_ptrace,cap_sys_nice+p` set by the post-install step (needs `setcap`).
+- `/usr/bin/linuxtm`, with `cap_dac_read_search,cap_sys_ptrace,cap_sys_nice+p` set by the post-install step (needs `setcap`).
 - `/usr/lib/linuxtm/linuxtm-netd` and the `linuxtm-netd.service` systemd unit, enabled and started.
 - The desktop entry, icon, and the background recorder (startup impact, App history) in `/etc/xdg/autostart` for every user.
 

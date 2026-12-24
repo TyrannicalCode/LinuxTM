@@ -1,7 +1,7 @@
 //! Deciding which processes are "apps": X11 top-level windows plus .desktop entries.
 
 use crate::collect::process::ProcSample;
-use crate::parse::desktop::{exec_program, parse_desktop, DesktopEntry};
+use crate::parse::desktop::{exec_program, parse_desktop, script, DesktopEntry};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -350,11 +350,15 @@ impl Classifier {
             // app-flatpak-org.gimp.GIMP-1234.scope, app-gnome-firefox-1234.scope
             if let Some(rest) = unit.strip_prefix("app-").and_then(|u| u.strip_suffix(".scope")) {
                 let rest = rest.rsplit_once('-').map(|(a, _)| a).unwrap_or(rest);
-                let id = rest.split_once('-').map(|(_, b)| b).unwrap_or(rest).to_lowercase();
+                // systemd writes a "-" within the name as "\x2d".
+                let id = rest.split_once('-').map(|(_, b)| b).unwrap_or(rest).replace("\\x2d", "-").to_lowercase();
                 if let Some(e) = self.by_key.get(&id) {
                     return Some(e);
                 }
             }
+        }
+        if let Some(e) = script(&p.info.cmdline).and_then(|s| self.by_key.get(&s.to_lowercase())) {
+            return Some(e);
         }
         let name = p.info.name.to_lowercase();
         self.by_key
@@ -402,7 +406,9 @@ impl Classifier {
                 return Some(f);
             }
         }
-        if let Some(f) = crate::icons::resolve(&p.info.name.to_lowercase()) {
+        // Any process can give itself any name, also that of a file. The kernel's threads have no icons.
+        let name = Some(p.info.name.to_lowercase()).filter(|n| !p.info.kernel_thread && !n.contains('/'));
+        if let Some(f) = name.and_then(|n| crate::icons::resolve(&n)) {
             return Some(f);
         }
         let generic = if kind == ProcKind::System { ["preferences-system", "applications-system", "system-run"] } else { ["application-x-executable", "utilities-terminal", "system-run"] };
@@ -483,6 +489,20 @@ mod tests {
         assert_eq!(c.classify(&proc_(11, 1, 1000, "firefox", false), &HashMap::new(), false, 1000), ProcKind::App);
         assert_eq!(c.classify(&proc_(12, 1, 0, "cron", false), &w, true, 1000), ProcKind::System);
         assert_eq!(c.display_name(&proc_(10, 1, 1000, "firefox", false)), "Firefox Web Browser");
+    }
+
+    #[test]
+    fn interpreted_apps_and_escaped_scopes() {
+        let entry = |id: &str, name: &str, exec: &str| parse_desktop(id, "/x".into(), &format!("[Desktop Entry]\nName={name}\nExec={exec}\n")).unwrap();
+        let c = Classifier::from_entries(vec![entry("foo.desktop", "Foo", "python3 /usr/share/foo/foo.py"), entry("gnome-terminal.desktop", "Terminal", "term")]);
+        let python = |script: &str, unit: Option<&str>| {
+            let mut p = proc_(10, 1, 1000, "python3", false);
+            p.info = Arc::new(StaticInfo { name: "python3".into(), cmdline: vec!["python3".into(), script.into()], cgroup_unit: unit.map(String::from), ..Default::default() });
+            c.display_name(&p)
+        };
+        assert_eq!(python("/usr/share/foo/foo.py", None), "Foo");
+        assert_eq!(python("/home/me/other.py", None), "python3", "another program in the same language");
+        assert_eq!(python("x.py", Some("app-gnome-gnome\\x2dterminal-1234.scope")), "Terminal");
     }
 
     #[test]

@@ -19,12 +19,6 @@ pub fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-#[cfg(test)]
-pub fn euid() -> u32 {
-    // SAFETY: geteuid never fails.
-    unsafe { libc::geteuid() }
-}
-
 /// CPU time the process has used in ns, all its threads included, ended ones too. Anyone may read it for
 /// any process. On x86 the scheduler counts this with the processor's cycle counter (TSC).
 pub fn process_run_ns(pid: i32) -> Option<u64> {
@@ -57,6 +51,7 @@ pub fn set_nice(pid: i32, nice: i32) -> io::Result<()> {
 pub const SCHED_OTHER: u32 = 0;
 pub const SCHED_FIFO: u32 = 1;
 pub const SCHED_RR: u32 = 2;
+pub const SCHED_BATCH: u32 = 3;
 pub const SCHED_IDLE: u32 = 5;
 
 pub fn set_scheduler(pid: i32, policy: u32, prio: i32) -> io::Result<()> {
@@ -88,6 +83,16 @@ pub fn lock_file(f: &std::fs::File, exclusive: bool, wait: bool) -> io::Result<b
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// The user who runs the program at the other end of a local socket.
+pub fn peer_uid(s: &std::os::unix::net::UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut c = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of_val(&c) as libc::socklen_t;
+    // SAFETY: c is plain data of the length given, written by the call.
+    check(unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, std::ptr::from_mut(&mut c).cast(), &mut len) }).ok()?;
+    Some(c.uid)
 }
 
 const WAKE: libc::c_int = libc::SIGUSR1;
@@ -185,14 +190,13 @@ pub fn statvfs(path: &str) -> Option<(u64, u64)> {
 }
 
 // ---------------------------------------------------------------------------
-// Thread-scoped capabilities.
+// Capabilities.
 //
-// The installed binary carries *permitted-only* file capabilities
-// (cap_sys_ptrace,cap_sys_nice+p). Nothing is effective at exec, so the UI thread runs
-// with plain user rights. Background threads call `raise_thread_caps()`, which copies the
-// two permitted capabilities into that thread's effective set (capabilities are per-thread
-// on Linux). Child processes inherit nothing: the inheritable and ambient sets stay empty.
+// The installed binary carries *permitted-only* file capabilities, the ones in `Caps`. At start
+// `privsep::split` moves them into a helper process and takes them from this one. Child processes inherit
+// nothing: the inheritable and ambient sets stay empty.
 
+pub const CAP_DAC_READ_SEARCH: u32 = 2;
 pub const CAP_SYS_PTRACE: u32 = 19;
 pub const CAP_SYS_NICE: u32 = 23;
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
@@ -213,7 +217,9 @@ struct CapData {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Caps {
-    /// Read other users' /proc details (disk I/O, open files, command lines of protected processes).
+    /// Open files in /proc that only their process's owner may open (disk I/O, the system call a thread is in).
+    pub read: bool,
+    /// Get what the kernel tells only a debugger: the content of those files, the program file, namespaces.
     pub ptrace: bool,
     /// Raise priority above normal and use realtime scheduling.
     pub nice: bool,
@@ -221,7 +227,12 @@ pub struct Caps {
 
 impl Caps {
     pub fn from_mask(mask: u64) -> Caps {
-        Caps { ptrace: mask & (1 << CAP_SYS_PTRACE) != 0, nice: mask & (1 << CAP_SYS_NICE) != 0 }
+        let has = |c: u32| mask & (1 << c) != 0;
+        Caps { read: has(CAP_DAC_READ_SEARCH), ptrace: has(CAP_SYS_PTRACE), nice: has(CAP_SYS_NICE) }
+    }
+
+    fn mask(self) -> u32 {
+        [(self.read, CAP_DAC_READ_SEARCH), (self.ptrace, CAP_SYS_PTRACE), (self.nice, CAP_SYS_NICE)].iter().filter(|c| c.0).map(|c| 1 << c.1).sum()
     }
 }
 
@@ -238,24 +249,57 @@ pub fn permitted_caps() -> Caps {
     capget().map(|d| Caps::from_mask(d[0].permitted as u64)).unwrap_or_default()
 }
 
-/// Capabilities currently effective on the calling thread.
-pub fn effective_caps() -> Caps {
-    capget().map(|d| Caps::from_mask(d[0].effective as u64)).unwrap_or_default()
+/// Take every capability from the calling thread, and so from the threads and programs it starts later,
+/// except `keep`, which is turned on.
+pub fn keep_caps(keep: Caps) {
+    let Ok(old) = capget() else { return };
+    let on = old[0].permitted & keep.mask();
+    let d = [CapData { effective: on, permitted: on, inheritable: 0 }, CapData::default()];
+    let mut h = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    // SAFETY: as in capget; pid 0 = calling thread.
+    let _ = unsafe { libc::syscall(libc::SYS_capset, &mut h as *mut CapHeader, d.as_ptr()) };
 }
 
-/// Raise CAP_SYS_PTRACE and CAP_SYS_NICE into the calling thread's effective set if they are
-/// permitted. Returns what is effective afterwards. Never call this on the UI thread.
-pub fn raise_thread_caps() -> Caps {
-    let Ok(mut d) = capget() else { return Caps::default() };
-    let want = (1u32 << CAP_SYS_PTRACE) | (1u32 << CAP_SYS_NICE);
-    let add = d[0].permitted & want;
-    if add & !d[0].effective != 0 {
-        d[0].effective |= add;
-        let mut h = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
-        // SAFETY: as in capget; pid 0 = calling thread.
-        let _ = unsafe { libc::syscall(libc::SYS_capset, &mut h as *mut CapHeader, d.as_ptr()) };
+/// Fork, with a socket between the two processes: (whether this is the child, its end of the socket).
+/// The socket keeps messages apart and reads as ended when the other side is gone.
+/// Only for the start of `main`, while there is a single thread.
+pub fn fork_with_socket() -> io::Result<(bool, std::fs::File)> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: fds is written by the call.
+    check(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) })?;
+    // SAFETY: both descriptors are new and owned by nothing else.
+    let [ours, childs] = fds.map(|f| unsafe { OwnedFd::from_raw_fd(f) });
+    // SAFETY: the caller has a single thread, so the child may go on as usual.
+    match unsafe { libc::fork() } {
+        -1 => Err(io::Error::last_os_error()),
+        0 => {
+            drop(ours);
+            // SAFETY: plain system calls. The name tells the two processes apart in process lists.
+            unsafe {
+                libc::prctl(libc::PR_SET_NAME, c"linuxtm-helper".as_ptr());
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+                libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+            }
+            Ok((true, childs.into()))
+        }
+        _ => {
+            // Nobody may wait for ever, also when the user suspends the helper.
+            let limit = libc::timeval { tv_sec: 2, tv_usec: 0 };
+            let len = std::mem::size_of_val(&limit) as libc::socklen_t;
+            for option in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+                // SAFETY: the value lives for the call.
+                check(unsafe { libc::setsockopt(ours.as_raw_fd(), libc::SOL_SOCKET, option, std::ptr::from_ref(&limit).cast(), len) })?;
+            }
+            Ok((false, ours.into()))
+        }
     }
-    effective_caps()
+}
+
+/// End a forked child without running what the parent set up for its own end.
+pub fn exit_now() -> ! {
+    // SAFETY: never returns.
+    unsafe { libc::_exit(0) }
 }
 
 #[cfg(test)]
@@ -284,16 +328,24 @@ mod cap_tests {
     #[test]
     fn mask_bits() {
         assert_eq!(Caps::from_mask(0), Caps::default());
-        assert_eq!(Caps::from_mask(1 << 19), Caps { ptrace: true, nice: false });
-        assert_eq!(Caps::from_mask(0x1ff_ffff_ffff), Caps { ptrace: true, nice: true });
+        assert_eq!(Caps::from_mask(1 << 19), Caps { ptrace: true, ..Default::default() });
+        let all = Caps { read: true, ptrace: true, nice: true };
+        assert_eq!((Caps::from_mask(0x1ff_ffff_ffff), all.mask()), (all, 1 << 2 | 1 << 19 | 1 << 23));
     }
     #[test]
-    fn raise_on_a_thread_only_affects_that_thread() {
-        let before = effective_caps();
-        let raised = std::thread::spawn(raise_thread_caps).join().unwrap();
-        assert_eq!(effective_caps(), before);
-        // raise never removes anything and never grants what is not permitted
-        let p = permitted_caps();
-        assert_eq!(raised, Caps { ptrace: p.ptrace, nice: p.nice });
+    fn rights_are_given_up_for_good() {
+        let (before, permitted) = (capget().unwrap()[0].permitted, permitted_caps());
+        // Rights are per thread, so this leaves the other tests alone.
+        let after = std::thread::spawn(move || {
+            keep_caps(permitted);
+            let kept = capget().unwrap();
+            keep_caps(Caps::default());
+            keep_caps(Caps { read: true, ptrace: true, nice: true });
+            (kept, capget().unwrap())
+        });
+        let (kept, none) = after.join().unwrap();
+        let ours = before & Caps { read: true, ptrace: true, nice: true }.mask();
+        assert_eq!((kept[0].permitted, kept[0].effective, kept[0].inheritable, kept[1].permitted), (ours, ours, 0, 0));
+        assert_eq!((none[0].permitted, none[0].effective, none[1].permitted), (0, 0, 0), "and they can't be taken back");
     }
 }
