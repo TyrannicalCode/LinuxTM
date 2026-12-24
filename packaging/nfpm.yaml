@@ -1,4 +1,3 @@
-# Builds the deb, rpm and Arch packages from the tree that packaging/stage.sh lays out.
 # Builds the deb, rpm and Arch packages from build/stage, which packaging/stage.sh lays out.
 name: linuxtm
 arch: amd64
@@ -29,6 +28,8 @@ contents:
     dst: /usr/share/icons/hicolor/scalable/apps/linuxtm.svg
   - src: build/stage/usr/share/doc/linuxtm/README.md
     dst: /usr/share/doc/linuxtm/README.md
+  - src: build/stage/usr/share/doc/linuxtm/copyright
+    dst: /usr/share/doc/linuxtm/copyright
   - src: build/stage/etc/xdg/autostart/linuxtm-startup-recorder.desktop
     dst: /etc/xdg/autostart/linuxtm-startup-recorder.desktop
     type: config|noreplace

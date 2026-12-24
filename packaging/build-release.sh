@@ -29,7 +29,7 @@ done
 T="linuxtm-$VERSION-$ARCH-linux"
 mkdir -p "build/tarball/$T/bin"
 install -m 0755 "$BIN/linuxtm" "$BIN/linuxtm-netd" "build/tarball/$T/bin/"
-cp -r assets install.sh uninstall.sh README.md "build/tarball/$T/"
+cp -r assets install.sh uninstall.sh README.md LICENSE "build/tarball/$T/"
 tar -C build/tarball --owner=0 --group=0 -czf "dist/$T.tar.gz" "$T"
 
 # AppImage: runs anywhere without installing, but without the extra permissions or network helper.
@@ -40,6 +40,7 @@ if [ -n "${APPIMAGETOOL:-}" ]; then
     install -D -m 0644 assets/linuxtm.desktop "$A/usr/share/applications/linuxtm.desktop"
     cp assets/linuxtm.desktop assets/linuxtm.svg "$A/"
     cp assets/linuxtm.svg "$A/.DirIcon"
+    install -D -m 0644 LICENSE "$A/usr/share/doc/linuxtm/copyright"
     cat > "$A/AppRun" <<'EOR'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
