@@ -107,7 +107,10 @@ jobs:
           test -f /usr/lib/systemd/system/linuxtm-netd.service
           grep -q '^ExecStart=/usr/lib/linuxtm/linuxtm-netd$' /usr/lib/systemd/system/linuxtm-netd.service
           test -f /etc/xdg/autostart/linuxtm-startup-recorder.desktop
-          test -s /usr/share/doc/linuxtm/copyright
+          case "${{ matrix.kind }}" in
+            deb) test -s /usr/share/doc/linuxtm/copyright ;;
+            *)   test -s /usr/share/licenses/linuxtm/LICENSE ;;
+          esac
 
       - name: Remove the package
         run: |

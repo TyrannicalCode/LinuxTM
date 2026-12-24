@@ -17,7 +17,9 @@ install -D -m 0755 "$BINDIR/linuxtm-netd" "$DEST/usr/lib/linuxtm/linuxtm-netd"
 install -D -m 0644 assets/linuxtm.desktop "$DEST/usr/share/applications/linuxtm.desktop"
 install -D -m 0644 assets/linuxtm.svg     "$DEST/usr/share/icons/hicolor/scalable/apps/linuxtm.svg"
 install -D -m 0644 README.md              "$DEST/usr/share/doc/linuxtm/README.md"
+# Debian keeps licenses in the first place, Fedora, openSUSE and Arch in the second.
 install -D -m 0644 LICENSE                "$DEST/usr/share/doc/linuxtm/copyright"
+install -D -m 0644 LICENSE                "$DEST/usr/share/licenses/linuxtm/LICENSE"
 
 # The network helper service, pointed at the packaged paths.
 mkdir -p "$DEST/usr/lib/systemd/system"

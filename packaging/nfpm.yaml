@@ -28,8 +28,16 @@ contents:
     dst: /usr/share/icons/hicolor/scalable/apps/linuxtm.svg
   - src: build/stage/usr/share/doc/linuxtm/README.md
     dst: /usr/share/doc/linuxtm/README.md
+  # The license goes where each kind of distribution keeps them.
   - src: build/stage/usr/share/doc/linuxtm/copyright
     dst: /usr/share/doc/linuxtm/copyright
+    packager: deb
+  - src: build/stage/usr/share/licenses/linuxtm/LICENSE
+    dst: /usr/share/licenses/linuxtm/LICENSE
+    packager: rpm
+  - src: build/stage/usr/share/licenses/linuxtm/LICENSE
+    dst: /usr/share/licenses/linuxtm/LICENSE
+    packager: archlinux
   - src: build/stage/etc/xdg/autostart/linuxtm-startup-recorder.desktop
     dst: /etc/xdg/autostart/linuxtm-startup-recorder.desktop
     type: config|noreplace
