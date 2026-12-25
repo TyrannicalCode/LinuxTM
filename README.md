@@ -18,8 +18,8 @@
 
 LinuxTM shows what is running on your PC and what it uses, and lets you act on it. It has the pages
 you know from a classic desktop task manager: Processes, Performance, App history, Startup apps,
-Users, Details and Services. It is one native window, written in Rust, that reads Linux's own data
-and slows its own updates down when nobody is looking.
+Users, Details and Services. It is a native program, written in Rust, that reads Linux's own data and
+does less work when nobody is looking.
 
 <table>
   <tr>
@@ -36,12 +36,14 @@ and slows its own updates down when nobody is looking.
 
 **Processes**
 - Apps, background and system processes in groups. An app opens to show its windows and child processes.
-- CPU, memory, disk, network, GPU and power use with heat shading and totals in the headers. Memory,
+- CPU, memory, disk, network, GPU and power use, with heat shading. The headers show totals. Memory,
   disk and network can show as values or percentages.
-- Optional columns: type, publisher, PID, process name, command line, GPU engine, NPU, isolation and
-  power usage trend.
-- End task (on a group, this ends the whole group), Switch to, Suspend and Resume, Efficiency mode,
-  Create memory dump file, and Restart for desktop panels.
+- Power use in watts, from the processor's and graphics card's own meters, for example "High (29.8 W)".
+- Apps whose window has stopped answering are marked "Not responding".
+- Optional columns: type, publisher, PID, process name, command line, GPU engine, NPU, NPU engine,
+  isolation and power usage trend (a 2-minute average).
+- End task, Switch to, Suspend and Resume, Efficiency mode, Create memory dump file, and Restart for
+  desktop panels.
 
 **Performance**
 - Live graphs for the CPU, memory and every disk, network adapter, GPU and NPU.
@@ -72,9 +74,9 @@ and slows its own updates down when nobody is looking.
   dependencies and log.
 
 **Everywhere**
-- Search (processes also by publisher or PID), sortable columns, a column picker, keyboard control, Run new
-  task (with administrator rights if you want), light and dark themes, a compact mode, and a tray
-  icon with a CPU meter.
+- Search, sortable columns and keyboard control. Processes can also be found by publisher or PID.
+- Run new task, with administrator rights if you want.
+- Light and dark themes, a compact mode, and a tray icon with a CPU meter.
 
 ## Install
 
@@ -162,10 +164,10 @@ Then open **LinuxTM** from your app menu, or run `linuxtm`.
 
 ## Usage
 
-**Open it with Ctrl+Shift+Esc:** press **Settings → Keyboard shortcuts → Open LinuxTM with
-Ctrl+Shift+Esc**. This works on Cinnamon, KDE Plasma, GNOME, Budgie, MATE and Xfce. On other
-desktops, and with the AppImage on KDE, add a custom shortcut for LinuxTM in the keyboard settings. If LinuxTM is already open, the shortcut
-brings its window to the front.
+**Open it with Ctrl+Shift+Esc:** go to **Settings → Keyboard shortcuts** and press **Open LinuxTM with
+Ctrl+Shift+Esc**. The button works on Cinnamon, KDE Plasma, GNOME, Budgie, MATE and Xfce. On other
+desktops, and with the AppImage on KDE, add a custom shortcut for LinuxTM in the desktop's keyboard
+settings. If LinuxTM is already open, the shortcut brings its window to the front.
 
 | Key | Action |
 |---|---|
@@ -184,8 +186,13 @@ brings its window to the front.
 **Columns:** click a header to sort by it, and click again to flip the order. Right-click a header to
 choose columns on Processes, Users and Details. NPU columns are greyed out on a PC without an NPU.
 
-**Ending tasks:** End task on Processes acts at once. Details and Users ask first, unless you turn that
-off in Settings. LinuxTM always asks before it ends a system process.
+**Ending tasks:** End task asks a program to close, and stops it by force if it still runs 3 seconds
+later. End process tree and Kill use force at once.
+
+- On Processes, End task acts at once, and on a group it ends every process listed in it.
+- Details and Users ask first, unless you turn that off in Settings.
+- LinuxTM always asks before it ends a system process. It never ends the first process or parts of the
+  kernel, because Linux can't run without them.
 
 **Tray icon:** hover for CPU and memory use, click to open, right-click for more. It works on
 Cinnamon, KDE, XFCE and MATE; GNOME needs the AppIndicator extension. On X11, *Hide when minimized*
@@ -200,6 +207,7 @@ back to itself is marked as a possible deadlock.
 ```sh
 linuxtm --page details    # open on a page, or switch the open window to it
 linuxtm --new-instance    # open a second window
+linuxtm --services        # open only the Services window
 linuxtm --version
 ```
 
@@ -215,20 +223,32 @@ A hidden autostart entry, *LinuxTM background recorder*, runs when you sign in:
 
 ## Extra permissions
 
-The LinuxTM window never runs as root. The default install, and every package except the AppImage,
-adds two narrow things:
+LinuxTM never runs as root, and its window has only your own rights. The default install, and every
+package except the AppImage, adds two small parts that can do more:
 
-| What | How it is limited | What it unlocks |
-|---|---|---|
-| File capabilities `cap_dac_read_search`, `cap_sys_ptrace` and `cap_sys_nice` on `linuxtm` | Before the window loads anything, a tiny helper process takes them over and the window gives them up for good. The helper answers a fixed list of questions about processes, and changes the priority of your own programs only. Programs started from LinuxTM get none | Disk use and details of other users' processes; High and Realtime priority for your own programs without a password |
-| `linuxtm-netd`, a small root service | A locked-down systemd unit with no network access. It loads small eBPF programs that count network bytes and time disk requests, reads the processor's energy meter once a second, and writes the totals to `/run/linuxtm` | Network use per process, disk percentages, power usage, and memory speed and slots |
+| Part | What it unlocks |
+|---|---|
+| `linuxtm-helper`, a small process that LinuxTM starts for itself | Disk use and details of other users' processes. High and Realtime priority for your own programs without a password |
+| `linuxtm-netd`, a root service | Network use per process, disk percentages, power use, and memory speed and slots |
 
-**Settings → Extra permissions** shows which are active. Check the service with
+**How `linuxtm-helper` is limited.** The installed `linuxtm` file carries three Linux capabilities:
+`cap_dac_read_search` (read any file), `cap_sys_ptrace` (look into other processes) and `cap_sys_nice`
+(raise priority). They are broad, so the window does not keep them. Before it loads anything else,
+LinuxTM starts the helper, which takes them over, and the window gives them up for good. The helper
+answers eight fixed requests about processes, and changes only programs that are your own. It ends when
+LinuxTM does. Programs you start from LinuxTM don't get these rights.
+
+**How `linuxtm-netd` is limited.** It runs as a locked-down systemd service with no network access and
+takes no input. It loads small eBPF programs that count network bytes and time disk requests, reads the
+processor's energy meter once a second, and writes the totals to `/run/linuxtm`.
+
+**Settings → Extra permissions** shows what is active. Check the service with
 `systemctl status linuxtm-netd`.
 
-**Without them** (`./install.sh --no-root` or the AppImage) the rest still works, but Network and Power usage
-show "—", Disk shows only MB/s, and other users' disk use stays hidden. When an action is refused, LinuxTM
-offers **Retry as administrator** where that can help, and your system asks for your password.
+**Without them** (`./install.sh --no-root` or the AppImage) the rest still works, but Network shows "—",
+Disk shows only MB/s, and other users' disk use stays hidden. Power usage also shows "—", unless your
+PC lets every user read the energy meter. When an action is refused, LinuxTM offers **Retry as
+administrator** where that can help, and your system asks for your password.
 
 <details>
 <summary><b>How priority classes map to Linux</b></summary>
@@ -242,6 +262,9 @@ offers **Retry as administrator** where that can help, and your system asks for 
 | Below normal | nice 5 |
 | Low | nice 19 |
 | Efficiency mode | nice 19 + `SCHED_IDLE` |
+
+A change reaches every thread of the program. Threads with a scheduling policy of their own, such as
+those that play sound, keep it when you set a priority class.
 </details>
 
 ## Good to know
@@ -263,21 +286,21 @@ How some numbers are made:
   starts. The percentage is of the link speed.
 - **Disk percent** is how long a process kept its busiest disk active. Delayed writes count for the
   program that wrote the file, but on encrypted disks they can show under "Linux kernel".
-- **Power usage** splits measured watts by use. A process gets the processor's power (Intel and AMD
-  energy counters, read by `linuxtm-netd`, or by LinuxTM itself if your PC lets every user read them) times its share of all processor time, and the graphics
-  card's power (NVIDIA, AMD, Intel cards) times its share of the card's time. Power used while
-  processors are idle is given to nobody. Built-in graphics count as part of the processor. Without a
-  measurement the column shows "—". The words (Low, High and so on) use LinuxTM's own limits.
-- **Cycle** (Details) is a process's share of all processor cycles, as on Windows: both count them
-  with the processor's time stamp counter whenever they switch between programs.
+- **Power usage** is measured, then split by use. A process gets the processor's power (Intel and AMD
+  energy counters) times its share of processor time, plus the graphics card's power (NVIDIA, AMD or
+  Intel cards) times its share of the card's time. Power used while processors are idle is given to
+  nobody, and built-in graphics count as part of the processor. Where nothing is measured, as in most
+  virtual machines, the column shows "—". With more than one NVIDIA card, their part is left out. Words such as Low and High follow LinuxTM's own limits.
+- **Cycle** (Details) is a process's share of all processor cycles, all its threads included.
 - **Not responding** means that a window did not answer for 5 seconds. Only X11 windows that support
-  this check (`_NET_WM_PING`, as most do) can be asked, so on Wayland only X11 programs are covered.
+  this check can be asked, as most do. On Wayland that covers only X11 programs.
 - **Isolation** shows Flatpak, Snap, Container or Sandbox. It does not show AppArmor or systemd
   restrictions on ordinary programs.
 - **App history** can miss programs that start and end between two readings, and the last minute
   before you open LinuxTM. The AppImage records only while its window is open.
 - **Update speed** is 0.5, 1 or 4 seconds, or paused. While the window is minimized, covered or on
-  another workspace, processes are read every 5 seconds.
+  another workspace, processes are read every 5 seconds. Processes that sleep are not read again at
+  every update, so a change made to one from outside LinuxTM can show up to 10 updates late.
 - **Analyze wait chain** knows glibc mutexes. It does not follow other kinds of locks, D-Bus calls
   or sockets.
 
@@ -288,9 +311,13 @@ Some features use another program:
 | Create memory dump file | `gcore`, from the `gdb` package |
 | Browse… in Run new task | `zenity`, `kdialog` or `yad` |
 | Wi-Fi details, metered network | NetworkManager |
+| Notification counts in App history | `dbus-monitor` |
+| Send message | `notify-send` |
+| Actions that ask for a password | `pkexec`, from polkit |
 | Startup services, Users, Services | systemd |
 
-Settings are saved in `~/.config/linuxtm`, and history and dump files in `~/.local/share/linuxtm`.
+Settings are saved in `~/.config/linuxtm`, and history in `~/.local/share/linuxtm`. Memory dumps go to
+`~/.local/share/linuxtm/dumps`, which only you can open, because they can hold passwords.
 
 ## Development
 
@@ -300,7 +327,8 @@ cargo test                                   # the eBPF end-to-end test runs onl
 cargo clippy --all-targets -- -D warnings
 ```
 
-How releases and the package repositories are built: [packaging/README.md](packaging/README.md).
+Every pull request runs the tests and clippy. [packaging/README.md](packaging/README.md) explains how
+releases and the package repositories are built.
 
 ## License
 
